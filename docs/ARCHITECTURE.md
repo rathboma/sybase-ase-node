@@ -1,0 +1,294 @@
+# Architecture
+
+`sybase-ase-node` is a pure TypeScript client for SAP (Sybase) Adaptive
+Server Enterprise. It speaks **TDS 5.0** directly over TCP/TLS, with no native
+addons, no Java bridge and no ODBC. This document describes how the code is
+organised and the decisions behind it. The protocol itself is documented in
+[`docs/protocol/`](protocol/); the milestone plan is in [`PLAN.md`](PLAN.md).
+
+## Goals and non-goals
+
+Goals:
+
+- Works anywhere Node runs (Electron included: Beekeeper Studio is the first
+  consumer), installs with zero native compilation.
+- Correct first: values decoded losslessly, server errors and messages
+  surfaced faithfully, connection always left in a known state.
+- Behaves like SAP's own clients on the wire (jConnect / Open Client), so
+  server-side behaviour matches what DBAs expect. When unsure, capture what
+  jConnect does (`tools/capture-reference.sh`) and do the same.
+- Streaming results with backpressure; cancellation that leaves the connection
+  usable.
+- Small, typed, promise-based API, plus a pool.
+
+Target runtime: Node `>=22.12` (Electron 44 / Node 24 for Beekeeper). See
+`docs/research/ecosystem.md` §5 for the toolchain.
+
+Non-goals (for 1.0): Kerberos/LDAP/PAM auth, ASE Cluster Edition
+failover/HA login redirection, bulk copy (planned post-1.0), server-side
+cursors (only if streaming proves insufficient), TDS 7.x / MS SQL Server
+(use `tedious`), SAP IQ / Replication Server specifics (may work, untested).
+
+Target servers: ASE **16.0** (SP02+) is primary. ASE **15.7** is secondary.
+Older versions are best effort.
+
+## Layering
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ Public API      Connection · Pool · Request · types/errors  │  src/connection.ts, src/pool.ts, src/index.ts
+├─────────────────────────────────────────────────────────────┤
+│ Session         login orchestration, request queue,         │  src/session/
+│                 response assembly, attention, tx state      │
+├─────────────────────────────────────────────────────────────┤
+│ Transport       net/tls socket, timeouts, backpressure      │  src/transport/
+╞═════════════════════════════════════════════════════════════╡  ← no I/O below this line
+│ Protocol        packets ⇄ messages ⇄ tokens                 │  src/protocol/
+│   framing       PacketReader / PacketWriter                 │
+│   tokens        TokenStreamParser + one module per token    │
+│   requests      Language · DBRPC · Dynamic · Attention      │
+│   login         login record + capabilities + pwd crypto    │
+├─────────────────────────────────────────────────────────────┤
+│ Data types      type info + value codecs, charsets          │  src/types/, src/charset/
+├─────────────────────────────────────────────────────────────┤
+│ Bytes           ByteReader / ByteWriter (endian-aware)      │  src/protocol/bytes/
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Rule 1: the protocol core is sans-I/O
+
+Everything under `src/protocol`, `src/types` and `src/charset` is pure. It
+takes bytes in and gives tokens/values out (or the reverse), with no
+sockets, timers or promises. This is what lets us:
+
+- replay captured byte streams from jConnect/isql/jTDS
+  (`test/fixtures/captures/**.jsonl`) through the parser in unit tests, split
+  at **every** byte boundary, so the incremental parser is exercised
+  exhaustively without a server;
+- compare our encoders' output byte-for-byte with what SAP's clients send;
+- fuzz the parser (malformed input must throw an `EPROTOCOL` error, never
+  hang or crash the process).
+
+### Rule 2: one request at a time per connection
+
+TDS 5.0 is half-duplex per dialog: a client sends a request message and must
+read the whole response before sending the next request. The one exception
+is the attention (cancel) packet. `Connection` keeps a FIFO queue of
+requests and runs one at a time. Concurrency comes from `Pool`.
+
+(The packet header has a "channel" field and go-dblib implements multiplexed
+channels. We don't. Every packet uses channel 0.)
+
+## Bytes: `ByteReader` / `ByteWriter`
+
+- `ByteReader` reads across a list of `Buffer` chunks without concatenating
+  them, so there's no copy per packet. Reads are synchronous. If not enough
+  bytes are buffered it throws the `NEED_MORE_DATA` sentinel (a frozen
+  singleton, not an `Error`, so no stack capture). Callers `mark()` before a
+  token and `reset()` on `NEED_MORE_DATA`.
+- Integer, float, money and datetime reads take the **session byte order**.
+  The client chooses it in the login record and the server honours it (see
+  `docs/research/reference-clients.md`). We send little-endian. Readers are
+  parameterised so the test suite can also decode jConnect's big-endian
+  captures. The packet header length is always big-endian.
+- `ByteWriter` is a growable buffer with the same endian-aware API.
+
+## Protocol layer
+
+### Framing
+
+- **Outgoing**: a *message* (login, language, RPC, dynamic, logout...) is
+  encoded as one contiguous payload, then cut into packets of the negotiated
+  packet size (header 8 bytes; `EOM` bit 0x01 on the last packet). Packet type
+  is 0x02 for login and 0x0F for all TDS 5.0 requests. Attention is a bare
+  8-byte packet of type 0x06.
+- **Incoming**: `PacketReader` strips 8-byte headers and pushes payloads into
+  the token parser, reporting `EOM`. Tokens can and do span packet boundaries.
+- Packet size: the client proposes one in the login record, and the server
+  confirms with `ENVCHANGE` type 4. The writer always uses the confirmed
+  value.
+
+### Token stream parser
+
+`TokenStreamParser.push(payload)` appends bytes; `parser.next()` returns the
+next complete token or `undefined` if more bytes are needed. Rules:
+
+- Every token type has a parse function `(reader, ctx) => Token` in
+  `src/protocol/tokens/<name>.ts`, registered in a table with its
+  **length kind** (fixed N / u8 / u16 / u32 length prefix / "described by
+  previous ROWFMT/PARAMFMT"). Unknown tokens with a length prefix are skipped
+  and reported in debug output. Unknown non-self-delimiting tokens are an
+  `EPROTOCOL` error.
+- Parse context (`ctx`) carries the byte order, the current row format
+  (needed to decode `ROW`), the current param format (needed for `PARAMS`),
+  negotiated capabilities, and the charset decoder.
+- For length-prefixed tokens the parser checks `reader.available() >= len`
+  before parsing, so a huge token isn't re-parsed for every incoming packet.
+  `ROW` tokens have no length prefix. They're re-attempted from the mark when
+  more data arrives. Rows are small relative to packets except for LOBs,
+  which is acceptable in v1, and the cost is bounded by row size.
+- Tokens are plain objects (discriminated union on `type`). Values in `ROW` and
+  `PARAMS` are decoded eagerly into JS values using the column's type info.
+
+### Requests (client → server)
+
+| API | Message |
+|---|---|
+| `query(sql)` | `TDS_LANGUAGE` (0x21) |
+| `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` for wide/long names) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p0...` (see `src/sql/`) |
+| `execute(sql, params)` | same as `query`, but results are streamed as events |
+| `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for long names, + `PARAMFMT` + `PARAMS` |
+| `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
+| `cancel()` | attention packet (type 0x06), then drain to `DONE` with `DONE_ATTN` |
+| `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE`, then socket end |
+
+Why language + params by default: both jConnect and jTDS first try a dynamic
+prepare and fall back to language + params whenever the `?` sits somewhere
+ASE's dynamic SQL disallows (e.g. a select list). Language + params works
+everywhere and costs one round trip. See `docs/research/reference-clients.md`.
+
+### Login
+
+`buildLogin(config) → Buffer` produces the fixed-layout login record followed
+by a `TDS_CAPABILITY` token (the whole thing is one login message).
+Capabilities live in `src/protocol/capabilities.ts` as named bit constants.
+We request what we can decode, and the server's response capability token
+tells us what it agreed to. Password encryption (RSA, negotiated with
+`TDS_MSG`) lives in `src/protocol/login/` and is driven by the session layer
+because it needs an extra round trip. Full byte layout:
+`docs/protocol/01-packets-and-login.md`.
+
+## Data types
+
+`src/types/` has one module per family (integers, floats, money, datetime,
+numeric, character, binary, lob, bit, ...). Each exports:
+
+- `readTypeInfo(reader, ctx)`: the per-column format info in ROWFMT/PARAMFMT
+  (length, precision/scale, locale...);
+- `readValue(reader, typeInfo, ctx)`: value decoding for ROW/PARAMS;
+- `writeTypeInfo` / `writeValue`: for parameters;
+- the JS type mapping and its options.
+
+Default JS mapping (configurable, see `docs/protocol/02-datatypes.md`):
+
+| ASE | JS default | Options |
+|---|---|---|
+| tinyint, smallint, int, unsigned smallint/int | `number` | |
+| bigint, unsigned bigint | `bigint` | `'string'`, `'number'` (lossy) |
+| real, float | `number` | |
+| numeric, decimal, money, smallmoney | `string` (exact) | `'number'` (lossy) |
+| datetime family, date, time | `Date` (interpreted as UTC) | `dateStrings: true` keeps the full precision, e.g. bigdatetime µs |
+| char, varchar, text, unichar, univarchar, unitext | `string` | |
+| binary, varbinary, image | `Buffer` | |
+| bit | `boolean` | |
+| NULL | `null` | |
+
+Character data: the login asks for client charset **`utf8`**. ASE converts
+from the server charset (verified on an iso_1 server), so all text is UTF-8 on
+the wire and Node's built-in codecs are enough. If the server refuses
+`utf8`, the driver falls back to the server's charset: Node's `TextDecoder`
+covers decoding for most ASE charsets, and encoding is supported natively for
+`iso_1`/ascii. Other legacy charsets need an optional `iconv-lite` peer
+dependency (to be decided in M4, see PLAN). `unichar`/`univarchar`/`unitext`
+are UTF-16 on the wire regardless of charset.
+
+## Session layer
+
+`src/session/` turns tokens into request outcomes:
+
+- **Login orchestration**: send login → handle optional `TDS_MSG` password
+  negotiation → collect `LOGINACK`, `ENVCHANGE`s (database, charset, packet
+  size, language), server capabilities, messages → success, or `AseError`
+  with code `ELOGIN`.
+  Then run the post-login setup batch (`set textsize 2147483647`, plus
+  configurable `set` options).
+- **Response assembly** per request: a result set starts at
+  `ROWFMT`/`ROWFMT2`. Rows accumulate (or stream). `DONE`/`DONEINPROC` close a
+  result and carry row counts. `RETURNSTATUS` and output `PARAMS` attach to the
+  request. `EED` messages become errors or info by severity. The request
+  completes at a `DONE` without `DONE_MORE` *and* EOM.
+- **Attention**: after sending ATTN, everything up to and including the
+  `DONE` with `DONE_ATTN` is discarded. A cancel racing with natural
+  completion is handled (no ATTN is sent if the response already finished; if
+  the ATTN was sent, we still wait for its ack).
+- **State**: `connecting → loggingIn → ready ⇄ busy → (cancelling) → closed`.
+  Any protocol violation or socket error moves to `closed` and fails all
+  queued requests. A connection is never reused after an `EPROTOCOL` error.
+- Tracks `ENVCHANGE` (current database), and transaction state from `DONE`'s
+  `DONE_INXACT` / `@@trancount`.
+
+## Transport
+
+`src/transport/` wraps `net.Socket` / `tls.TLSSocket`. ASE TLS is TLS from the
+first byte (no in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect` is
+used directly when `encrypt: true`. Responsibilities: connect timeout,
+keepalive, write coalescing, and `pause()`/`resume()` for row-stream
+backpressure.
+
+## Public API
+
+The canonical API proposal, with full TypeScript interfaces, is
+[`docs/research/ecosystem.md` §4.3](research/ecosystem.md#43-typescript-sketch-of-the-main-interfaces).
+Milestones implement it incrementally. In short:
+
+```ts
+import { connect, createPool } from 'sybase-ase-node';
+
+const conn = await connect({
+  host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
+  database: 'ase_node_test', appName: 'my-app',
+  tls: false, passwordEncryption: 'auto',          // 'auto' | 'require' | 'disable'
+});
+
+// Buffered: all result sets, row counts, messages
+const r = await conn.query('select id, name from t where id > ?', [10]);
+r.rows; r.resultSets; r.rowCounts; r.messages;
+
+// Streaming with backpressure: an async iterable of events; break = cancel
+for await (const ev of conn.execute('select * from big', [], { highWaterMark: 500 })) {
+  if (ev.kind === 'row') write(ev.row);
+}
+
+// Stored procedure via RPC: return status + output params
+const p = await conn.callProcedure('sp_who', { loginame: 'sa' });
+p.returnStatus; p.outputParams;
+
+// Cancel / timeout; the connection stays usable
+const ac = new AbortController();
+const q = conn.query("waitfor delay '00:01:00'", [], { signal: ac.signal, timeoutMs: 5000 });
+ac.abort();   // sends ATTN, q rejects with code 'ECANCEL'
+
+await conn.transaction(async (c) => { await c.query('...'); });
+await conn.close();   // LOGOUT
+```
+
+Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
+`ETIMEOUT`, `ECANCEL`, `ESOCKET`, `ECLOSED`, `EPROTOCOL`, `ECHARSET`,
+`EPARAM`, `ESERVER`, `EPOOL_TIMEOUT`...). Server errors (severity > 10) are a
+`ServerError` subclass carrying `number`, `severity`, `state`, `procedure`,
+`line`, `server`, all `messages` and the partial results. `query()` rejects
+only after the response is drained to its final DONE, so the connection is
+always reusable after a server error.
+
+Observability: a `debug` hook in the config receives `{ kind: 'packet' |
+'token' | 'state', ... }` events. Node's `diagnostics_channel` is also
+supported for tracing. A small adapter turns packet events into the same
+JSONL format `tools/capture-proxy.mjs` writes, so traffic from our own driver
+can be diffed against jConnect's.
+
+## Repository layout
+
+```
+src/
+  index.ts  connection.ts  pool.ts  config.ts  errors.ts
+  protocol/ bytes/ packet.ts tokens/ requests/ login/ capabilities.ts
+  types/    charset/  sql/  session/  transport/
+test/
+  unit/            pure tests (no server), including capture replays
+  integration/     needs ASE (docker/), gated on ASE_HOST
+  fixtures/captures/<client>/<scenario>.jsonl
+tools/             capture-proxy.mjs, capture-to-pcap.mjs, capture-reference.sh, jdbc-capture/
+docker/            docker-compose.yml + init for the test server
+docs/              ARCHITECTURE.md, PLAN.md, TESTING.md, protocol/, research/
+spike/             throwaway proof-of-concept code from due diligence (not shipped)
+```

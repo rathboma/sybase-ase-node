@@ -1,0 +1,101 @@
+# Testing strategy
+
+A wire-protocol driver fails in subtle ways: off-by-one lengths, wrong byte
+order, a token split across a packet boundary, a value that decodes but is
+wrong by a few microseconds. So the test strategy has four layers, from
+cheapest to most realistic. Every milestone in [`PLAN.md`](PLAN.md) states
+which layers its acceptance criteria use.
+
+## 1. Unit tests (no server): `npm test`
+
+Pure tests of the sans-I/O core (`src/protocol`, `src/types`, `src/charset`,
+`src/sql`):
+
+- **Codec tests**: hand-built byte arrays for each token and data type,
+  covering both byte orders and edge values (min/max, NULL, empty, max
+  length, negative zero for numerics, leap days, 23:59:59.997...).
+- **Chunking tests**: every parser test also runs with the input split at
+  *every* byte boundary, and in 1-byte chunks. Use the shared helper
+  (`test/helpers/chunked.ts`) instead of writing ad-hoc loops.
+- **Fuzz/robustness**: random truncation and corruption of fixtures must
+  produce an `EPROTOCOL` error (or `NEED_MORE_DATA` for truncation), never an
+  infinite loop or an uncaught exception.
+
+## 2. Capture replay (no server): `npm test`
+
+Golden byte streams recorded from SAP's own clients live in
+`test/fixtures/captures/<client>/<scenario>.jsonl` (format: one JSON object
+per TDS packet, see `tools/capture-proxy.mjs`). Clients: `isql` (Open Client
+16), `jconnect` (jConnect 16, big-endian session), `jtds` (jTDS 1.3.1).
+
+- **Server→client replay**: feed the recorded responses through
+  `PacketReader` + `TokenStreamParser` and assert the decoded tokens and
+  values (e.g. the `alltypes` scenario must decode to exactly the values the
+  JDBC driver printed; expected values sit next to the fixture in
+  `<scenario>.expected.json`).
+- **Client→server comparison**: for deterministic requests (language text,
+  RPC with params, attention, logout) our encoder output must equal the
+  recorded bytes for the same inputs, modulo documented differences (e.g.
+  byte order when comparing against jConnect, the host name and pid in the
+  login record).
+
+To add or refresh fixtures: start the test server, run
+`tools/capture-reference.sh <client> <scenario>`, review the diff, and commit
+the `.jsonl` along with an updated `.expected.json`. Fixture files must not
+contain real credentials: only the docker test passwords.
+
+## 3. Integration tests (docker ASE): `npm run test:integration`
+
+```sh
+docker compose -f docker/docker-compose.yml up -d --wait   # ~10 s after the image is pulled
+npm run test:integration
+```
+
+Uses `ASE_HOST` (default `127.0.0.1`), `ASE_PORT` (5000), `ASE_USER`
+(`ase_test`), `ASE_PASSWORD` (`ase_test_pw1`), `ASE_DATABASE`
+(`ase_node_test`), `ASE_SA_PASSWORD` (`sybase`). Integration test files are
+`test/integration/**/*.test.ts` and are skipped (not failed) when
+`ASE_HOST` is unset, so `npm test` stays server-free.
+
+Rules:
+
+- Tests create their own objects (temp tables `#t`, or uniquely named objects
+  in `ase_node_test` dropped in `afterAll`), and never depend on order.
+- Anything touching server configuration (`sp_configure`) runs as `sa`,
+  restores the original value in `finally`, and lives in
+  `test/integration/serial/` (run with concurrency 1).
+- Each feature gets at least one test that round-trips values through the
+  server (insert with params → select → compare), not just reads literals.
+
+## 4. Differential tests against jConnect (optional, local or nightly)
+
+`tools/jdbc-capture/Scenarios.java` can run any SQL through jConnect. The
+plan (M4) is to add an "oracle" mode that prints result sets as JSON
+(`{columns:[{name,type}], rows:[[...]]}`), and a test runner that executes
+the same SQL with our driver and compares results value by value (with
+documented, type-specific normalisation: e.g. jConnect returns `Timestamp`
+with millisecond precision). Needs Java 11+ and `jconn4.jar` (extracted from
+`datagrip/sybase:16.0` by `tools/capture-reference.sh`, or `JCONNECT_JAR`).
+Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
+
+## Server matrix
+
+| Server | How | When |
+|---|---|---|
+| ASE 16.0 SP03, iso_1 | `docker/docker-compose.yml` (blieusong image) | every PR (CI) |
+| ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
+| ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
+| ASE 15.7 | `datagrip/sybase:15.7` (untested) | nightly / manual, best effort |
+| TLS-enabled ASE | derived image (M8) | every PR once built |
+| `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
+
+## Debugging tips
+
+- `node tools/capture-proxy.mjs --listen 5001 --target 127.0.0.1:5000 --out /tmp/x.jsonl`,
+  then point any client at port 5001 to see packets.
+- `node tools/capture-to-pcap.mjs /tmp/x.jsonl /tmp/x.pcap && tshark -r /tmp/x.pcap -d tcp.port==5000,tds -O tds`:
+  Wireshark's TDS dissector understands TDS 5.0 login, capabilities, most
+  tokens and the PARAMFMT/PARAMS of the password-encryption exchange. It's an
+  independent second opinion on any bytes we produce. (`apt-get install
+  tshark`.)
+- isql inside the container: `docker exec -it sybase-ase-node-ase bash -lc '. /opt/sap/SYBASE.sh; isql -Usa -Psybase -SDB_TEST'`.
