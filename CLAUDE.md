@@ -3,11 +3,15 @@
 Pure TypeScript driver for SAP/Sybase ASE, speaking TDS 5.0 directly. No
 native addons, no Java, no ODBC at runtime.
 
-**Start here:** read [`docs/PLAN.md`](docs/PLAN.md) and pick the first
-milestone that isn't done. Then read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-and the protocol docs that milestone lists. Don't start coding a milestone
-without reading its protocol docs: most bugs in this project will be
-"misremembered a byte layout".
+**Start here:** the work is broken into GitHub issues on
+`rathboma/sybase-ase-node`: one tracking issue per milestone (M0-M10) with a
+sub-issue per PR-sized task. Pick the lowest-numbered open issue whose
+"Blocked by" issues are closed (the table in [`docs/PLAN.md`](docs/PLAN.md)
+maps milestones to issues). Read the issue, its milestone in
+`docs/PLAN.md`, [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and the
+protocol doc sections the issue lists. Don't start coding without reading
+them: most bugs in this project will be "misremembered a byte layout".
+Close the issue from the PR (`Closes #N`).
 
 ## Map
 

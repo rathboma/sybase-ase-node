@@ -1,35 +1,43 @@
 # Plan
 
-The milestone plan for `sybase-ase-node`. Each milestone is roughly one PR
-(large ones may be split), leaves `main` releasable, and has acceptance
-criteria that can be checked mechanically. Read
+The milestone plan for `sybase-ase-node`. Each milestone is a set of
+PR-sized GitHub issues, leaves the default branch releasable, and has
+acceptance criteria that can be checked mechanically. Read
 [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`TESTING.md`](TESTING.md) first,
 and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 
 ## Status
 
-| # | Milestone | Status |
-|---|---|---|
-| DD | Due diligence: research, spike, captures, tools, plan | ✅ done |
-| M0 | Project foundation: toolchain, CI, test harness | ⬜ todo |
-| M1 | Bytes and packet framing | ⬜ todo |
-| M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo |
-| M3 | Language queries and core data types (public API v0) | ⬜ todo |
-| M4 | Complete data types and character sets | ⬜ todo |
-| M5 | Parameters and stored procedures | ⬜ todo |
-| M6 | Streaming, cancellation, timeouts, robustness | ⬜ todo |
-| M7 | TLS | ⬜ todo |
-| M8 | Transactions, session state and Pool | ⬜ todo |
-| M9 | Prepared statements (TDS_DYNAMIC) and batched execution | ⬜ todo |
-| M10 | 1.0: docs, examples, compatibility matrix, release | ⬜ todo |
-| later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — |
+| # | Milestone | Status | Issues |
+|---|---|---|---|
+| DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
+| M0 | Project foundation: toolchain, CI, test harness | ⬜ todo | #1 (#2-#5) |
+| M1 | Bytes and packet framing | ⬜ todo | #6 (#7-#8) |
+| M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo | #9 (#10-#14) |
+| M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
+| M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
+| M5 | Parameters and stored procedures | ⬜ todo | #25 (#26-#29) |
+| M6 | Streaming, cancellation, timeouts, robustness | ⬜ todo | #30 (#31-#34) |
+| M7 | TLS | ⬜ todo | #35 (#36-#37) |
+| M8 | Transactions, session state and Pool | ⬜ todo | #38 (#39-#40) |
+| M9 | Prepared statements (TDS_DYNAMIC) and batched execution | ⬜ todo | #41 (#42-#43) |
+| M10 | 1.0: docs, examples, compatibility matrix, release | ⬜ todo | #44 (#45-#47) |
+| later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — | #48 |
+
+Each milestone has a tracking issue on GitHub (rathboma/sybase-ase-node) with
+one sub-issue per PR-sized task. **The issues are the unit of work**: each
+one is self-contained (docs to read, tasks, acceptance criteria, gotchas,
+"Blocked by"). This file keeps the big picture, decisions and risks. #26
+(placeholder rewriting) and #36 (TLS test infra) have no driver
+dependencies and can be picked up early. #5 (license) needs the owner.
 
 Legend: ⬜ todo · 🟨 in progress · ✅ done. Update this table and the
 milestone's checkboxes in the same commit as the work.
 
-## How to work a milestone
+## How to work an issue
 
-1. Read the milestone section below and every doc it lists under *Read
+1. Pick the lowest-numbered open issue whose "Blocked by" issues are closed.
+   Read it, its milestone section below, and every doc it lists under *Read
    first*. The protocol docs are long; read the sections named.
 2. Bring up the test server: `tools/ase.sh up` (or `tools/dev-setup.sh` on a
    fresh machine).
@@ -41,8 +49,8 @@ milestone's checkboxes in the same commit as the work.
 6. When the protocol docs turn out wrong or incomplete, fix them. When you
    confirm a **VERIFY LIVE** item, remove the marker and note the evidence.
 7. All acceptance criteria green: `npm run lint && npm run typecheck && npm test && npm run test:integration`.
-8. Tick the boxes, update the status table, and record any decision in the
-   decision log at the bottom. Commit and push.
+8. Tick the matching boxes below and update the status table. Record any
+   decision in the decision log. Reference the issue in the PR (`Closes #N`).
 
 ---
 
