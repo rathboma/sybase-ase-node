@@ -103,7 +103,10 @@ channels. We don't. Every packet uses channel 0.)
   is 0x02 for login and 0x0F for all TDS 5.0 requests. Attention is a bare
   8-byte packet of type 0x06.
 - **Incoming**: `PacketReader` strips 8-byte headers and pushes payloads into
-  the token parser, reporting `EOM`. Tokens can and do span packet boundaries.
+  the token parser, reporting `EOM`. Tokens can and do span packet
+  boundaries. Messages are delimited **only** by the EOM bit: responses
+  normally arrive as type 0x04, but ASE switched to 0x0F in the middle of a
+  message during login negotiation.
 - Packet size: the client proposes one in the login record, and the server
   confirms with `ENVCHANGE` type 4. The writer always uses the confirmed
   value.
@@ -149,11 +152,15 @@ everywhere and costs one round trip. See `docs/research/reference-clients.md`.
 
 ### Login
 
-`buildLogin(config) → Buffer` produces the fixed-layout login record followed
-by a `TDS_CAPABILITY` token (the whole thing is one login message).
+`buildLogin(config) → Buffer` produces the fixed-layout 568-byte login record
+followed by a `TDS_CAPABILITY` token (the whole thing is one login message,
+sent in 512-byte packets).
 Capabilities live in `src/protocol/capabilities.ts` as named bit constants.
-We request what we can decode, and the server's response capability token
-tells us what it agreed to. Password encryption (RSA, negotiated with
+We send one canonical, live-verified set (`docs/protocol/01-packets-and-login.md`
+§5.4). It matters: ASE silently downgrades wire types when bits are missing
+(bigint → NUMN, unitext → IMAGE, strings > 255 bytes truncated). The
+server's echoed capability token tells us what it agreed to. Passwords are
+RSA-encrypted by default (ENCRYPT3). Password encryption (RSA, negotiated with
 `TDS_MSG`) lives in `src/protocol/login/` and is driven by the session layer
 because it needs an extra round trip. Full byte layout:
 `docs/protocol/01-packets-and-login.md`.
@@ -185,7 +192,9 @@ Default JS mapping (configurable, see `docs/protocol/02-datatypes.md`):
 
 Character data: the login asks for client charset **`utf8`**. ASE converts
 from the server charset (verified on an iso_1 server), so all text is UTF-8 on
-the wire and Node's built-in codecs are enough. If the server refuses
+the wire and Node's built-in codecs are enough. A side effect: `char` and
+`varchar` columns then arrive as `LONGCHAR` with their max length scaled by
+the charset expansion factor. If the server refuses
 `utf8`, the driver falls back to the server's charset: Node's `TextDecoder`
 covers decoding for most ASE charsets, and encoding is supported natively for
 `iso_1`/ascii. Other legacy charsets need an optional `iconv-lite` peer

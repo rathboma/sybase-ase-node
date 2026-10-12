@@ -23,3 +23,28 @@ services:
       timeout: 2s
       retries: 100
       start_period: 10s
+
+  # Optional second server: ASE 15.7 ESD#1 with a **utf8** server charset.
+  # Covers the older-version matrix and utf8-server behaviour. Start with:
+  #   docker compose -f docker/docker-compose.yml --profile ase157 up -d --wait ase157
+  # Server name DKSYBASE (hostname must be "dksybase"), port 5015. Logins:
+  # sa/password, and ase_test/ase_test_pw1 (user in database ase_node_test).
+  ase157:
+    profiles: ["ase157"]
+    image: ${ASE157_IMAGE:-datagrip/sybase:15.7}
+    container_name: sybase-ase-node-ase157
+    hostname: dksybase
+    environment:
+      SYBASE_USER: ase_test
+      SYBASE_PASSWORD: ase_test_pw1
+      SYBASE_DB: ase_node_test
+    ports:
+      - "${ASE157_PORT:-5015}:5000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - . /opt/sybase/SYBASE.sh >/dev/null 2>&1; printf 'select db_name()\ngo\n' | isql -Uase_test -Pase_test_pw1 -SDKSYBASE -Dase_node_test | grep -q ase_node_test
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s

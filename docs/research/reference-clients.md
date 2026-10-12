@@ -35,9 +35,14 @@ observation for interoperability. They're not derived from decompiled code.
   server still answers with a `TDS_MSG` (0x65, msg id 35) + `TDS_PARAMFMT` +
   `TDS_PARAMS` that carry an RSA public key in PEM form ("BEGIN RSA PUBLIC
   KEY") and a 32-byte nonce, *before* the DONE/ENVCHANGE/LOGINACK of the
-  successful login. A client that doesn't do password encryption must
-  tolerate (skip) this. The full encryption flow is in
-  `docs/protocol/01-packets-and-login.md`.
+  successful login. The cause is that isql requests capability bit 106
+  (ODCE / command encryption), and with it the server pushes key material
+  into every login. Our driver doesn't request 106, but must still tolerate
+  (skip) such tokens. With password encryption on, both isql (`-X`) and
+  jConnect (`ENCRYPT_PASSWORD=true`) get `LOGINACK(7 = negotiate)` + `MSG`
+  + key, then reply with `MSG 31` + RSA-encrypted password. jConnect does the
+  same MSG 30/31 exchange against ASE 15.7. Full flow:
+  `docs/protocol/01-packets-and-login.md` §7.
 - Successful login response sequence (isql): `MSG, PARAMFMT, PARAMS, DONE,
   ENVCHANGE(db), EED(5701 "Changed database context to 'master'"),
   ENVCHANGE(type 4 packet size "2048"), LOGINACK, CAPABILITY, DONE`. The
@@ -132,7 +137,7 @@ and fall back to the server charset if the server refuses.
 |---|---|---|---|---|
 | `blieusong/ase-server:latest` | 16.0 SP03 PL02 | iso_1 | 250 MB | primary test image, boots in ~10 s |
 | `datagrip/sybase:16.0` | 16.0 SP02 PL02 | iso_1 | 3.3 GB | ships jConnect, testdb `testdb`, `sa`/`myPassword` |
-| `datagrip/sybase:15.7` | 15.7 | ? | 740 MB | not yet tried; candidate for an older-version matrix |
+| `datagrip/sybase:15.7` | 15.7 ESD#1 (EBF 19805) | **utf8** | 740 MB | needs hostname `dksybase`; `sa`/`password`; compose profile `ase157` adds `ase_test`/`ase_test_pw1` and db `ase_node_test`. Boots in ~35 s |
 
 Both images can be pulled from `mirror.gcr.io/<name>` when Docker Hub
 rate-limits.

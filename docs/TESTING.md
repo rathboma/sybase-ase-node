@@ -85,17 +85,25 @@ Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
 | ASE 16.0 SP03, iso_1 | `docker/docker-compose.yml` (blieusong image) | every PR (CI) |
 | ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
 | ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
-| ASE 15.7 | `datagrip/sybase:15.7` (untested) | nightly / manual, best effort |
+| ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR once M0 CI exists (cheap: 740 MB image) |
 | TLS-enabled ASE | derived image (M8) | every PR once built |
 | `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
 
 ## Debugging tips
 
+- `tools/capture-sql.sh "<sql>"` shows exactly what jConnect sends and gets
+  back for a statement. Add `-m psql -p 'int:1;;string:x'` for parameters
+  and `-j` for jConnect's decoded values as JSON.
 - `node tools/capture-proxy.mjs --listen 5001 --target 127.0.0.1:5000 --out /tmp/x.jsonl`,
-  then point any client at port 5001 to see packets.
+  then point any client (including our driver) at port 5001. Read the
+  result with `node tools/capture-dump.mjs /tmp/x.jsonl [--grep <sql>] [--hex]`.
 - `node tools/capture-to-pcap.mjs /tmp/x.jsonl /tmp/x.pcap && tshark -r /tmp/x.pcap -d tcp.port==5000,tds -O tds`:
   Wireshark's TDS dissector understands TDS 5.0 login, capabilities, most
   tokens and the PARAMFMT/PARAMS of the password-encryption exchange. It's an
-  independent second opinion on any bytes we produce. (`apt-get install
-  tshark`.)
-- isql inside the container: `docker exec -it sybase-ase-node-ase bash -lc '. /opt/sap/SYBASE.sh; isql -Usa -Psybase -SDB_TEST'`.
+  independent second opinion on any bytes we produce. Its decoding of the
+  login byte-order fields is unreliable (it reports lint4 = 3 where the byte
+  is 1), so trust `docs/protocol/01` there.
+- `tools/tdsprobe/` sends hand-made token streams, for experiments the
+  driver can't express.
+- isql: `tools/ase.sh isql -q "<sql>"`, or `tools/ase.sh shell` for a shell
+  in the container.

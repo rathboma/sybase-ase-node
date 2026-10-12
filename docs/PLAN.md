@@ -3,25 +3,26 @@
 The milestone plan for `sybase-ase-node`. Each milestone is roughly one PR
 (large ones may be split), leaves `main` releasable, and has acceptance
 criteria that can be checked mechanically. Read
-[`ARCHITECTURE.md`](ARCHITECTURE.md) and [`TESTING.md`](TESTING.md) first.
+[`ARCHITECTURE.md`](ARCHITECTURE.md) and [`TESTING.md`](TESTING.md) first,
+and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 
 ## Status
 
 | # | Milestone | Status |
 |---|---|---|
-| DD | Due diligence: research, spike, captures, plan | ✅ done |
+| DD | Due diligence: research, spike, captures, tools, plan | ✅ done |
 | M0 | Project foundation: toolchain, CI, test harness | ⬜ todo |
 | M1 | Bytes and packet framing | ⬜ todo |
-| M2 | Token parser core and login | ⬜ todo |
+| M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo |
 | M4 | Complete data types and character sets | ⬜ todo |
 | M5 | Parameters and stored procedures | ⬜ todo |
 | M6 | Streaming, cancellation, timeouts, robustness | ⬜ todo |
-| M7 | Password encryption and TLS | ⬜ todo |
+| M7 | TLS | ⬜ todo |
 | M8 | Transactions, session state and Pool | ⬜ todo |
-| M9 | Prepared statements (TDS_DYNAMIC) | ⬜ todo |
+| M9 | Prepared statements (TDS_DYNAMIC) and batched execution | ⬜ todo |
 | M10 | 1.0: docs, examples, compatibility matrix, release | ⬜ todo |
-| later | Bulk copy, cursors, Kerberos, HA/failover | — |
+| later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — |
 
 Legend: ⬜ todo · 🟨 in progress · ✅ done. Update this table and the
 milestone's checkboxes in the same commit as the work.
@@ -29,27 +30,32 @@ milestone's checkboxes in the same commit as the work.
 ## How to work a milestone
 
 1. Read the milestone section below and every doc it lists under *Read
-   first*.
-2. Bring up the test server (`docker compose -f docker/docker-compose.yml up -d --wait`).
-3. Write tests first where you can. Start with capture-replay unit tests
+   first*. The protocol docs are long; read the sections named.
+2. Bring up the test server: `tools/ase.sh up` (or `tools/dev-setup.sh` on a
+   fresh machine).
+3. Before implementing an encoding, look at what jConnect does:
+   `tools/capture-sql.sh [-m psql -p ...] "<sql>"`.
+4. Write tests first where you can. Start with capture-replay unit tests
    (they need no server), then integration tests.
-4. Implement. Keep protocol code sans-I/O (see ARCHITECTURE "Rule 1").
-5. When the protocol docs turn out wrong or incomplete, fix them. When you
+5. Implement. Keep protocol code sans-I/O (see ARCHITECTURE "Rule 1").
+6. When the protocol docs turn out wrong or incomplete, fix them. When you
    confirm a **VERIFY LIVE** item, remove the marker and note the evidence.
-6. All acceptance criteria green: `npm run lint && npm run typecheck && npm test && npm run test:integration`.
-7. Tick the boxes, update the status table, and record any decision in the
+7. All acceptance criteria green: `npm run lint && npm run typecheck && npm test && npm run test:integration`.
+8. Tick the boxes, update the status table, and record any decision in the
    decision log at the bottom. Commit and push.
 
 ---
 
 ## DD: Due diligence ✅
 
-- [x] ASE 16.0 SP03 running in Docker (`blieusong/ase-server`), compose file and test DB init
-- [x] Reference implementations surveyed: SAP/go-dblib, AdoNetCore.AseClient, thda/tds, FreeTDS
-- [x] Wire captures of isql, jConnect 16 and jTDS for 11 scenarios plus encrypted-password logins (`test/fixtures/captures/`)
-- [x] Capture tooling: `tools/capture-proxy.mjs`, `tools/capture-to-pcap.mjs` (tshark decoding), `tools/capture-reference.sh`, `tools/jdbc-capture/Scenarios.java`
-- [x] Spike: dependency-free Node login + `select` (`spike/login-spike.mjs`)
-- [x] Protocol reference docs (`docs/protocol/`), research notes (`docs/research/`)
+- [x] ASE 16.0 SP03 (iso_1) in Docker (`blieusong/ase-server`), compose file, test DB/login init; optional ASE 15.7 (utf8) compose profile
+- [x] Reference implementations surveyed: SAP/go-dblib, AdoNetCore.AseClient, thda/tds, FreeTDS, plus the TDS 5.0 spec (facts only)
+- [x] Wire captures of isql, jConnect 16 and jTDS for 11 scenarios, plus encrypted-password logins and ASE 15.7 captures (`test/fixtures/captures/`)
+- [x] Tools: `tools/ase.sh`, `tools/dev-setup.sh`, `tools/capture-sql.sh`, `tools/capture-dump.mjs`, `tools/capture-proxy.mjs`, `tools/capture-to-pcap.mjs`, `tools/capture-reference.sh`, `tools/jdbc-capture/`, `tools/tdsprobe/`
+- [x] Spike: dependency-free Node login (plaintext and RSA-encrypted), `select`, cancel and logout (`spike/login-spike.mjs`)
+- [x] Protocol reference docs: `docs/protocol/01-packets-and-login.md`, `02-datatypes.md`, `03-commands-and-tokens.md`, mostly verified live
+- [x] Canonical capability set reconciled and verified live (01 §5.4)
+- [x] Research notes: `docs/research/reference-clients.md`, `docs/research/ecosystem.md`
 - [x] Architecture, testing strategy, this plan
 
 ---
@@ -59,12 +65,13 @@ milestone's checkboxes in the same commit as the work.
 **Goal:** an empty-but-real TypeScript library with a test harness, CI with
 a live ASE, and helpers every later milestone uses.
 
-Read first: `docs/research/ecosystem.md` §5 (toolchain) and §6 (licensing), `docs/TESTING.md`.
+Read first: `docs/research/ecosystem.md` §5 (toolchain) and §6 (licensing),
+`docs/TESTING.md`, `test/fixtures/captures/README.md`.
 
 Tasks:
 - [ ] `package.json`: name `sybase-ase-node`, `type: module`,
-      `engines.node: ">=22.12"`, `exports` map with types, `files`, zero
-      runtime deps, `sideEffects: false`
+      `engines.node: ">=22.12"`, `exports` map with types, `files: ["dist"]`,
+      zero runtime deps, `sideEffects: false`
 - [ ] `tsconfig.json` per ecosystem.md §5.2 (strict,
       `noUncheckedIndexedAccess`, `isolatedDeclarations`,
       `erasableSyntaxOnly`); type-check with TypeScript 7 (`npm run typecheck`)
@@ -77,28 +84,28 @@ Tasks:
       `fast-check` for property tests
 - [ ] `test/helpers/chunked.ts`: run a parser over input split at every byte
       boundary and in 1-byte chunks, and assert identical output
-- [ ] `test/helpers/captures.ts`: load `test/fixtures/captures/<client>/<scenario>.jsonl`,
+- [ ] `test/helpers/captures.ts`: load `test/fixtures/captures/<dir>/<name>.jsonl`,
       return the per-direction packet list and reassembled messages
-      (payloads concatenated until EOM)
+      (payloads concatenated until EOM, regardless of packet type; see M2
+      notes), plus the session byte order from login payload byte 124
 - [ ] `test/helpers/server.ts`: integration config from env (`ASE_HOST`,
       `ASE_PORT`, `ASE_USER`, `ASE_PASSWORD`, `ASE_DATABASE`, `ASE_SA_PASSWORD`)
       with the docker defaults
 - [ ] GitHub Actions: `lint + typecheck + unit + check:package` on Node 22,
       24 and 26 (Linux; unit tests also on macOS and Windows); an
-      `integration` job that starts ASE (`docker compose -f
-      docker/docker-compose.yml up -d --wait` with
-      `ASE_IMAGE=mirror.gcr.io/blieusong/ase-server:latest`) and runs the
-      integration tests. See ecosystem.md §5.6.
-- [ ] `LICENSE` (Apache-2.0 proposed, D9: confirm with the owner first), `NOTICE` (attributions, see ecosystem.md §6),
-      `.gitignore` (`node_modules`, `dist`, `.cache`, `coverage`), `README.md`
-      (status: pre-alpha, link to PLAN)
-- [ ] Move `spike/login-spike.mjs` knowledge into tests later. Keep the spike
-      runnable as a reference until M3 is done, then delete `spike/`.
+      `integration` job matrix over **ASE 16.0** (`docker compose -f
+      docker/docker-compose.yml up -d --wait`) and **ASE 15.7 utf8**
+      (`--profile ase157 up -d --wait ase157`, `ASE_PORT=5015`), with images
+      from `mirror.gcr.io` to avoid Docker Hub limits. See ecosystem.md §5.6.
+- [ ] `LICENSE` (Apache-2.0 proposed, D9: confirm with the owner first),
+      `NOTICE` (attributions, see ecosystem.md §6), `README.md` status update
+- [ ] Keep `spike/login-spike.mjs` runnable as a reference until M3 is done,
+      then delete `spike/` (keep its captures if tests use them)
 
 Acceptance:
 - `npm ci && npm run lint && npm run typecheck && npm test` pass locally and in CI.
-- `npm run test:integration` passes with the docker server, with one test
-  that opens a TCP connection to `ASE_HOST:ASE_PORT`.
+- `npm run test:integration` passes against both docker servers, with one
+  test that opens a TCP connection to `ASE_HOST:ASE_PORT`.
 - A unit test loads every capture fixture and checks that each packet's
   header length matches its byte length and every message ends with EOM.
 
@@ -108,8 +115,9 @@ Acceptance:
 
 **Goal:** sans-I/O byte and packet primitives with exhaustive tests.
 
-Read first: `docs/protocol/01-packets-and-login.md` (packet header, packet
-types, packet size), ARCHITECTURE "Bytes" and "Framing".
+Read first: `docs/protocol/01-packets-and-login.md` §1-3 (transport, packet
+header, packet types and status bits, packet size), ARCHITECTURE "Bytes" and
+"Framing".
 
 Tasks:
 - [ ] `src/protocol/bytes/byte-reader.ts`: chunk-list reader; `u8 i8 u16 i16
@@ -118,12 +126,17 @@ Tasks:
       `NEED_MORE_DATA` sentinel; `compact()` releases consumed chunks
 - [ ] `src/protocol/bytes/byte-writer.ts`: growable, endian-aware writer
 - [ ] `src/protocol/packet.ts`: packet type and status constants, header
-      encode/decode
-- [ ] `PacketReader`: bytes in → `{ type, payload chunks, eom }`
-      (reassembles messages, validates header lengths, rejects lengths < 8
-      or > negotiated max with an `EPROTOCOL` error)
-- [ ] `PacketWriter`: message payload + type → packets of the negotiated size,
-      EOM on the last
+      encode/decode (length always big-endian)
+- [ ] `PacketReader`: bytes in → messages (payload chunks + EOM). Message
+      boundaries come **only from the EOM bit**: the server changed packet
+      type mid-message during login negotiation (01 §2.1). Validate header
+      lengths (`EPROTOCOL` for < 8 or > negotiated size).
+- [ ] `PacketWriter`: message payload + type → packets of the current send
+      size, EOM on the last packet **even when it is exactly full** (go-dblib
+      gets this wrong, 01 §2.3). The send size is 512 until login completes.
+      Never exceed the negotiated size: the server drops the connection
+      (01 §3). A header-only `attention()` packet goes through the same
+      serialized write queue (01 §11).
 - [ ] `src/errors.ts`: `AseError` with `code` (see ecosystem.md §4.3 for the
       code list), `ServerError` subclass, and `isAseError()` brand check.
       Fields only, no behaviour yet.
@@ -139,57 +152,76 @@ Acceptance:
 
 ---
 
-## M2: Token parser core and login
+## M2: Token parser core and login (plaintext + encrypted password)
 
-**Goal:** `connect()` logs in to ASE with a plaintext password and closes
-cleanly; every token that can appear in a login response is parsed.
+**Goal:** `connect()` logs in to ASE with an RSA-encrypted (default) or
+plaintext password and closes cleanly; every token that can appear in a
+login response is parsed.
 
-Read first: `docs/protocol/01-packets-and-login.md` (all),
-`docs/protocol/03-commands-and-tokens.md` (token table, ENVCHANGE, EED,
-DONE, MSG), `docs/research/reference-clients.md` (Login), `spike/login-spike.mjs`.
+Read first: `docs/protocol/01-packets-and-login.md` (all; §5.4 canonical
+capability set, §6 login response, §7 authentication, §11 recommended
+design), `docs/protocol/03-commands-and-tokens.md` §1 (token length classes,
+master table), §5.5 (DONE), §6 (EED), §7.1 (ENVCHANGE),
+`docs/research/reference-clients.md` (Login), `spike/login-spike.mjs`.
 
 Tasks:
-- [ ] Token table (`src/protocol/tokens/index.ts`): every TDS 5.0 token
-      code with its length kind; skip unknown length-prefixed tokens; unknown
-      non-delimited tokens → `EPROTOCOL`
+- [ ] Token length classes from the token byte (03 §1.2), implemented once
+      and used for parsing **and** skipping unknown tokens; unknown tokens in
+      the no-length class (0xC0-0xDF) → `EPROTOCOL` (no way to resync)
 - [ ] `TokenStreamParser` with mark/reset on `NEED_MORE_DATA` and the
-      "wait for the full length" fast path
+      "wait for the full declared length" fast path; always advance by the
+      declared length even if the decoder read fewer bytes (03 §1.2)
 - [ ] Token parsers: `LOGINACK`, `ENVCHANGE`, `EED`, `ERROR`/`INFO` (legacy),
       `DONE`/`DONEPROC`/`DONEINPROC`, `CAPABILITY`, `MSG`, `PARAMFMT`,
-      `PARAMFMT2`, `PARAMS` (enough types for the login key exchange:
-      INT4, LONGBINARY), `CONTROL`, `RETURNSTATUS`
-- [ ] `src/protocol/capabilities.ts`: named request/response capability bits
-      and our default set (see protocol doc). Parse the server's set and
-      expose it as `connection.serverCapabilities`.
-- [ ] Login record builder (`src/protocol/login/login-record.ts`):
-      byte-exact layout, little-endian session, client charset `utf8`,
-      packet size proposal, app/host/program names, language, database
-      (if supported by the login record; otherwise `use` after login)
-- [ ] Transport (`src/transport/`): `net`/`tls` socket, connect timeout,
-      error/close propagation
-- [ ] Session login orchestration: send login, process response; tolerate
-      the server's unsolicited RSA key `MSG`/`PARAMFMT`/`PARAMS`; detect
-      failure (`LOGINACK` status, EED 4002 etc.) → `ELOGIN` error with server
-      message fields; adopt the negotiated packet size and charset
+      `PARAMFMT2`, `PARAMS` (enough types for the key exchange: INT4,
+      LONGBINARY), `CONTROL`, `RETURNSTATUS`
+- [ ] `src/protocol/capabilities.ts`: named request/response capability bits;
+      the **canonical set** from 01 §5.4 as the default; parse the server's
+      echo and expose it as `connection.serverCapabilities`. Never request bit
+      82 (SINT1), 39, 44, 81, 89, 96, 97 or 106; never set response bit 2.
+- [ ] Login record builder (`src/protocol/login/login-record.ts`): byte-exact
+      568-byte layout (01 §4), little-endian session (lint2=3, lint4=1,
+      lflt=10, ldate=9, lflt4=13, ldate4=17), client charset `utf8`,
+      notify-on-change bits on, packet size proposal `"512"` (the server
+      picks; asking above its max fails the login), app/host/program names,
+      language. The login is sent in 512-byte packets.
+- [ ] Transport (`src/transport/`): `net` socket (TLS lands in M7), connect
+      timeout, error/close propagation, custom `socket` hook
+- [ ] Session login orchestration (01 §6-7): success is
+      `LOGINACK status & 0x7F == 5`. An error-severity EED during login does
+      not by itself mean failure. On status 6 → `ELOGIN` with the server
+      message fields. On status 7 (negotiate) run the password-encryption
+      exchange.
+- [ ] **Encrypted password (ENCRYPT3)** per 01 §7.2: RSA-OAEP(SHA-1) of
+      `nonce ‖ password` with the server's PKCS#1 key via `node:crypto`, plus
+      the remote-password message. Do not request bit 106 (that selects
+      ENCRYPT4/ODCE). Option `passwordEncryption: 'auto' | 'require' |
+      'disable'` (default `'auto'`, which encrypts whenever the server allows
+      it).
+- [ ] Adopt the negotiated packet size (ENVCHANGE 4) and charset (ENVCHANGE 3)
 - [ ] Post-login setup batch: `set textsize 2147483647` plus configurable
       `set` options (decide the defaults for `quoted_identifier`,
-      `ansinull`, `chained`; record the decision)
+      `ansinull`, `chained`; record the decision). Use SQL, not OPTIONCMD
+      (go-dblib's OPTIONCMD numbering is wrong, 03 §7.2).
 - [ ] `connection.close()`: `TDS_LOGOUT`, await `DONE`, end socket; also
       `destroy()` for hard close
 - [ ] `Connection` exposes `serverInfo` (`version` from LOGINACK, `tdsVersion`,
-      `packetSize`, `charset`, `database`, `spid` if cheaply available)
+      `packetSize`, `charset`, `database`, `spid`)
 
 Acceptance:
 - Capture replay: the login responses of all `isql`, `jconnect` (big-endian)
-  and `jtds` fixtures parse into the expected token sequences, at every
-  chunk boundary.
-- Our login message for fixed inputs (host, pid, app name, user, password)
-  matches the isql/jTDS login record field by field. Differences are listed
-  in a test comment and justified.
+  and `jtds` fixtures (including `encrypted-password`) parse into the
+  expected token sequences, at every chunk boundary.
+- Our login record for fixed inputs matches `spike/captures/login-select1.txt`
+  byte for byte, and the isql/jTDS login records field by field. Differences
+  are listed in a test comment and justified.
 - Integration: login as `sa` and as `ase_test` (database `ase_node_test`),
-  wrong password → `ELOGIN` with the server message number; connect to a
-  closed port → `ECONNECT` within the connect timeout; `close()`
-  sends LOGOUT and the server ends the session.
+  with encryption and without; wrong password → `ELOGIN` with the server
+  message number; a serial test sets `net password encryption reqd = 1`,
+  checks that encrypted login works and plaintext fails (error 1640), then
+  restores 0; connect to a closed port → `ECONNECT` within the connect
+  timeout; `close()` sends LOGOUT and the server ends the session; the same
+  suite passes against the ASE 15.7 server.
 
 ---
 
@@ -198,25 +230,30 @@ Acceptance:
 **Goal:** `conn.query(sql)` returns typed rows for the common types, with
 multiple result sets, row counts, messages and server errors.
 
-Read first: `docs/protocol/03-commands-and-tokens.md` (LANGUAGE, ROWFMT,
-ROWFMT2, ROW, DONE semantics, EED, ORDERBY), `docs/protocol/02-datatypes.md`
-(type table, core types), ARCHITECTURE "Session layer" and "Public API".
+Read first: `docs/protocol/03-commands-and-tokens.md` §1.4, §2, §5, §6;
+`docs/protocol/02-datatypes.md` §0, §2, §3.1-3.10; ARCHITECTURE "Session
+layer" and "Public API"; ecosystem.md §3.3 (consumer needs).
 
 Tasks:
 - [ ] `TDS_LANGUAGE` request encoder
-- [ ] Custom transport hook `socket: () => Promise<Duplex>` (Beekeeper SSH
-      tunnels) and `database` option (`use` after login if the login
-      record can't carry it)
-- [ ] `ROWFMT`, `ROWFMT2` → `ColumnMetadata` (name, label, table/schema/db
+- [ ] `database` option (`use` after login)
+- [ ] `ROWFMT`, `ROWFMT2` → `ColumnMetadata` (label, name, catalog/schema/table
       where ROWFMT2 provides them, type, length, precision, scale, nullable,
-      identity, usertype, status flags); `ROW` decoding; `ORDERBY`/`ORDERBY2`
-- [ ] Core value codecs (decode): INT1/2/4/8, INTN, FLT4/8, FLTN, BIT,
-      CHAR/VARCHAR/LONGCHAR, BINARY/VARBINARY/LONGBINARY, DATETIME/SHORTDATE/
-      DATETIMEN, NUMN/DECN, MONEY/SHORTMONEY/MONEYN, NULL handling
-- [ ] Session response assembly: result sets, `rowsAffected` per DONE
-      (respect `DONE_COUNT`), messages (info vs error by severity, see
-      protocol doc), `RETURNSTATUS`, request end detection,
-      `ENVCHANGE` database tracking (`use db`)
+      identity, usertype, status flags); `ROW` decoding; `ORDERBY`/`ORDERBY2`;
+      `TABNAME`/`COLINFO` (browse mode) parsed or skipped
+- [ ] Core value codecs (decode), keyed on the **type token** with usertype
+      only as a hint (02 §0.2): INT1/2/4/8, INTN, FLT4/8, FLTN, BIT,
+      CHAR/VARCHAR and **LONGCHAR** (with client charset utf8 every
+      char/varchar column arrives as LONGCHAR, 02 §0.10),
+      BINARY/VARBINARY/LONGBINARY, DATETIME/SHORTDATE/DATETIMEN (ms =
+      floor(ticks·10/3)), NUMN/DECN (big-endian magnitude), MONEY/SHORTMONEY/
+      MONEYN (high half first). A zero length means NULL.
+- [ ] Session response assembly: result sets; row counts **only** from DONE
+      tokens with `DONE_COUNT` (the count is garbage otherwise); messages
+      (info vs error by severity, 03 §6.3); `RETURNSTATUS`; end of request =
+      EOM consumed with a final `DONE` **or** `DONEPROC` without `MORE`
+      (never assume which, 03 §5.6); `ENVCHANGE` database tracking;
+      `inTransaction` from `DONE_INXACT` (TranState values per 03 §5.5)
 - [ ] Request queue: one request at a time, FIFO; requests issued during
       login wait for it
 - [ ] Public API v0 (shapes from ecosystem.md §4.3): `connect(options)`,
@@ -225,16 +262,19 @@ Tasks:
       `ColumnMetadata`, `conn.on('message')`, `conn.close()`/`destroy()`.
       Server error → reject with `ServerError` (all fields, messages, partial
       results) only after draining to the final DONE.
-- [ ] Debug hook (`config.debug`) emitting packet/token/state events
+- [ ] Debug hook (`config.debug`) emitting packet/token/state events, and a
+      helper that writes capture-proxy-compatible JSONL
 - [ ] Delete `spike/` once its scenarios are covered by tests
 
 Acceptance:
 - Capture replay: `select1`, `multi`, `error`, `dml` and `tx` responses
-  from all three clients decode to the values the JDBC harness printed.
+  from all three clients decode to the values the JDBC harness printed
+  (`tools/capture-sql.sh -j` gives jConnect's values as JSON).
 - Integration: one test per core type selecting literals and `null`;
   multi-statement batch with `print` and `raiserror` (severity 10 and 16)
   between selects; `use` updates `conn.database`; a 10k-row select; error in
-  the middle of a batch (results before it are kept on the error).
+  the middle of a batch (results before it are kept on the error); `''`
+  comes back as `' '` (documented ASE behaviour).
 
 ---
 
@@ -243,41 +283,48 @@ Acceptance:
 **Goal:** every ASE 16 datatype decodes losslessly; text is right in
 every supported charset.
 
-Read first: `docs/protocol/02-datatypes.md` (all),
-`docs/research/reference-clients.md` (Character sets, utf8 server recipe).
+Read first: `docs/protocol/02-datatypes.md` (all, especially §3.7-3.15, §4,
+§5, §6, §8 open items), `docs/research/ecosystem.md` §5.7.
 
 Tasks:
 - [ ] Remaining types: UINT2/4/8, UINTN, INT8, DATE/TIME/DATEN/TIMEN,
-      BIGDATETIME/BIGTIME (µs), unichar/univarchar (UTF-16 via usertype),
-      TEXT/IMAGE/UNITEXT (text pointer + timestamp), XML, timestamp
-      (varbinary(8) usertype 80), sysname/longsysname, LONGCHAR > 255,
-      SENSITIVITY/BOUNDARY (decode as strings), and BLOB (0x24) if the
-      server can emit it without locator capabilities
-- [ ] Type-mapping options: `bigint: 'bigint'|'string'|'number'`,
-      `decimal: 'string'|'number'`, `dateStrings`, `useUTC`
+      BIGDATETIME/BIGTIME (µs since 0000-01-01 / since midnight),
+      unichar/univarchar (LONGBINARY usertype 34/35, UTF-16 in session byte
+      order, surrogate pairs; never size buffers from maxlen), TEXT/IMAGE/
+      UNITEXT (text pointer + timestamp), XML, timestamp (varbinary(8)
+      usertype 80), sysname/longsysname, SENSITIVITY/BOUNDARY, TDS_BLOB (0x24)
+      as far as the server sends it without locators
+- [ ] Tests asserting the **wire type** for each SQL type under the canonical
+      capability set, so capability regressions (silent downgrades, 02 §6)
+      are caught
+- [ ] Type-mapping options: `types.bigint: 'bigint'|'string'|'number'`,
+      `types.decimal: 'string'|'number'`, `types.dateTime: 'date'|'string'`,
+      `types.timeZone: 'utc'|'local'`
 - [ ] Charset handling: request `utf8`; on refusal fall back to the server
       charset; built-in codecs for utf8/iso_1/ascii_8; `codec` option and
       lazy optional `iconv-lite` for the rest (D13, `ECHARSET` if missing).
-      Beware: Node's `TextDecoder('windows-1252')` maps 0x80 wrongly (see
-      ecosystem.md §5.7).
-- [ ] Derived Docker image `docker/utf8/` (utf8 default charset, recipe in
-      reference-clients.md) and a CI matrix entry
-- [ ] Differential "oracle" mode for `tools/jdbc-capture` (JSON output) and an
-      opt-in test that compares our results with jConnect's for a corpus of
-      queries (`RUN_DIFFERENTIAL=1`)
+      Beware Node's `TextDecoder('windows-1252')` (ecosystem.md §5.7) and
+      iconv-lite's `greek8`/`turkish8` mappings (02 §5.4).
+- [ ] utf8-server coverage via the ASE 15.7 compose profile. Optionally add a
+      derived ASE 16 utf8 image (recipe in reference-clients.md).
+- [ ] Differential test runner: compare our decoded values with jConnect's
+      (`tools/capture-sql.sh -j` / `Scenarios.java` JSON mode) for a corpus of
+      queries, opt-in via `RUN_DIFFERENTIAL=1`
 
 Acceptance:
 - Capture replay: `alltypes` and `lob` from all three clients decode to the
-  expected values (expected JSON next to fixtures).
+  expected values (expected JSON next to the fixtures).
+- Golden vectors from 02 Appendix A decode correctly in both byte orders.
 - Integration: for every type in `systypes` (ASE 16), a table round-trip
-  (insert literals → select) at min/max/null/empty/boundary values (dates
-  0001-01-01 and 9999-12-31, datetime 1753-01-01, money extremes,
-  numeric(38,*) extremes, 16 KB text, 1 MB image, non-BMP characters in
-  unitext/univarchar).
-- Integration on the utf8 server: non-Latin text in varchar round-trips.
-- On the iso_1 server with client charset utf8: `é` round-trips, and a
-  character not representable in iso_1 yields the server's documented
-  conversion behaviour (assert and document it).
+  (insert literals → select) at min/max/null/boundary values (dates
+  0001-01-01 and 9999-12-31, datetime 1753-01-01, all 300 datetime tick
+  values, money extremes, numeric(38,*) extremes, 16 KB text, 1 MB image,
+  non-BMP characters in unitext/univarchar).
+- Integration on the utf8 server (15.7): non-Latin text in varchar
+  round-trips.
+- On the iso_1 server with client charset utf8: `é` round-trips. A string
+  the server charset can't represent behaves as documented (02 §5.3), and
+  the test asserts it.
 
 ---
 
@@ -285,38 +332,47 @@ Acceptance:
 
 **Goal:** safe parameterised queries and RPC calls with output params.
 
-Read first: `docs/protocol/03-commands-and-tokens.md` (LANGUAGE with params,
-DBRPC/DBRPC2, PARAMFMT/PARAMFMT2/PARAMS, RETURNSTATUS, output params),
-`docs/protocol/02-datatypes.md` (encoding), `docs/research/reference-clients.md`
-(parameterised statements, stored procedures).
+Read first: `docs/protocol/03-commands-and-tokens.md` §2.2, §3, §4.6;
+`docs/protocol/02-datatypes.md` §3.16 (parameter encoding recipe), §5.3,
+§0.11-0.15; `docs/research/reference-clients.md` (parameterised statements,
+stored procedures).
 
 Tasks:
-- [ ] `src/sql/placeholders.ts`: rewrite `?` (positional) and `:name`/`@name`
-      (named; decide the syntax, see open questions) to `@p0...`, skipping
-      string literals, quoted identifiers, `--` and `/* */` comments, and
-      bracketed identifiers. Property-based tests.
-- [ ] Parameter encoders for every type; JS→TDS type inference (number →
-      INTN or FLTN, bigint → INT8, string → VARCHAR or LONGCHAR by length (and
-      UNIVARCHAR when the server charset can't represent it?), Buffer →
-      VARBINARY/LONGBINARY, boolean → BIT, Date → BIGDATETIME (as jConnect
-      does), null → typed NULL); explicit types via `sql.Int`,
-      `sql.NVarChar(n)`, `sql.Decimal(p,s)`, `sql.DateTime`...
-- [ ] Language + params request (`TDS_LANGUAGE` status 0x01 + `PARAMFMT`
-      (`PARAMFMT2` when needed) + `PARAMS`)
-- [ ] `conn.callProcedure(procName, params)`: `TDS_DBRPC` (or `DBRPC2` for long
-      names), input and output params (`sql.Output(type)`), `returnStatus`,
-      `output` values, result sets
-- [ ] Max params check (server limit) and clear errors for unsupported JS
-      values
+- [ ] `src/sql/placeholders.ts`: rewrite `?` (positional) and named params to
+      `@p1...@pN` (or `@p0...`; every parameter sent must be **named and
+      referenced** in the SQL or the server rejects the batch, 03 §2.2),
+      skipping string literals, quoted identifiers, `--` and `/* */`
+      comments, and bracketed identifiers. Property-based tests.
+- [ ] Parameter encoders for every type (02 §3.16). JS→TDS inference:
+      number → INTN or FLTN; bigint → INT8; string → VARCHAR/LONGCHAR, but
+      as **LONGBINARY usertype 35 (UTF-16)** when the server charset can't
+      represent it (otherwise error 2402 aborts the batch); Buffer →
+      VARBINARY/LONGBINARY; boolean → BIT; Date → BIGDATETIME (as jConnect
+      does); null → typed NULL. Explicit types via `sql.Int`,
+      `sql.UniVarChar(n)`, `sql.Decimal(p,s)`, `sql.DateTime`... Never emit
+      SINT1 (use INTN(2)). Normalise smalldatetime values client-side (the
+      server doesn't validate them).
+- [ ] Large parameters: LONGCHAR/LONGBINARY are silently truncated at 16 384
+      bytes, so larger values go as `TDS_BLOB` (0x24) with the chunk rules
+      of 02 §3.13 (high bit on every data chunk, terminating `00000000`)
+- [ ] Language + params request (`TDS_LANGUAGE` status 0x01 + `PARAMFMT2` (or
+      `PARAMFMT`) + `PARAMS`)
+- [ ] `conn.callProcedure(procName, params)`: `TDS_DBRPC` (or `DBRPC2` for
+      long names), input and output params (`sql.Output(type)`),
+      `returnStatus`, `outputParams` (PARAMFMT2/PARAMS after RETURNSTATUS;
+      RETURNVALUE if WIDETABLE wasn't granted), result sets. The response ends
+      with `DONE`, not `DONEPROC`.
+- [ ] Clear `EPARAM` errors for unsupported JS values and over-limit counts
 
 Acceptance:
 - Unit: encoder output for the `prepared` and `proc` scenarios matches
   jConnect's/jTDS's request bytes (allowing for byte order and for our
   documented choice of types).
-- Integration: round-trip every type as a parameter (`select @p0`), and
+- Integration: round-trip every type as a parameter (`select @p1`), and
   through `insert ... values (?)` then select; injection attempts are
-  inert; procedure with input, output and return status; procedure name
-  longer than 30 characters; 1000 parameters.
+  inert; non-Latin strings on the iso_1 server; a 1 MB text parameter;
+  procedure with input, output and return status; procedure name longer
+  than 30 characters; 1000 parameters.
 
 ---
 
@@ -325,9 +381,9 @@ Acceptance:
 **Goal:** large results with bounded memory; cancel and timeouts that
 leave the connection usable; no hangs on any failure.
 
-Read first: `docs/protocol/03-commands-and-tokens.md` (cancel/attention),
-`docs/protocol/01-packets-and-login.md` (attention packet),
-`docs/research/reference-clients.md` (Cancel).
+Read first: `docs/protocol/03-commands-and-tokens.md` §8 (cancel), §0.8
+(streaming); `docs/protocol/01-packets-and-login.md` §10 (attention);
+`docs/research/ecosystem.md` §2.3-2.4 (tedious lessons).
 
 Tasks:
 - [ ] `conn.execute(sql, params)` → `Execution`: an async iterable of
@@ -335,12 +391,15 @@ Tasks:
       plus `rows()`, `collect()` and `cancel()`. Pause the socket above
       `highWaterMark` buffered rows, and cancel (ATTN) when the consumer
       breaks out of the loop. Reimplement `query()` as `execute().collect()`.
-- [ ] `cancel()` and `AbortSignal` support on every request: send ATTN, drain
-      to `DONE`+`DONE_ATTN`, reject with `ECANCEL`; handle a
-      cancel racing natural completion
+- [ ] `cancel()` and `AbortSignal` on every request (03 §8.2): send the
+      header-only ATTN packet (type 6, status 0x05; jConnect's 0x01 also
+      works), never between the packets of a request being written; discard
+      tokens until a DONE* with `DONE_ATTN` (or a packet with ATTNACK);
+      reject with `ECANCEL`. An ATTN sent after the response completed still
+      gets its own ack message, which must be consumed.
 - [ ] `timeoutMs` per request and `requestTimeoutMs` default (cancel on
-      expiry), `cancelTimeoutMs` (destroy the socket if the ATTN ack never
-      comes), `connectTimeoutMs`, `keepAlive`, `ping()`
+      expiry), `cancelTimeoutMs` (destroy the socket if the ack never comes),
+      `connectTimeoutMs`, `keepAlive`, `ping()`
 - [ ] Socket errors and server disconnects mid-response: reject the in-flight
       and queued requests, connection → `closed`
 - [ ] Fuzz tests: corrupted/truncated fixtures → `EPROTOCOL`, never a
@@ -350,40 +409,37 @@ Tasks:
 
 Acceptance:
 - Integration: cancel `waitfor delay '00:01:00'` within 1 s and run another
-  query on the same connection; cancel mid-stream of a 1M-row result;
-  timeout fires; streaming 1M rows keeps RSS growth below ~50 MB; killing
-  the server session (`kill <spid>` from another connection) rejects the
-  in-flight request with `ESOCKET`/`ECLOSED`.
+  query on the same connection; cancel mid-stream of a large result; cancel
+  racing completion; timeout fires; streaming 1M rows keeps RSS growth
+  below ~50 MB; killing the server session (`kill <spid>` from another
+  connection) rejects the in-flight request with `ESOCKET`/`ECLOSED`.
+- Unit: replay of `jconnect/cancel` and `spike/captures/cancel-attention.txt`.
 
 ---
 
-## M7: Password encryption and TLS
+## M7: TLS
 
-**Goal:** connect to servers that require password encryption and/or TLS.
+**Goal:** connect to ASE servers that only accept TLS.
 
-Read first: `docs/protocol/01-packets-and-login.md` (authentication, TLS),
-`spike/login-spike.mjs --encrypt`, the `encrypted-password` captures.
+Read first: `docs/protocol/01-packets-and-login.md` §8 (TLS starts at the
+first byte; no pre-login).
 
 Tasks:
-- [ ] Encrypted-password login (RSA, negotiated via `TDS_MSG` +
-      PARAMFMT/PARAMS; the variants the protocol doc describes, using
-      `node:crypto`). Option `passwordEncryption: 'auto' | 'require' |
-      'disable'`, with `auto` encrypting when the server offers a key.
-- [ ] TLS: `tls: true | tls.ConnectionOptions` passed straight to
-      `tls.connect` (TLS from the first byte), error code `ETLS`
-- [ ] Test infra: a serial integration test that turns on
-      `net password encryption reqd` and restores it; derived Docker image
-      `docker/tls/` with a self-signed cert and an `ssl` listener (spike
-      first: the developer edition may or may not allow SSL without a
-      license option; record the result)
+- [ ] Spike first: can the developer-edition container serve an `ssl`
+      listener (certificate in `$SYBASE/$SYBASE_ASE/certificates`, `sp_configure
+      'enable ssl'`, interfaces/`sp_listener` with the `ssl` filter, restart)?
+      Record the result in 01 §8.
+- [ ] `tls: true | tls.ConnectionOptions` passed straight to `tls.connect`;
+      error code `ETLS`; `servername` defaults to `host`
+- [ ] If the spike succeeds: derived image `docker/tls/` with a generated CA +
+      server cert, compose profile, CI job. If not: document that TLS is
+      tested only against a TLS-terminating proxy (e.g. an `stunnel` sidecar
+      in front of the plain server), and add that sidecar to compose.
 
 Acceptance:
-- Unit: encryption flow replays against the `isql/encrypted-password` and
-  `jconnect/encrypted-password` captures (with the RNG stubbed where
-  needed).
-- Integration: login succeeds with `net password encryption reqd = 1`, and
-  plaintext login is refused with a clear error in that mode; TLS login and
-  query against the TLS image (if feasible) with CA validation on.
+- Integration (against whichever TLS setup the spike enabled): login and
+  query with CA validation on; a wrong CA → `ETLS`; plaintext to a TLS port
+  fails fast with a clear error.
 
 ---
 
@@ -391,56 +447,67 @@ Acceptance:
 
 **Goal:** first-class transactions and a production-ready pool.
 
-Read first: `docs/protocol/03-commands-and-tokens.md` (transactions, chained
-mode, OPTIONCMD, DONE_INXACT), `docs/research/ecosystem.md` (API shape,
-consumer needs).
+Read first: `docs/protocol/03-commands-and-tokens.md` §5.5 (TranState),
+§7.2 (OPTIONCMD), §11.4 (transactions, chained mode); `docs/research/ecosystem.md`
+§3.3 and §4.3 (consumer needs, pool API).
 
 Tasks:
 - [ ] `conn.beginTransaction()/commit()/rollback()`, `conn.transaction(fn)`
       helper, savepoints (`save tran`), isolation level option; track
       `inTransaction` from `DONE_INXACT`
 - [ ] Chained-mode support (`set chained on`) as a connection option,
-      documented as the JDBC-autocommit-off equivalent
+      documented as the JDBC-autocommit-off equivalent (jConnect and jTDS
+      both use it)
 - [ ] `createPool(options)` per ecosystem.md §4.3: min/max, acquire, idle and
       max-lifetime timeouts, `validate: 'onAcquire'`, FIFO waiters,
       `pool.query/execute/withConnection/transaction`, `stats`, `end()`,
       `AsyncDisposable`
 - [ ] Reset on release: roll back open transactions, restore the database,
       reapply session options. TDS 5.0 has no reset-connection flag like
-      MS-SQL's, so this is SQL-level: decide and document.
+      MS-SQL's, so this is SQL-level. Document what can't be reset (temp
+      tables, `set` options changed by the user).
 
 Acceptance:
 - Integration: commit/rollback visibility from a second connection;
   nested `begin tran` semantics; error inside `transaction(fn)` rolls back;
-  pool under 50 concurrent requests with max 5 connections; a connection
-  released mid-transaction is rolled back before reuse.
+  a statement-aborting error inside a transaction leaves the transaction
+  open (TranState 4) and the API reflects it; pool under 50 concurrent
+  requests with max 5 connections; a connection released mid-transaction
+  is rolled back before reuse.
 
 ---
 
-## M9: Prepared statements (TDS_DYNAMIC)
+## M9: Prepared statements (TDS_DYNAMIC) and batched execution
 
 **Goal:** `conn.prepare(sql)` for repeated execution, matching jConnect's
-wire behaviour.
+wire behaviour, and fast multi-row execution.
 
-Read first: `docs/protocol/03-commands-and-tokens.md` (Dynamic SQL),
-`docs/research/reference-clients.md` (Parameterised statements), the
+Read first: `docs/protocol/03-commands-and-tokens.md` §4 (all, especially
+§4.3 server-side rules), §2 (batched language params, status 0x04);
+`docs/research/reference-clients.md` (parameterised statements); the
 `dml` captures.
 
 Tasks:
-- [ ] `TDS_DYNAMIC`/`TDS_DYNAMIC2` prepare (`create proc <id> as ...`),
-      execute with params (omitting PARAMFMT on re-execute when the server
-      allows it), deallocate; statement id generation; describe in/out if
-      supported
-- [ ] `PreparedStatement` API: `query(params)`, `execute(params)`, `close()`; auto-deallocate
-      on connection close; fall back to language+params when prepare fails
-      (as jConnect does) or surface the error (decide)
-- [ ] Benchmark prepared vs language+params for a 10k-row insert loop
+- [ ] `TDS_DYNAMIC2` (fall back to `TDS_DYNAMIC`) prepare, **always** in the
+      form `create proc <id> as <sql>` (a bare prepare executes immediately,
+      and a bare prepare containing `?` crashed the server task, 03 §4.3);
+      execute with params; deallocate; statement-id generation within the
+      server's limits
+- [ ] `PreparedStatement` API: `query(params)`, `execute(params)`, `close()`;
+      auto-deallocate on connection close. ASE only allows `?` in WHERE,
+      UPDATE SET and INSERT VALUES, so decide whether a failed prepare falls
+      back to language+params (as jConnect does) or surfaces the error, and
+      record the decision.
+- [ ] `conn.executeMany(sql, rows)`: batched parameter sets in one request
+      (language status 0x04, 03 §0.8/§2), the cheap alternative to bulk copy
+- [ ] Benchmark prepared vs language+params vs `executeMany` for 10k inserts
 
 Acceptance:
 - Unit: our dynamic prepare/execute/deallocate bytes match the jConnect/jTDS
   `dml` captures (modulo ids and byte order).
 - Integration: prepared insert executed 1000 times; statement reuse across
-  different param values; prepare error surfaces cleanly.
+  different param values; a prepare error surfaces cleanly; `executeMany`
+  inserts 10k rows and reports per-row counts.
 
 ---
 
@@ -449,9 +516,11 @@ Acceptance:
 Tasks:
 - [ ] README with quick start, API reference (TypeDoc), examples (including
       Beekeeper-style catalog queries: databases, tables, columns, indexes,
-      procedures via `sp_*` / system tables)
-- [ ] Compatibility matrix run: ASE 16.0 SP03 (iso_1, utf8), 16.0 SP02, 15.7;
-      publish results in the README
+      procedures via `sp_*` / system tables), and the ASE gotchas from
+      ecosystem.md §3.5 (`;` is not a separator, `TOP`/`rows limit`
+      pagination, `''` → `' '`)
+- [ ] Compatibility matrix run: ASE 16.0 SP03 (iso_1), 16.0 SP02
+      (`datagrip/sybase:16.0`), 15.7 (utf8); publish the results in the README
 - [ ] Release workflow (npm provenance), CHANGELOG, semver policy, `0.x` →
       `1.0.0`
 
@@ -459,11 +528,11 @@ Tasks:
 
 ## Later (post-1.0, not planned in detail)
 
-- Bulk copy (`insert bulk`, packet type 0x07), the fast path for imports
-- Server-side cursors (`TDS_CURDECLARE`...), only if needed beyond streaming
-- Kerberos / LDAP / SSO auth
+- Bulk copy (`insert bulk`, packet type 0x07), estimated at 2-4 weeks (03 §10)
+- Server-side cursors (`TDS_CURDECLARE`...), only if needed beyond streaming (03 §9)
+- LOB locators (`set send_locator on`, BLOB types 6/7/8, capability 101)
+- Kerberos / LDAP / SSO auth; ODCE (ENCRYPT4 + command encryption)
 - HA failover / login redirection (Cluster Edition), `TDS_EVENTNOTICE`
-- LOB locators (ASE 16 locators, `TDS_BLOB` streaming)
 
 ---
 
@@ -471,14 +540,17 @@ Tasks:
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Undocumented or misdocumented protocol details | wrong values, hangs | captures from SAP clients as ground truth; VERIFY LIVE discipline; tshark as independent decoder |
-| Password-encryption variants differ by server version/config | can't log in to some servers | spike proved one variant on 16.0 SP03; capture jConnect against other versions (SP02 image, 15.7) in M7 |
-| The `blieusong/ase-server` image disappears from Docker Hub | no CI server | `mirror.gcr.io` copy; `datagrip/sybase` images as fallback; the blieusong Dockerfile can rebuild from SAP's (free, registration-required) developer edition installer. Don't re-host SAP binaries ourselves. |
-| Docker Hub rate limits in CI | flaky CI | `ASE_IMAGE` override to `mirror.gcr.io`, retry pull |
-| Charset conversion edge cases on old servers | mojibake | utf8-by-default with explicit fallback; tests on iso_1 and utf8 servers |
+| Undocumented or misdocumented protocol details | wrong values, hangs | captures from SAP clients as ground truth; VERIFY LIVE discipline; tshark and `capture-dump` as independent decoders |
+| Capability bits silently change wire types (bigint → NUMN, unitext → IMAGE, strings truncated to 255...) | wrong or lossy values | one canonical capability set (01 §5.4, verified live); M4 tests assert the wire type for every SQL type |
+| Server-side crashes or connection drops on unusual requests (bare dynamic prepare with `?`, SINT1 parameters) | lost sessions | the documented rules (always `create proc` prefix, never SINT1); fuzz and integration tests stay on documented paths |
+| Password-encryption variants differ by client capability/server version | can't log in to some servers | ENCRYPT3 and ENCRYPT4 proved on 16.0 SP03; jConnect uses the same MSG 30/31 exchange on 15.7; M2 tests run against 15.7 too |
+| The `blieusong/ase-server` / `datagrip/sybase` images disappear from Docker Hub | no CI server | `mirror.gcr.io` copies; the blieusong Dockerfile can rebuild from SAP's (free, registration-required) developer edition installer. Don't re-host SAP binaries ourselves. |
+| Docker Hub rate limits in CI | flaky CI | `tools/ase.sh`/`lib.sh` fall back to `mirror.gcr.io`; CI pulls from the mirror |
+| Charset edge cases (non-Latin params on iso_1 servers, legacy charsets) | errors or mojibake | utf8 client charset; UTF-16 params for unrepresentable strings; tests on iso_1 and utf8 servers |
 | Decoding performance in JS | slow large reads | sans-I/O hot path with no per-value closures; benchmark in M6 |
+| TLS can't be enabled in the developer-edition container | TLS untested | M7 spike; stunnel-sidecar fallback |
 | Licensing contamination | legal | clean-room rules in CLAUDE.md; only Apache/BSD sources may inform structure; no decompilation |
-| Spec document is "Sybase Confidential" | legal | never committed; refer by name only; protocol docs are written from implementations and observation |
+| Spec document is "Sybase Confidential" | legal | never committed; cited by title/page only; protocol docs are in our own words |
 
 ## Open questions
 
@@ -486,24 +558,27 @@ Record answers in the decision log when resolved.
 
 1. Named parameter syntax for `query()`: `@name` (native ASE, natural for
    users, but ambiguous with local variables in batches) vs `:name`. *Lean:*
-   support `?` positional plus `@name` when params is an object, documenting
-   that `declare @x` in the same batch conflicts. (M5)
-2. Default `quoted_identifier` on/off after login (jConnect/jTDS turn it on).
-   (M2)
+   `?` positional plus `@name` when params is an object, documenting that
+   `declare @x` in the same batch conflicts. (M5)
+2. Default `quoted_identifier` on/off after login (jConnect/jTDS turn it on;
+   Beekeeper wants it on). (M2)
 3. Date handling default: `Date` as UTC vs local vs strings (Beekeeper wants
    strings, so `types.dateTime: 'string'` must be first-class). (M4)
-4. Does ASE developer edition allow SSL listeners without a license key? (M7)
-5. Should `execute()` offer `errors: 'report'` so GUIs keep later result sets
+4. Should `execute()` offer `errors: 'report'` so GUIs keep later result sets
    after an earlier statement fails? (M6)
+5. Password bytes for non-ASCII passwords: client charset, UTF-8 or Latin-1?
+   (01 §7.2, VERIFY LIVE) (M2)
+6. Does the 16 KiB LONGCHAR/LONGBINARY parameter cap depend on page size?
+   (02 §8) (M5)
 
 ## Decision log
 
 | # | Decision | Why | Where |
 |---|---|---|---|
 | D1 | Sans-I/O protocol core | capture replay, exhaustive chunk tests, fuzzing | ARCHITECTURE |
-| D2 | Session byte order little-endian | client-chosen and honoured by the server; matches isql/jTDS on x86 | reference-clients.md |
-| D3 | Client charset `utf8` by default | server converts (verified on iso_1); Node handles UTF-8 natively | reference-clients.md |
-| D4 | `query(sql, params)` = LANGUAGE + params, not DYNAMIC | works for `?` anywhere; jConnect/jTDS fall back to it | reference-clients.md |
+| D2 | Session byte order little-endian | client-chosen and honoured by the server for every field except the NUMERIC magnitude and the packet header | 02 §3.1, reference-clients.md |
+| D3 | Client charset `utf8` by default | server converts from any server charset (verified on iso_1, 16.0) | 02 §5, reference-clients.md |
+| D4 | `query(sql, params)` = LANGUAGE + params, not DYNAMIC | works for `?` anywhere; jConnect/jTDS fall back to it | 03 §4.6, reference-clients.md |
 | D5 | One request per connection, FIFO queue; concurrency via Pool | TDS dialog is half-duplex | ARCHITECTURE |
 | D6 | Exact numerics as strings, bigint as `bigint` by default | lossless by default | ARCHITECTURE |
 | D7 | Zero runtime dependencies | Electron/embedded consumers, supply chain | ARCHITECTURE |
@@ -513,3 +588,7 @@ Record answers in the decision log when resolved.
 | D11 | API per ecosystem.md §4.3: buffered `query()`, streaming `execute()`, `callProcedure()`, `AseError` with `code` | GUI and library consumers; no callbacks | ecosystem.md §4 |
 | D12 | `query()` rejects with `ServerError` (partial results + messages attached) after draining to the final DONE | the connection stays usable; matches mssql | ecosystem.md §4.3 |
 | D13 | Legacy charsets beyond utf8/iso_1/ascii go through a `codec` hook, with `iconv-lite` as an optional peer | zero deps for the common case | ecosystem.md §5.7 |
+| D14 | One canonical capability set (01 §5.4): WIDETABLE, INT8, unsigned, DATE/TIME, BIGDATETIME+USECS, UNITEXT...; response NO_TDSCONTROL + NOTDSDEBUG; never SINT1/106/NOEED | native types, ROWFMT2 metadata, no silent downgrades | 01 §5.4, 02 §6, 03 §0 |
+| D15 | Encrypt passwords by default (ENCRYPT3, RSA-OAEP SHA-1 via node:crypto); plaintext only when the server doesn't offer it or the user disables it | works on every tested server, required where `net password encryption reqd` is set | 01 §7 |
+| D16 | End of request = EOM consumed; never key on a specific DONE flavour; message boundaries from EOM only, never packet type | observed DONE vs DONEPROC endings, and a packet-type switch mid-login | 01 §2.1, 03 §5.6 |
+| D17 | Cancel = in-band ATTN packet, then drain to `DONE_ATTN`, always consuming the ack | ASE 16 never sets ATTNACK and acks even when idle | 01 §10, 03 §8 |

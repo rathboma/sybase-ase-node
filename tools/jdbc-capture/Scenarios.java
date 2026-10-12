@@ -1,10 +1,24 @@
-// Runs a fixed set of JDBC scenarios against ASE so the wire traffic of a
-// reference driver (SAP jConnect, jTDS) can be recorded via tools/capture-proxy.mjs.
+// Runs JDBC scenarios against ASE so the wire traffic of a reference driver
+// (SAP jConnect, jTDS) can be recorded via tools/capture-proxy.mjs, and so
+// their decoded results can serve as an oracle for ours.
 // Each scenario uses its own connection, so captures are split per scenario.
 //
 //   java -cp <driver.jar> tools/jdbc-capture/Scenarios.java <jconnect|jtds> <host> <port> [scenario...]
 //
-// Requires a Java 11+ runtime (single-file source launch). The driver jar is
+// Fixed scenarios: see run() below. Ad-hoc scenarios (used by tools/capture-sql.sh):
+//   sql   executes $SQL with Statement.execute
+//   psql  executes $SQL as a PreparedStatement with parameters from $PARAMS:
+//         ";;"-separated "type:value" items, where type is one of int, bigint,
+//         smallint, tinyint, bool, double, real, decimal, string, nstring, date,
+//         time, timestamp, bytes (hex), null (value = java.sql.Types name).
+//         Example: PARAMS='int:42;;string:hi;;decimal:-1.50;;null:VARCHAR'
+//   call  executes $SQL (e.g. "{? = call sp_x(?, ?)}") as a CallableStatement;
+//         $PARAMS as for psql, plus "out:<TYPE>" for output parameters.
+// Env: ASE_USER/ASE_PASSWORD (sa/sybase), ASE_DATABASE (master),
+//      JDBC_PROPS="K=V,K2=V2" (extra driver properties, e.g. ENCRYPT_PASSWORD=true),
+//      JSON=1 prints each result set as one JSON line (columns + rows), for diffing.
+//
+// Requires a Java 17+ runtime (single-file source launch; uses HexFormat). The driver jar is
 // never committed: jTDS comes from Maven Central, jConnect from an ASE install.
 
 import java.sql.*;
@@ -15,6 +29,8 @@ public class Scenarios {
   static int port;
   static final String USER = System.getenv().getOrDefault("ASE_USER", "sa");
   static final String PASS = System.getenv().getOrDefault("ASE_PASSWORD", "sybase");
+  static final String DB = System.getenv().getOrDefault("ASE_DATABASE", "master");
+  static final boolean JSON = "1".equals(System.getenv("JSON"));
 
   static Connection open() throws Exception {
     Properties p = new Properties();
@@ -23,11 +39,11 @@ public class Scenarios {
     String url, cls;
     if (kind.equals("jconnect")) {
       cls = "com.sybase.jdbc4.jdbc.SybDriver";
-      url = "jdbc:sybase:Tds:" + host + ":" + port + "/master";
+      url = "jdbc:sybase:Tds:" + host + ":" + port + "/" + DB;
       p.setProperty("APPLICATIONNAME", "capture-jconnect");
     } else {
       cls = "net.sourceforge.jtds.jdbc.Driver";
-      url = "jdbc:jtds:sybase://" + host + ":" + port + "/master";
+      url = "jdbc:jtds:sybase://" + host + ":" + port + "/" + DB;
       p.setProperty("appName", "capture-jtds");
     }
     // Extra driver properties (e.g. ENCRYPT_PASSWORD=true, DYNAMIC_PREPARE=true)
@@ -45,27 +61,107 @@ public class Scenarios {
     while (true) {
       if (hasRs) {
         try (ResultSet rs = st.getResultSet()) {
-          ResultSetMetaData md = rs.getMetaData();
-          StringBuilder h = new StringBuilder("  cols:");
-          for (int i = 1; i <= md.getColumnCount(); i++)
-            h.append(' ').append(md.getColumnLabel(i)).append(':').append(md.getColumnTypeName(i));
-          System.out.println(h);
-          while (rs.next()) {
-            StringBuilder r = new StringBuilder("  row:");
-            for (int i = 1; i <= md.getColumnCount(); i++) {
-              String v = rs.getString(i);
-              if (v != null && v.length() > 60) v = v.substring(0, 60) + "...(" + v.length() + " chars)";
-              r.append(" | ").append(v);
-            }
-            System.out.println(r);
-          }
+          if (JSON) dumpJson(rs); else dumpText(rs);
         }
       } else {
         int n = st.getUpdateCount();
         if (n == -1) break;
-        System.out.println("  updateCount: " + n);
+        System.out.println(JSON ? "{\"updateCount\":" + n + "}" : "  updateCount: " + n);
       }
       hasRs = st.getMoreResults();
+    }
+  }
+
+  static void dumpText(ResultSet rs) throws SQLException {
+    ResultSetMetaData md = rs.getMetaData();
+    StringBuilder h = new StringBuilder("  cols:");
+    for (int i = 1; i <= md.getColumnCount(); i++)
+      h.append(' ').append(md.getColumnLabel(i)).append(':').append(md.getColumnTypeName(i));
+    System.out.println(h);
+    while (rs.next()) {
+      StringBuilder r = new StringBuilder("  row:");
+      for (int i = 1; i <= md.getColumnCount(); i++) {
+        String v = rs.getString(i);
+        if (v != null && v.length() > 60) v = v.substring(0, 60) + "...(" + v.length() + " chars)";
+        r.append(" | ").append(v);
+      }
+      System.out.println(r);
+    }
+  }
+
+  static String q(String v) {
+    if (v == null) return "null";
+    StringBuilder b = new StringBuilder("\"");
+    for (char ch : v.toCharArray()) {
+      if (ch == '"' || ch == '\\') b.append('\\').append(ch);
+      else if (ch < 0x20) b.append(String.format("\\u%04x", (int) ch));
+      else b.append(ch);
+    }
+    return b.append('"').toString();
+  }
+
+  // One JSON line per result set. Values are strings as JDBC renders them
+  // (getString), binary as lowercase hex, so the output is stable to diff.
+  static void dumpJson(ResultSet rs) throws SQLException {
+    ResultSetMetaData md = rs.getMetaData();
+    int n = md.getColumnCount();
+    StringBuilder out = new StringBuilder("{\"columns\":[");
+    for (int i = 1; i <= n; i++) {
+      if (i > 1) out.append(',');
+      out.append("{\"name\":").append(q(md.getColumnLabel(i)))
+          .append(",\"type\":").append(q(md.getColumnTypeName(i)))
+          .append(",\"jdbcType\":").append(md.getColumnType(i))
+          .append(",\"precision\":").append(md.getPrecision(i))
+          .append(",\"scale\":").append(md.getScale(i))
+          .append(",\"nullable\":").append(md.isNullable(i) == ResultSetMetaData.columnNullable)
+          .append('}');
+    }
+    out.append("],\"rows\":[");
+    boolean first = true;
+    while (rs.next()) {
+      out.append(first ? "[" : ",[");
+      first = false;
+      for (int i = 1; i <= n; i++) {
+        if (i > 1) out.append(',');
+        int t = md.getColumnType(i);
+        if (t == Types.BINARY || t == Types.VARBINARY || t == Types.LONGVARBINARY || t == Types.BLOB) {
+          byte[] bytes = rs.getBytes(i);
+          out.append(bytes == null ? "null" : q(java.util.HexFormat.of().formatHex(bytes)));
+        } else {
+          out.append(q(rs.getString(i)));
+        }
+      }
+      out.append(']');
+    }
+    System.out.println(out.append("]}"));
+  }
+
+  static void bind(PreparedStatement ps, String spec) throws Exception {
+    if (spec == null || spec.isEmpty()) return;
+    int idx = 1;
+    for (String item : spec.split(";;", -1)) {
+      int colon = item.indexOf(':');
+      String type = item.substring(0, colon), v = item.substring(colon + 1);
+      switch (type) {
+        case "int": ps.setInt(idx, Integer.parseInt(v)); break;
+        case "bigint": ps.setLong(idx, Long.parseLong(v)); break;
+        case "smallint": ps.setShort(idx, Short.parseShort(v)); break;
+        case "tinyint": ps.setByte(idx, (byte) Integer.parseInt(v)); break;
+        case "bool": ps.setBoolean(idx, Boolean.parseBoolean(v)); break;
+        case "double": ps.setDouble(idx, Double.parseDouble(v)); break;
+        case "real": ps.setFloat(idx, Float.parseFloat(v)); break;
+        case "decimal": ps.setBigDecimal(idx, new java.math.BigDecimal(v)); break;
+        case "string": ps.setString(idx, v); break;
+        case "nstring": ps.setNString(idx, v); break;
+        case "date": ps.setDate(idx, java.sql.Date.valueOf(v)); break;
+        case "time": ps.setTime(idx, Time.valueOf(v)); break;
+        case "timestamp": ps.setTimestamp(idx, Timestamp.valueOf(v)); break;
+        case "bytes": ps.setBytes(idx, java.util.HexFormat.of().parseHex(v)); break;
+        case "null": ps.setNull(idx, Types.class.getField(v).getInt(null)); break;
+        case "out": ((CallableStatement) ps).registerOutParameter(idx, Types.class.getField(v).getInt(null)); break;
+        default: throw new IllegalArgumentException("unknown param type " + type);
+      }
+      idx++;
     }
   }
 
@@ -92,7 +188,7 @@ public class Scenarios {
           + " convert(int, null) as nulli, convert(varchar(10), null) as nullvc";
 
   static void run(String name) throws Exception {
-    System.out.println("== " + name);
+    if (!JSON) System.out.println("== " + name);
     try (Connection c = open()) {
       switch (name) {
         case "select1":
@@ -178,6 +274,27 @@ public class Scenarios {
           }
           exec(c, "select id, datalength(t) as tl, t, i, u from #lob");
           break;
+        case "sql":
+          exec(c, System.getenv("SQL"));
+          break;
+        case "psql":
+          try (PreparedStatement ps = c.prepareStatement(System.getenv("SQL"))) {
+            bind(ps, System.getenv("PARAMS"));
+            dump(ps, ps.execute());
+          }
+          break;
+        case "call":
+          try (CallableStatement cs = c.prepareCall(System.getenv("SQL"))) {
+            String spec = System.getenv("PARAMS");
+            bind(cs, spec);
+            dump(cs, cs.execute());
+            if (spec != null && !spec.isEmpty()) {
+              String[] items = spec.split(";;", -1);
+              for (int i = 0; i < items.length; i++)
+                if (items[i].startsWith("out:")) System.out.println("  out " + (i + 1) + ": " + cs.getString(i + 1));
+            }
+          }
+          break;
         case "meta":
           DatabaseMetaData md = c.getMetaData();
           System.out.println("  product: " + md.getDatabaseProductVersion());
@@ -201,6 +318,8 @@ public class Scenarios {
     for (String n : names) {
       try {
         run(n);
+      } catch (SQLException e) {
+        System.out.println("  SQLException: " + e.getErrorCode() + " " + e.getSQLState() + " " + e.getMessage().trim());
       } catch (Exception e) {
         System.out.println("  FAILED: " + e);
       }

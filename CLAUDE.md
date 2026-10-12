@@ -19,29 +19,53 @@ without reading its protocol docs: most bugs in this project will be
 | `docs/protocol/*.md` | implementer-ready TDS 5.0 reference (packets/login, datatypes, tokens/commands) |
 | `docs/research/*.md` | due-diligence notes: what SAP's clients send, ecosystem/API/toolchain research |
 | `spike/` | throwaway proof-of-concept from due diligence (known-good login + select). Not shipped. |
-| `tools/` | capture proxy, pcap converter, JDBC scenario harness, reference-capture script |
-| `test/fixtures/captures/` | golden wire captures from isql / jConnect / jTDS |
-| `docker/` | compose file + init SQL for the test server |
+| `tools/` | dev server, capture and protocol-inspection tools (see "Tools" below) |
+| `test/fixtures/captures/` | golden wire captures from isql / jConnect / jTDS (+ README with provenance) |
+| `docker/` | compose file + init SQL for the test servers |
 
-## Test server
+## Test servers
 
 ```sh
-# Docker daemon not running (cloud sandbox)? Start it: `dockerd > /tmp/dockerd.log 2>&1 &`
-docker compose -f docker/docker-compose.yml up -d --wait
-# Docker Hub 429? ASE_IMAGE=mirror.gcr.io/blieusong/ase-server:latest docker compose ...
+tools/dev-setup.sh            # fresh machine: starts dockerd, the ASE server, fetches jTDS
+tools/ase.sh up | down | status | logs | shell
+tools/ase.sh isql -q "select @@version"                      # as sa
+tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
 ```
 
-ASE 16.0 SP03 on `localhost:5000`, server name `DB_TEST`, charset iso_1, 2k
-pages. Logins: `sa`/`sybase`, and `ase_test`/`ase_test_pw1` (owner of
-database `ase_node_test`). isql inside the container:
-`docker exec -it sybase-ase-node-ase bash -lc '. /opt/sap/SYBASE.sh; isql -Usa -Psybase -SDB_TEST'`.
+- **Primary:** ASE 16.0 SP03 on `localhost:5000`, server `DB_TEST`, server
+  charset iso_1, 2k pages. Logins `sa`/`sybase` and `ase_test`/`ase_test_pw1`
+  (owner of database `ase_node_test`). Boots in about 10 s.
+- **Optional:** ASE 15.7 ESD#1 with a **utf8** server charset on
+  `localhost:5015` (`tools/dev-setup.sh --ase157`, or compose profile
+  `ase157`). Logins `sa`/`password` and `ase_test`/`ase_test_pw1` (database
+  `ase_node_test`).
+- Docker Hub rate limits (429) are handled: `tools/ase.sh up` falls back to
+  `mirror.gcr.io`. The daemon isn't running in a fresh cloud sandbox;
+  `tools/ase.sh up` starts it.
+
+## Tools
+
+| Tool | Use it to |
+|---|---|
+| `tools/capture-sql.sh [-c jconnect\|jtds\|isql] [-m sql\|psql\|call] [-p PARAMS] [-j] "<sql>"` | **See how SAP's driver encodes something before you implement it.** Runs one statement through jConnect (default), jTDS or isql behind the capture proxy and prints the token outline. `-j` prints jConnect's decoded results as JSON (an oracle for our decoder). |
+| `tools/capture-dump.mjs <capture.jsonl> [--grep SQL] [--hex] [--conn N]` | Read any capture: messages reassembled to EOM, token outline (EED text, ENVCHANGE, DONE bits, SQL text, RPC names...), optional hex. Handles big-endian (jConnect) sessions. |
+| `tools/capture-proxy.mjs --listen P --target host:port --out f.jsonl` | Record any client's traffic, including our driver's, as JSONL. |
+| `tools/capture-to-pcap.mjs f.jsonl f.pcap`, then `tshark -r f.pcap -d tcp.port==5000,tds -O tds` | Independent decode by Wireshark's TDS dissector (`tools/dev-setup.sh --tshark` installs it). |
+| `tools/capture-reference.sh [client] [scenario...]` | Regenerate the golden fixtures in `test/fixtures/captures/`. |
+| `tools/jdbc-capture/Scenarios.java` | The JDBC scenarios behind the two scripts above (Java 17+). |
+| `tools/tdsprobe/` | Python raw-TDS workbench: hand-craft request tokens and capability bits for VERIFY LIVE experiments the driver can't express yet. |
+| `spike/login-spike.mjs [--encrypt] [--cancel]` | Known-good, dependency-free login + query + cancel + logout in plain Node, with byte-level comments. |
+
+jConnect isn't on Maven Central. The scripts extract it from the
+`datagrip/sybase:16.0` image on first use (a 3.3 GB pull) into the
+git-ignored `.cache/jars/`, or use `JCONNECT_JAR=/path/to/jconn4.jar`.
 
 ## Ground truth, in priority order
 
 1. **What the live server does.** Write a test and look.
-2. **What SAP's own clients send** (`test/fixtures/captures/`, regenerate with
-   `tools/capture-reference.sh`). If you're unsure how to encode something,
-   capture jConnect doing it.
+2. **What SAP's own clients send** (`test/fixtures/captures/`). If you're
+   unsure how to encode something, capture jConnect doing it with
+   `tools/capture-sql.sh`.
 3. `docs/protocol/*.md`. If you find an error there, fix the doc in the same
    change. Items marked **VERIFY LIVE** are unconfirmed: confirm them and
    remove the marker.
