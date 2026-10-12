@@ -1,0 +1,1057 @@
+# 03 — Commands and the token stream (everything after login)
+
+Status: research notes for implementers. Scope: TDS 5.0 as spoken by SAP/Sybase ASE 15/16
+after a successful login: request tokens (language, RPC, dynamic SQL, cursors, options,
+attention, bulk), and every token the server can send back. Login, packet framing and the
+datatype encodings are covered by sibling documents in this directory; this document only
+touches them where they change how the token stream must be parsed.
+
+Everything marked **LIVE** was observed on the test server (ASE 16.0 SP03 PL02,
+`EBF 27415`, `@@version` checked) with a small throw-away TDS client written for this
+investigation, using little-endian client byte order, packet size 2048 and the request
+capabilities listed in Appendix B. The experiment IDs (`L1`…`L16`) refer to Appendix A.
+Packet captures of jConnect, jTDS and `isql` sessions taken during the same investigation are
+cited as `CAP-jconnect`, `CAP-jtds`, `CAP-isql`.
+
+## Citation conventions
+
+| Tag | Source |
+|-----|--------|
+| `FS p.N` | Sybase "TDS 5.0 Functional Specification", v3.8 (Jan 2006), unofficial copy fetched from ondoc.logand.com; printed page number |
+| `go-dblib/…:L` | `/home/user/refs/SAP_go-dblib` (SAP, Apache-2.0) |
+| `go-ase/…:L` | `github.com/SAP/go-ase` @ `de57b1f`, cloned read-only for this review (the driver built on go-dblib) |
+| `adonet/…:L` | `/home/user/refs/DataAction_AdoNetCore.AseClient/src/AdoNetCore.AseClient` (Apache-2.0) |
+| `thda/…:L` | `/home/user/refs/thda_tds` (BSD-3) |
+| `freetds/…:L` | `/home/user/refs/FreeTDS_freetds` (GPL/LGPL — consulted for facts only, nothing copied) |
+| `LIVE Lnn` | experiment against the live ASE 16 server, see Appendix A |
+
+---
+
+## 0. Executive summary (decisions for the driver)
+
+1. **Token parsing.** Every token except the five "row-like" ones (`ROW 0xD1`, `ALTROW 0xD3`,
+   `PARAMS 0xD7`, `KEY 0xCA`, and anything else in `0xC0–0xDF`) is self-delimiting: its length
+   is either implied by the token byte (fixed 1/2/4/8) or given by a 1-, 2- or 4-byte length
+   prefix whose size is also implied by the token byte (§1.2). Implement that rule once and use
+   it both to parse and to skip unknown tokens. Row-like tokens can only be decoded with the
+   most recent format token (`ROWFMT/ROWFMT2`, `PARAMFMT/PARAMFMT2`, `ALTFMT`).
+2. **Request the right capabilities** so ASE sends the modern tokens: request `TDS_WIDETABLE`
+   (59) to get `ROWFMT2/PARAMFMT2` (otherwise output parameters arrive as the legacy
+   `RETURNVALUE` token, LIVE L8), set response bit `TDS_RES_NO_TDSCONTROL` (67) to stop the
+   per-result `CONTROL` token (LIVE L8), never set `TDS_RES_NOEED` (2) (otherwise you get the
+   obsolete `ERROR/INFO` tokens without SQLSTATE, LIVE L8).
+3. **Parameterized queries: use `TDS_LANGUAGE` + `PARAMFMT(2)` + `PARAMS`** (language status
+   bit `0x01`), with a client-side rewrite of `?` placeholders into `@p1…@pN`. This is one
+   round trip, works for parameters in any position, needs no server-side object, and is what
+   jConnect does by default and what AdoNetCore does (§2, §4.6). Offer `TDS_DYNAMIC`
+   prepare/execute only as an opt-in "prepared statement" API and **always** send the
+   `create proc <id> as <sql>` form (a bare prepare is executed immediately, and a bare prepare
+   containing `?` crashed the server task with SIGSEGV, LIVE L5). Use `TDS_DBRPC` for direct
+   stored-procedure calls (return status + output parameters). ASE has no `sp_executesql`
+   (LIVE L3).
+4. **End of response** = the packet carrying the EOM status bit has been fully consumed; the
+   last token is a `DONE` **or** `DONEPROC` without the `MORE` bit (both happen, LIVE L3/L5).
+   Never wait for a specific DONE flavour.
+5. **Rows-affected** only from `DONE/DONEINPROC/DONEPROC` tokens that carry `DONE_COUNT`
+   (0x10); the count field is stale garbage otherwise (LIVE L1, L7).
+6. **Transaction state.** Use the `DONE_INXACT` (0x04) bit. If you look at the 2-byte
+   TranState field, ASE 16 uses 1 = in progress, 2 = committed/no tran, 3 = aborted (rolled
+   back), 4 = statement aborted — which matches go-dblib's names but **not** the order printed
+   in the spec / AdoNetCore (LIVE L2, §5.6).
+7. **Cancel.** Send a header-only packet of type 6 (`TDS_BUF_ATTN`) with status `EOM|ATTN`.
+   ASE 16 acknowledges with a normal response message (type 4, status EOM only, **no**
+   `ATTNACK` header bit) whose last token is `DONE` with `DONE_ATTN` (0x20). It stops on a
+   token boundary, so you can keep parsing and discard until that DONE. An attention sent when
+   the connection is idle still produces exactly one ack message that must be consumed
+   (LIVE L6).
+8. **Streaming.** ASE only flushes when a packet is full or the request ends (LIVE L11), so
+   row streaming granularity is one packet; plain language results + socket back-pressure are
+   enough for a v1. Cursors (§9) and bulk copy (§10) can wait; for fast multi-row inserts the
+   batched-parameter feature of `TDS_LANGUAGE` (status `0x04`) works and is cheap to implement
+   (LIVE L13).
+
+---
+
+## 1. Token stream fundamentals
+
+### 1.1 Messages, packets and tokens
+
+* A request or a response is a *message*: one or more packets, the last one flagged with the
+  `EOM` (0x01) status bit (packet header details: see the framing document). Requests use
+  packet type `TDS_BUF_NORMAL` (15); ASE answers with type `TDS_BUF_RESPONSE` (4) — LIVE, every
+  experiment.
+* The payload of all packets of a message is one continuous byte stream of tokens; a token
+  (including a single row) may be split across packets (LIVE L6: 2048-byte packets split rows
+  arbitrarily). The parser must be incremental: buffer bytes, attempt to decode the next token,
+  and wait for more bytes when it is incomplete.
+* The protocol is half-duplex: one request, then read the full response; requests cannot be
+  pipelined (FS p.5). The single exception is the attention packet (§8), which may be sent while
+  a response is still arriving.
+* Several request tokens may be placed in one request message, e.g. `OPTIONCMD` followed by
+  `LANGUAGE`; each gets its own DONE (LIVE L7: `DONE(MORE)` for the option, then the batch
+  results). Only one `LANGUAGE`, one `DBRPC` and one `DYNAMIC` token are allowed per request
+  (FS p.193, p.208, p.233). ASE 16 refused capability `TDS_REQ_MSTMT` (4) (Appendix B).
+* All multi-byte integers inside tokens (lengths, counts, statuses, data) use the byte order the
+  client announced in the login record, not network order (FS p.74). ASE honours this for
+  `OPTIONCMD` arguments too, despite the spec claiming XDR (LIVE L7: a big-endian textsize from a
+  little-endian client was read byte-swapped). jConnect logs in big-endian, our probe used
+  little-endian (CAP-jconnect: `DONE` statuses appear as `00 01`).
+
+### 1.2 Length classes encoded in the token byte
+
+The token value itself tells how long the token is (FS p.9–10; same rule implemented in
+`adonet/Token/CatchAllToken.cs:52-90`):
+
+| Bit pattern | Range examples | Length rule |
+|---|---|---|
+| `110x xxxx` | `0xC0–0xDF` (`KEY 0xCA`, `ROW 0xD1`, `ALTROW 0xD3`, `PARAMS 0xD7`) | **No length.** Content is described by the last format token. Cannot be skipped blindly. |
+| `xx11 00xx` | `0x30-0x33`, `0x70-0x73` (`LOGOUT 0x71`), `0xB0-…`, `0xF0-…` | fixed **1** byte |
+| `xx11 01xx` | `0x34-0x37`, `0x74-…` | fixed **2** bytes |
+| `xx11 10xx` | `0x78 OFFSET`, `0x79 RETURNSTATUS` | fixed **4** bytes |
+| `xx11 11xx` | `0x7C PROCID`, `0xFD DONE`, `0xFE DONEPROC`, `0xFF DONEINPROC` | fixed **8** bytes |
+| `1000 xxxx`, `1010 xxxx`, `1110 xxxx` (and not fixed) | `0x80–0x8F`, `0xA0–0xAF`, `0xE0–0xEF` | 2-byte length follows |
+| `0010 00xx`, `0110 00xx` | `0x20–0x23`, `0x60–0x63` | 4-byte length follows |
+| `0010 01xx`, `0010 10xx`, `0110 01xx`, `0110 10xx` | `0x24–0x2B`, `0x64–0x6B` (`MSG 0x65`) | 1-byte length follows |
+| `0x10` (`CURDECLARE3`) | — | exception: 4-byte length (spec page for the token, FS p.127; `adonet/Token/CatchAllToken.cs:54`) |
+| anything else | `0x00–0x0F`, `0x11–0x1F`, `0x40–0x5F`, `0x90–0x9F`… | undefined → protocol error, close the connection |
+
+Notes:
+
+* The classes are disjoint (no value matches two rules), so the order of the checks does not
+  matter; a value matching none of them is a protocol error.
+* The spec text on p.10 wrongly says `KEY` belongs to the `1010xxxx` group and `ROW/ALTROW/PARAMS`
+  to `1110xxxx`; by value they are all `110xxxxx` (no length).
+* Always advance by the declared length even if your decoder consumed fewer bytes (servers may
+  append fields; FreeTDS also discards trailing bytes of message tokens, `freetds/src/tds/token.c`
+  around the message reader). Treat "declared length shorter than decoded" as a protocol error.
+
+### 1.3 Master token table
+
+Dir: `C→S` client to server, `S→C` server to client. "ASE 15/16" says whether a current ASE
+sends/accepts it; "seen" means observed LIVE in this investigation.
+
+| Hex | Name | Dir | Length | ASE 15/16 | Notes |
+|---|---|---|---|---|---|
+| `0x10` | CURDECLARE3 | C→S | 4-byte (exception) | accepted | scrollable/extended cursor declare (FS p.127) |
+| `0x20` | PARAMFMT2 | both | 4-byte | **seen** (S→C whenever WIDETABLE negotiated; C→S accepted) | status field 4 bytes (FS p.289). Spec also lists `COLINFO2 = 0x20` (FS p.75/109) — a clash; never observed, ignore |
+| `0x21` | LANGUAGE | C→S | 4-byte | yes | §2 |
+| `0x22` | ORDERBY2 | S→C | 4-byte | not seen (ORDERBY used even with WIDETABLE, LIVE L9) | 2-byte column numbers |
+| `0x23` | CURDECLARE2 | C→S | 4-byte | accepted | |
+| `0x2A` | COLFMTOLD | — | 1-byte | no | obsolete |
+| `0x60` | DEBUGCMD | — | 4-byte | no | obsolete |
+| `0x61` | ROWFMT2 | S→C | 4-byte | **seen** (default with WIDETABLE) | §5.1 |
+| `0x62` | DYNAMIC2 | both | 4-byte | **seen** (ACK comes back as DYNAMIC2 if request used it, LIVE L5) | FreeTDS defines it as 0xA3 (`freetds/include/freetds/proto.h:87`), copied from an erroneous list in FS p.17; 0x62 is correct (FS p.75, p.213, LIVE) |
+| `0x63` | OPTIONCMD2 | — | 4-byte | reserved | |
+| `0x65` | MSG | both | 1-byte | login security handshake; HA/migration | §11.1 |
+| `0x71` | LOGOUT | C→S | fixed 1 (`0x00`) | yes | server answers `DONE`, then closes (FS p.255, CAP-jtds) |
+| `0x78` | OFFSET | S→C | fixed 4 | only if offsets option set | keyword(2)+offset(2), FS p.271 |
+| `0x79` | RETURNSTATUS | S→C | fixed 4 | **seen** | signed int32 |
+| `0x7C` | PROCID | — | fixed 8 | no | TDS 4.x, obsolete |
+| `0x80` | CURCLOSE | C→S | 2-byte | yes | |
+| `0x81` | CURDELETE | C→S | 2-byte | yes | |
+| `0x82` | CURFETCH | C→S | 2-byte | **seen** | |
+| `0x83` | CURINFO | both | 2-byte | yes | |
+| `0x84` | CUROPEN | C→S | 2-byte | **seen** | |
+| `0x85` | CURUPDATE | C→S | 2-byte | yes | |
+| `0x86` | CURDECLARE | C→S | 2-byte | **seen** | |
+| `0x87` | CURINFO2 | both | 2-byte | if scroll caps, no CURINFO3 | |
+| `0x88` | CURINFO3 | both | 2-byte | **seen** (with `TDS_REQ_CURINFO3` 86) | |
+| `0xA0` | COLNAME | S→C | 2-byte | no (TDS 4.x) | replaced by ROWFMT (FS p.19) |
+| `0xA1` | COLFMT | S→C | 2-byte | no (TDS 4.x) | |
+| `0xA2` | EVENTNOTICE | S→C | 2-byte | not expected (no registered procedures in ASE; `sp_reg*` absent, LIVE) | §11.2 |
+| `0xA4` | TABNAME | S→C | 2-byte | **seen** (`for browse`) | |
+| `0xA5` | COLINFO | S→C | 2-byte | **seen** (`for browse`) | |
+| `0xA6` | OPTIONCMD | both | 2-byte | **seen** | §7.2 |
+| `0xA7` | ALTNAME | S→C | 2-byte | **seen** (COMPUTE) | |
+| `0xA8` | ALTFMT | S→C | 2-byte | **seen** | |
+| `0xA9` | ORDERBY | S→C | 2-byte (= #cols) | **seen** for every `order by` | |
+| `0xAA` | ERROR | S→C | 2-byte | **seen only with `TDS_RES_NOEED`** | TDS 4.x message token |
+| `0xAB` | INFO | S→C | 2-byte | **seen only with `TDS_RES_NOEED`** | |
+| `0xAC` | RETURNVALUE | S→C | 2-byte | **seen when WIDETABLE not negotiated** | output params, legacy form |
+| `0xAD` | LOGINACK | S→C | 2-byte | login only | |
+| `0xAE` | CONTROL | S→C | 2-byte | **seen** after every ROWFMT unless response cap 67 set | |
+| `0xAF` | ALTCONTROL | — | 2-byte | never implemented (FS p.19) | |
+| `0xCA` | KEY | both | **none** (per ROWFMT) | cursor updates | |
+| `0xD1` | ROW | S→C | **none** | **seen** | |
+| `0xD3` | ALTROW | S→C | **none** (id + values) | **seen** | |
+| `0xD7` | PARAMS | both | **none** | **seen** | |
+| `0xE0` | RPC | C→S | 2-byte | obsolete; use DBRPC | inline param encoding, 64K limit (FS p.293) |
+| `0xE2` | CAPABILITY | both | 2-byte | login only | |
+| `0xE3` | ENVCHANGE | S→C | 2-byte | **seen** | ASE refuses it from a client (`adonet/Internal/InternalConnection.cs:294` comment) |
+| `0xE5` | EED | S→C | 2-byte | **seen** | §6 |
+| `0xE6` | DBRPC | C→S | 2-byte | yes | §3 |
+| `0xE7` | DYNAMIC | both | 2-byte | yes | §4 |
+| `0xE8` | DBRPC2 | C→S | 2-byte | yes with `TDS_REQ_DBRPC2` (87) | 2-byte name length |
+| `0xEC` | PARAMFMT | both | 2-byte | **seen** (EED extra data, narrow sessions) | |
+| `0xEE` | ROWFMT | S→C | 2-byte | **seen** without WIDETABLE or with `TDS_RES_NOXNLDATA` | go-dblib reads a 4-byte length here (`go-dblib/tds/packageRowFmt.go:26`) — a bug, masked because it always negotiates wide tables |
+| `0xFD` | DONE | S→C | fixed 8 | **seen** | §5.5 |
+| `0xFE` | DONEPROC | S→C | fixed 8 | **seen** | |
+| `0xFF` | DONEINPROC | S→C | fixed 8 | **seen** | |
+
+Tokens a client must be able to *parse* on ASE 15/16 (sent by default or by common SQL):
+`ROWFMT2, ROWFMT, ROW, CONTROL, ORDERBY, ALTNAME, ALTFMT, ALTROW, TABNAME, COLINFO, PARAMFMT2,
+PARAMFMT, PARAMS, RETURNSTATUS, RETURNVALUE, EED, ENVCHANGE, OPTIONCMD, DYNAMIC(2), CURINFO*,
+DONE, DONEPROC, DONEINPROC`. Everything else can go through the generic skipper; an unknown
+token in the no-length class is fatal (close the socket — there is no way to resynchronise),
+which is also what FreeTDS does for unknown markers.
+
+### 1.4 Format state ("which format describes this ROW?")
+
+* `ROWFMT`/`ROWFMT2` sets the *current row format*; every following `ROW` (and `KEY` sent by
+  the server) is decoded with it until the next row format. It also starts a new result set.
+* `PARAMFMT`/`PARAMFMT2` sets the *current parameter format* for following `PARAMS` tokens.
+  Keep it separate from the row format: output parameters, EED extra data and returned
+  parameters all use PARAMFMT and arrive between result sets (LIVE L1, L3).
+* `ALTFMT` formats are kept per compute id (`ALTROW` carries the id) and remain valid for the
+  rest of the current result set; several compute clauses = several ALTFMTs (FS p.79).
+* A `PARAMS` token may legally repeat after one PARAMFMT (FS p.291, observed for batched
+  parameters LIVE L13).
+* The server re-sends the row format for every result set, including each `select` inside a
+  procedure. Prepare-time metadata from `DYNAMIC PREPARE` differs from execute-time metadata
+  (`usertype` 0 vs 7 for an int, LIVE L5) — always decode with the format that precedes the rows.
+* go-dblib attaches the previous package to each new one to resolve formats
+  (`go-dblib/tds/packageParams.go:34`); AdoNetCore passes "previous format token" through the
+  reader (`adonet/Internal/TokenReader.cs:55-73`).
+
+---
+
+## 2. Language commands (`TDS_LANGUAGE`, 0x21)
+
+### 2.1 Layout
+
+```
+0x21 | Length:u32 | Status:u8 | text bytes (Length-1 bytes, connection charset)
+```
+
+* `Length` counts the status byte plus the text (FS p.233; `adonet/Token/LanguageToken.cs:20-21`,
+  `go-dblib/tds/packageLanguage.go` write path).
+* Status bits: `0x01` = parameters follow as `PARAMFMT|PARAMFMT2` + `PARAMS` (FS p.233);
+  `0x04` = `TDS_LANG_BATCH_PARAMS`, several PARAMS rows follow, the batch is executed once per
+  row (needs request capability `TDS_REQ_LANG_BATCH` 99; `go-dblib/tds/packageLanguage.go:17`;
+  LIVE L13). `0x00` = plain text.
+* The text may contain any number of T-SQL statements; there is no `go` separator at protocol
+  level. An empty or whitespace-only text returns a bare `DONE(FINAL)` (LIVE L1).
+
+### 2.2 Parameters with a language command
+
+Wire form (client): `LANGUAGE(status=0x01)` `PARAMFMT` (or `PARAMFMT2`) `PARAMS`, all in the same
+request. ASE treats every described parameter as an implicitly declared local variable of the
+batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
+
+| Rule | LIVE result |
+|---|---|
+| Names must include the leading `@` and match the SQL text case-sensitively | `p1` or `@p1` vs `@P1` → error 3801 |
+| Unnamed parameters are rejected | error 3801 ("no host variable corresponding to … ''") |
+| **Every** parameter sent must be referenced in the text | an extra unused `@p2` → error 3801, whole batch rejected |
+| The SQL must not `declare` the same name again | error 3801 |
+| Parameters are ordinary variables: usable in several statements, assignable (`set @p1 = 9`) | works |
+| `?` is **not** understood in language text | error 102 "Incorrect syntax near '?'" |
+| A parameter flagged `TDS_PARAM_RETURN` is not declared at all | error 137 "Must declare variable" |
+| Can be passed to a procedure, including as `output` (`exec p @b = @n output`) | works; the output comes back as PARAMFMT2/PARAMS named after the procedure's formal parameter |
+| Number of parameters | 2049 parameters accepted in one PARAMFMT |
+| Both PARAMFMT and PARAMFMT2 are accepted from the client | works |
+
+Consequences for the driver:
+
+* Rewrite `?` to `@p1…@pN` outside string literals, quoted identifiers and comments (FreeTDS
+  does the same with `@P1…` at `freetds/src/tds/query.c:224-268`; AdoNetCore with `@p0…` at
+  `adonet/Internal/NamedParametersExtensions.cs:131-162`; jConnect with `@p0…`, CAP-jconnect).
+* When the user passes named parameters, send only those referenced in the text, or the
+  server rejects the request.
+* Parameter types are chosen by the client (no server-side inference) — the type mapping
+  (including the type to declare for a `null` value) lives in the datatypes document.
+* No output parameters through language params; use `exec … output` with a procedure (values
+  come back as PARAMFMT/PARAMS), or DBRPC.
+
+### 2.3 Response shape (LIVE L1)
+
+```
+select 1 as a  select 'two' as b, 3 as c  print 'hello'  select name from sysdatabases where dbid<3
+  ROWFMT2  ROW  DONE(MORE|COUNT,1)
+  ROWFMT2  ROW  DONE(MORE|COUNT,1)
+  EED(msg 0, class 10, "hello")  DONE(MORE)          <- print is its own statement
+  ROWFMT2  ROW ROW  DONE(COUNT,2)                     <- final: no MORE
+```
+
+* Every executed statement produces a `DONE` — including `print`, `set …`, `if …`, DDL; a
+  declaration does not (LIVE L1, L7). So DONE tokens do not map 1:1 to user-visible statements.
+* `set nocount on` clears the `DONE_COUNT` bit but the count field is still filled (LIVE L1).
+* Batched parameters (status `0x04`): one `DONE(MORE|COUNT)` per parameter row, the last without
+  MORE (LIVE L13).
+
+---
+
+## 3. Remote procedure calls (`TDS_DBRPC` 0xE6 / `TDS_DBRPC2` 0xE8)
+
+### 3.1 Layout
+
+```
+DBRPC : 0xE6 | Length:u16 | NameLen:u8  | name | Options:u16      (FS p.193)
+DBRPC2: 0xE8 | Length:u16 | NameLen:u16 | name | Options:u16      (FS p.195)
+then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
+```
+
+* Options: `0x0001 TDS_RPC_RECOMPILE`, `0x0002 TDS_RPC_PARAMS` (FS p.193;
+  `adonet/Token/DbRpcToken.cs:14-18`). Both accepted LIVE (L3).
+* DBRPC is used when request capability `TDS_REQ_PARAM` (9) is granted; DBRPC2 only if
+  `TDS_REQ_DBRPC2` (87) is granted and the name exceeds 255 bytes (FS p.195 advises against
+  DBRPC2 otherwise because gateways may not handle it). ASE 16 granted both (Appendix B) and
+  DBRPC2 + PARAMFMT2 worked (LIVE L3).
+* The name is resolved like `exec <name>` (current database first, `sp_` names also in
+  `sybsystemprocs`; qualified `db.owner.proc` names were not tested).
+* The obsolete `TDS_RPC` (0xE0) carries parameters inline and has a 64 KB limit (FS p.293–295);
+  do not implement it.
+
+### 3.2 Parameters
+
+* Each parameter is one PARAMFMT entry: name (`@name` or empty), status, usertype, datatype,
+  type info, locale. Status bits (FS p.286): `0x01 TDS_PARAM_RETURN` (output), `0x08
+  TDS_PARAM_COLUMNSTATUS`, `0x20 TDS_PARAM_NULLALLOWED`.
+* Named and positional (empty name) parameters both work (LIVE L3). jConnect sends positional
+  parameters (CAP-jconnect: `sp_mda`, `capture_p`); AdoNetCore sends names
+  (`adonet/Internal/FormatItem.cs` writer) and matches output values back by name.
+* Parameters that have defaults may be omitted (LIVE L3: a positional call without the trailing
+  `@c` used its default 7).
+
+### 3.3 Response (LIVE L3, proc `p_probe @a int, @b varchar(20) output, @c int = 7 output`)
+
+```
+DONEINPROC(MORE|COUNT|0x40)                         select @b = ...
+ROWFMT2 ROW DONEINPROC(MORE|COUNT|0x40)             select @a, @c
+DONEINPROC(MORE|0x40)                               if ...
+EED(msg 0 "in proc", proc='p_probe', line 6) DONEINPROC(MORE|0x40)   print
+DONEINPROC(MORE|COUNT|0x40) DONEINPROC(MORE|COUNT|0x40)
+RETURNSTATUS(42)
+PARAMFMT2(@b status 0x01, @c status 0x21)  PARAMS('out5', NULL)       <- output params only
+DONE(status 0x0000, count=1)                        <- final token is DONE, not DONEPROC
+```
+
+* Statements inside the procedure end with `DONEINPROC`; ASE sets bit `0x40` on **every**
+  DONEINPROC (LIVE L1, L3, L5). The spec calls 0x40 `DONE_EVENT` (FS p.198) and go-dblib follows
+  (`go-dblib/tds/packageDone.go:25`); thda calls it `doneProcCount` (`thda/messages.go:536`).
+  Do not interpret 0x40 on DONEINPROC as an event notification.
+* `RETURNSTATUS` comes after the last statement, before the output parameters (also when the
+  proc is executed from a language batch). It is the procedure's `return` value (0 if none).
+* Output parameters: one `PARAMFMT2` + one `PARAMS` holding only the parameters flagged as
+  output, in declaration order. Names are echoed if the call used names, empty otherwise
+  (LIVE L3, L4). Their status has `TDS_PARAM_RETURN`.
+* Without the `TDS_WIDETABLE` capability, ASE 16 sends output parameters as one `RETURNVALUE`
+  (0xAC) token per parameter instead (LIVE L8: `02 '@b' 01 usertype=2 0x27 maxlen=255 len=4
+  'out5'`), even though `TDS_RES_NOPARAM` was not set. Setting `TDS_RES_NOPARAM` (3) did *not*
+  switch to RETURNVALUE when wide tables were on (LIVE L8). Support both forms.
+* The **top-level RPC ends with `DONE`** (status 0, count echoes the last statement, no COUNT
+  bit); nested procedures end with `DONEPROC(MORE|PROC)` (LIVE L3 `p_outer`). The spec says
+  procedures end with DONEPROC (FS p.199/203) — not what ASE 16 does for the outermost RPC.
+* Procedure not found: `EED 2812` + `RETURNSTATUS(-6)` + `DONE(ERROR)` (LIVE L3).
+* An error inside the procedure (`raiserror`) yields `EED` + `DONEINPROC(MORE|ERROR|0x40)` and
+  execution continues (LIVE L3).
+* FreeTDS only accepts a RETURNSTATUS as the procedure's status when the next token is a
+  PARAM/PARAMFMT/DONE/DONEPROC (`freetds/src/tds/token.c:155`, `:701`); with ASE 16 the
+  RETURNSTATUS observed was always the procedure's own status — but note that a *cancelled*
+  RPC also emitted `RETURNSTATUS(0)` before `DONE(ATTN)` (LIVE L6).
+
+### 3.4 Executing procedures from a language batch
+
+`exec p …` inside LANGUAGE produces the same inner tokens, then `DONEPROC(MORE|PROC)` if more
+statements follow, or `DONEPROC(PROC)` **as the final token** if the `exec` was the last
+statement (LIVE L3, L4). Output parameters bound to batch variables come back as
+`PARAMFMT2/PARAMS` with an empty name for positional arguments.
+
+---
+
+## 4. Dynamic SQL (`TDS_DYNAMIC` 0xE7 / `TDS_DYNAMIC2` 0x62)
+
+### 4.1 Layout (FS p.205–213)
+
+```
+DYNAMIC : 0xE7 | Length:u16 | Type:u8 | Status:u8 | IdLen:u8 | id | StmtLen:u16 | stmt
+DYNAMIC2: 0x62 | Length:u32 | Type:u8 | Status:u8 | IdLen:u8 | id | StmtLen:u32 | stmt
+```
+
+| Type | Value | Meaning |
+|---|---|---|
+| `TDS_DYN_PREPARE` | 0x01 | prepare `stmt` under `id` |
+| `TDS_DYN_EXEC` | 0x02 | execute `id` (params follow if status HASARGS) |
+| `TDS_DYN_DEALLOC` | 0x04 | drop `id` |
+| `TDS_DYN_EXEC_IMMED` | 0x08 | prepare + execute `stmt` once |
+| `TDS_DYN_PROCNAME` | 0x10 | unused ("Is this used?" in the spec) |
+| `TDS_DYN_ACK` | 0x20 | server acknowledgement — ASE sends exactly `0x20`, not OR-ed with the request type (LIVE L5) |
+| `TDS_DYN_DESCIN` / `DESCOUT` | 0x40 / 0x80 | describe input/output; **rejected by ASE 16** with error 3813 class 18 even when `TDS_PROTO_DYNAMIC` (47) is requested (LIVE L5) |
+
+| Status | Value | Meaning |
+|---|---|---|
+| `TDS_DYNAMIC_HASARGS` | 0x01 | PARAMFMT + PARAMS follow |
+| `TDS_DYNAMIC_SUPPRESS_FMT` | 0x02 | server may skip ROWFMT on re-execution (needs `TDS_RES_SUPPRESS_FMT` 62) |
+| `TDS_DYNAMIC_BATCH_PARAMS` | 0x04 | several PARAMS rows follow (`TDS_REQ_DYN_BATCH` 98) |
+| `TDS_DYNAMIC_SUPPRESS_PARAMFMT` | 0x08 | client omits PARAMFMT on re-execution (`TDS_REQ_DYNAMIC_SUPPRESS_PARAMFMT` 104); used by jConnect (CAP-jconnect: `e7 … 02 09 dyn100 0000 d7 …`) |
+
+(status values: FS p.206; 0x04/0x08 from `go-dblib/tds/packageDynamic.go:41-44`.)
+
+* `StmtLen` is present (as 0) for EXEC and DEALLOC per the spec (FS p.208) and as sent by
+  FreeTDS/jConnect/jTDS (`freetds/src/tds/query.c:1735`, `:1915`; CAP-jconnect). go-dblib omits
+  it for non-prepare types (`go-dblib/tds/packageDynamic.go:108`, `:169`); ASE accepted both
+  (LIVE L5). Send it.
+* The ACK from ASE carries no StmtLen field at all (`DYNAMIC type=0x20 status=0 id='s1'` and
+  nothing else, LIVE L5).
+
+### 4.2 Lifecycle as observed (LIVE L5)
+
+| Step | Client sends | ASE answers |
+|---|---|---|
+| prepare | `DYNAMIC(PREPARE, id, "create proc s1 as select name, dbid from master..sysdatabases where dbid = ?")` | `DYNAMIC(ACK)` `PARAMFMT2`(one unnamed `smallint`, typed from the column!) `ROWFMT2` `DONE(FINAL)` |
+| execute | `DYNAMIC(EXEC, HASARGS, id)` `PARAMFMT` `PARAMS` | `DYNAMIC(ACK)` `ROWFMT2` `ROW…` `DONEINPROC(MORE\|COUNT\|0x40)` `DONEPROC(PROC)` ← final token is DONEPROC |
+| execute, no params | `DYNAMIC(EXEC, 0, id)` | same shape |
+| deallocate | `DYNAMIC(DEALLOC, id)` | `DYNAMIC(ACK)` `DONE(FINAL)` |
+| exec-immediate | `DYNAMIC(EXEC_IMMED, id='', stmt)` (no `create proc` prefix needed) | `DYNAMIC(ACK)`, then the statement's messages and `DONE`; `SELECT` is refused (7345); an INSERT was executed (it reached the NOT NULL check, 233) |
+
+Failure shapes: a failed prepare returns `ACK`, `EED`, `DONE(ERROR)` and leaves **no**
+statement behind (later EXEC → 590 "Prepared statement 's2' does not exist"). A multi-statement
+prepare returns only the first ROWFMT at prepare time; execution returns all result sets.
+
+### 4.3 Server-side rules discovered LIVE (L5)
+
+* **Always prefix `create proc <id> as `.** ASE implements prepared statements as temporary
+  procedures. A PREPARE without the prefix is *executed immediately* (returns ROWFMT/ROW/DONE)
+  and nothing is prepared; with a `?` in it the task died with SIGSEGV in
+  `rvm_process_execproc` (server error log, the session was disconnected). Requesting
+  `TDS_PROTO_DYNPROC` (48) did not change this. The spec says the *client library* adds the
+  prefix when DYNPROC is on (FS p.207); every reference client always adds it:
+  `go-ase/dynamic.go:68`, `thda/stmt.go:53`, `freetds/src/tds/query.c:1294` (when the capability
+  is granted), jConnect and jTDS (CAP-jconnect, CAP-jtds).
+* `?` placeholders are only allowed where the type can be inferred: WHERE clauses, `SET` of an
+  UPDATE, `VALUES` of an INSERT. `select ? as a` fails at prepare with 7332 (FreeTDS emulates
+  prepares on the similar error 2782, `freetds/src/tds/token.c:2493`; jConnect falls back to a
+  parameterized language command, CAP-jconnect).
+* Parameters of `DYN_EXEC` **must be unnamed** — a named `@x` gave error 201 "expects
+  parameter … not supplied" (the spec says names are not supported, FS p.208).
+* Statement ids: up to 255 bytes accepted (200 tested, with `TDS_REQ_LARGEIDENT` 83 granted;
+  the spec says 30 is "widely supported", FS p.206). Reusing a live id fails with 2010 "A
+  procedure by that name already exists"; reusing after DEALLOC is fine. Ids are per
+  connection; keep a per-connection counter (go-ase uses a `stmt%d` name pool,
+  `go-ase/dynamic.go:60`).
+* The server's prepare-time PARAMFMT gives the exact parameter types; go-ase and thda re-send it
+  verbatim and coerce the user's values into it (`go-ase/dynamic.go:264-303`).
+* Temp tables: the prepare resolves objects at prepare time (`#nope` not found → 208), so the
+  temp table must exist before preparing.
+* Prepared statements die with the connection; DEALLOC them when the user closes the statement
+  (and on pool release), otherwise they accumulate as temporary procedures.
+
+### 4.4 Describe protocol
+
+With `TDS_PROTO_DYNAMIC` off (and, on ASE 16, regardless of it) the formats come back at
+PREPARE time (FS p.209). DESCIN/DESCOUT requests fail (LIVE L5). So input/output metadata
+for prepared statements is only available from the PREPARE response.
+
+### 4.5 Batched executions
+
+`DYNAMIC(EXEC, status 0x05)` + one PARAMFMT + N PARAMS executes N times (LIVE L13). The
+response shape was irregular (first iteration `DONEINPROC`+`DONEPROC(MORE)`, later ones plain
+`DONE`), so count rows from every COUNT-flagged DONE-family token.
+
+### 4.6 What the reference implementations do, and the recommendation
+
+| Client | Plain SQL | SQL with parameters | Stored procedures |
+|---|---|---|---|
+| go-ase | LANGUAGE (`go-ase/language.go`) | prepares a DYNAMIC2 `create proc stmtN as …` for **every** parameterized call, then EXEC (`go-ase/genericExec.go:38-58`); `Query*` additionally wraps it in a cursor (`go-ase/conn.go:143-161`) | via SQL |
+| thda/tds | LANGUAGE (`thda/session.go:463`) | DYNAMIC2 `create proc gtdsN as …` + EXEC + DEALLOC (`thda/stmt.go:51-53`) | via SQL |
+| AdoNetCore | LANGUAGE | LANGUAGE status 1 + PARAMFMT2 + PARAMS, `?` → `@pN` (`adonet/Internal/InternalConnection.cs:620-698`) | DBRPC (`adonet/Token/DbRpcToken.cs`) |
+| jConnect | LANGUAGE | default (`DYNAMIC_PREPARE=false`): LANGUAGE + params with `@p0…`; with prepare enabled: DYNAMIC `create proc dyn100 as …`, EXEC with `SUPPRESS_PARAMFMT` on repeats, fallback to language when prepare fails (CAP-jconnect) | DBRPC, positional |
+| jTDS | LANGUAGE | DYNAMIC `create proc jtds000001 as …`, LANGUAGE + `@P0` params as fallback (CAP-jtds) | DBRPC |
+| FreeTDS | LANGUAGE | LANGUAGE + params (`?` → `@P1…`); DYNAMIC on explicit prepare (`freetds/src/tds/query.c:347-385`, `:1192-1310`) | DBRPC |
+
+Why the SQL-Server style (`sp_executesql`) is not an option: the procedure does not exist on
+ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
+
+**Recommendation.**
+
+1. `query(sql, params)` → LANGUAGE + PARAMFMT2 + PARAMS. Rewrite `?` (and optionally `:name`)
+   to `@pN`, send only referenced parameters, choose types client-side. One round trip, no
+   server objects, parameters allowed in select lists, works in multi-statement batches and
+   around `exec`. Plan reuse comes from ASE's statement cache, not from the protocol.
+2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
+   the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
+   the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
+3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named
+   parameters, returning rows, return status and output parameters.
+4. Array inserts → LANGUAGE with status `0x05` (batch params) when capability 99 is granted.
+
+---
+
+## 5. Result processing
+
+### 5.1 Row formats
+
+**ROWFMT (0xEE)** — FS p.305:
+```
+Length:u16 | NumCols:u16 | per column:
+  NameLen:u8 name | Status:u8 | UserType:i32 | DataType:u8 | type-info | LocaleLen:u8 locale
+```
+**ROWFMT2 (0x61)** — FS p.309:
+```
+Length:u32 | NumCols:u16 | per column:
+  LabelLen:u8 label | CatalogLen:u8 catalog | SchemaLen:u8 schema | TableLen:u8 table |
+  ColumnLen:u8 column | Status:u32 | UserType:i32 | DataType:u8 | type-info | LocaleLen:u8 locale
+```
+* type-info depends on DataType (length byte / 4-byte length / precision+scale / text object
+  name / BLOB class id) — see the datatypes document. TDS_BLOB additionally has a 2-byte
+  ClassIDLen + ClassID (FS p.307).
+* Column status bits (same values in both, FS p.306/311): `0x01 HIDDEN`, `0x02 KEY`,
+  `0x04 VERSION`, `0x08 COLUMNSTATUS` (a status byte precedes each value in ROW), `0x10
+  UPDATABLE`, `0x20 NULLALLOWED`, `0x40 IDENTITY`, `0x80 PADCHAR`. ASE 16 sets `0x10` on
+  ordinary result columns (LIVE L1) — it is not a reliable updatability hint.
+* ROWFMT2 naming (LIVE L14): `label` is the alias (empty if none); `column` is the underlying
+  column (or the alias for an aliased expression; empty for an unnamed expression); catalog,
+  schema and table are filled for real columns. Display name = label if non-empty, else
+  column (`adonet/Internal/FormatItem.cs` `DisplayColumnName`). ROWFMT's single name is the
+  alias or the column name (FS p.312).
+* Which one ASE sends: ROWFMT2 if `TDS_WIDETABLE` (59) was requested and granted; ROWFMT when
+  it was not, when response bit `TDS_NOWIDETABLES` (45) is set, or when `TDS_RES_NOXNLDATA`
+  (61) is set (LIVE L8). ROWFMT is smaller (no catalog/schema/table) — worth using if the
+  driver does not expose that metadata, but it limits results to 255-byte names and the narrow
+  PARAMFMT (2-byte length) for parameters coming back.
+* `TDS_DATA_COLUMNSTATUS` (58) was refused by ASE 16 (LIVE L8), so the per-value status byte
+  will not appear; still honour the format status bit `0x08` if present.
+
+### 5.2 ROW (0xD1)
+
+`0xD1` followed by each column's value encoded per the current row format (FS p.303): fixed
+types without a length, variable/nullable types with a 1- or 4-byte length (0 = NULL for most
+types), text/image with a text-pointer prefix. Hidden columns (status `0x01`) are present in
+the data and must be removed before handing the row to the application (browse mode, cursors —
+LIVE L9: `id` and the `timestamp` column arrive as hidden key columns in `select v … for
+browse`).
+
+### 5.3 Other result tokens
+
+| Token | Layout | When / notes |
+|---|---|---|
+| CONTROL 0xAE | `Length:u16`, per column `FmtLen:u8 fmt` (FS p.113) | after every ROWFMT(2) unless response cap `TDS_RES_NO_TDSCONTROL` (67) — LIVE L8 (`len=2 0000` for 2 columns). Holds user `controlrow` formats; ignore. go-dblib and thda request 67 (`go-dblib/tds/conn.go:363`, `thda/messages.go:405`) |
+| ORDERBY 0xA9 | `NumCols:u16` then `NumCols × u8` column numbers (FS p.281). The count doubles as the length prefix of the class rule | after ROWFMT for any `order by` (LIVE L9), also with WIDETABLE |
+| ORDERBY2 0x22 | `Length:u32 NumCols:u16 NumCols × u16` (FS p.283) | >255 columns; not observed |
+| ALTNAME 0xA7 | `Length:u16 Id:u16`, per operator `NameLen:u8 name` | before ALTFMT (FS p.85); LIVE L9 |
+| ALTFMT 0xA8 | `Length:u16 Id:u16 NumOps:u8`, per op `OpType:u8 OpCol:u8 UserType:i32 DataType:u8 type-info LocaleLen:u8 locale`, then `NumBy:u8` + `NumBy × u8` by-columns (FS p.77) | COMPUTE clauses; operator codes `0x4B count, 0x4D sum, 0x4F avg, 0x51 min, 0x52 max`. ALTFMT2/ALTROW2 are spec placeholders only (FS p.83) |
+| ALTROW 0xD3 | `Id:u16` + values per ALTFMT[Id] | interleaved with ROWs; the DONE count *includes* compute rows (LIVE L9: 3 rows + 2 compute rows → count 5) |
+| TABNAME 0xA4 | `Length:u16` + repeated `NameLen:u8 name` | browse mode only; ASE appended an empty name (LIVE L9) — parse until the length is consumed |
+| COLINFO 0xA5 | `Length:u16`, per column `ColNum:u8 TabNum:u8 Status:u8 [NameLen:u8 name if Status&0x20]` (FS p.105); statuses `0x04 EXPR, 0x08 KEY, 0x10 HIDDEN, 0x20 RENAME` | browse mode only |
+| KEY 0xCA | values per the current ROWFMT, no length (FS p.231) | cursor update/delete |
+| RETURNSTATUS 0x79 | `i32` | procedures (§3.3) |
+| PARAMFMT(2)/PARAMS | as in §3 | output params, EED extra data |
+| RETURNVALUE 0xAC | `Length:u16 NameLen:u8 name Status:u8 UserType:i32 DataType:u8 type-info DataLen data` (FS p.299) | output params on non-wide sessions (LIVE L8); status `0x02 TDS_FUNC_RET` = non-integer return value |
+
+### 5.4 Result-set boundaries
+
+* A result set starts at ROWFMT(2) and ends at the next DONE/DONEINPROC (or DONEPROC); its
+  DONE carries the row count (`DONE_COUNT`). A ROWFMT with zero following rows is an empty
+  result set (`select … where 1=0` → `ROWFMT2 DONE(COUNT,0)`, LIVE L1).
+* Statements without results yield only a DONE-family token. Expose them as "no result set"
+  with an optional count, not as empty result sets.
+* Messages (EED), ENVCHANGE, RETURNSTATUS and output parameters arrive between result sets and
+  belong to the request/procedure, not to a result set.
+
+### 5.5 DONE / DONEPROC / DONEINPROC
+
+`0xFD|0xFE|0xFF  Status:u16  TranState:u16  Count:i32` (fixed 8 bytes; FS p.197–203).
+
+| Bit | Name | Meaning / observed |
+|---|---|---|
+| 0x0000 | DONE_FINAL | no bits: last DONE of the request |
+| 0x0001 | DONE_MORE | more results follow in this response |
+| 0x0002 | DONE_ERROR | the statement failed (an EED with class > 10 normally precedes it) |
+| 0x0004 | DONE_INXACT | a transaction is open after this statement (`begin tran`, chained mode — LIVE L2, L15) |
+| 0x0008 | DONE_PROC | set on DONEPROC (observed `0x0008`/`0x0009`) |
+| 0x0010 | DONE_COUNT | Count is valid |
+| 0x0020 | DONE_ATTN | acknowledges an attention (§8) |
+| 0x0040 | DONE_EVENT (spec) | **always set on DONEINPROC by ASE 16**; not an event marker there (§3.3) |
+| 0x0080 | DONE_CUMULATIVE | go-dblib name (`go-dblib/tds/packageDone.go:26`), tied to response cap 71; granted by ASE 16 but no visible effect (LIVE L16) |
+
+**Count.** Only meaningful with `DONE_COUNT`. Without it the field may hold a stale value from
+an earlier statement (LIVE L7: `OPTIONCMD` acks with `count=3`; L1: `nocount` DONE with
+`count=1`; L3: final RPC DONE echoing the last statement). Counts appear for DML, for `select`
+(rows returned, including compute rows), and for variable assignment selects.
+
+**TranState.** The spec's table (FS p.198) says 1 = TRAN_SUCCEED, 2 = TRAN_PROGRESS,
+3 = STMT_ABORT, 4 = TRAN_ABORT; AdoNetCore copies it (`adonet/Enum/TranState.cs:14-26`). ASE 16
+actually sends (LIVE L2, verified against `@@transtate`):
+
+| DONE TranState | Situation | `@@transtate` |
+|---|---|---|
+| 1 | transaction in progress | 0 |
+| 2 | no transaction / last one committed (also after login) | 1 |
+| 3 | transaction aborted and rolled back (also after an explicit `rollback`) | 3 |
+| 4 | statement aborted, transaction continues (e.g. duplicate key inside `begin tran`) | 2 |
+
+go-dblib's names match this (`go-dblib/tds/packageDone.go:36-40`: IN_PROGRESS=1, COMPLETED=2,
+FAIL=3, STMT_FAIL=4); thda's (`thda/messages.go:523-526`) and AdoNetCore's do not. AdoNetCore
+rolls back the transaction when it sees "TDS_TRAN_ABORT" = 4
+(`adonet/Internal/InternalConnection.cs:376`, `:420`), i.e. on a *statement* abort — a bug. The
+DONE that delimits EED extra data carried TranState 0 (LIVE L1). Recommendation: use
+`DONE_INXACT` for "is a transaction open", treat TranState as diagnostic only.
+
+### 5.6 Detecting the end of a request
+
+Algorithm (works for every LIVE shape):
+
+1. Parse tokens incrementally until the packet with `EOM` has been fully consumed.
+2. The last token must be DONE or DONEPROC (DONEINPROC is always followed by more tokens,
+   FS p.203) without `DONE_MORE`; otherwise report a protocol error. Observed final tokens:
+   `DONE` for language batches and RPCs, `DONEPROC` for dynamic EXEC and for batches whose last
+   statement is an `exec` (LIVE L3, L4, L5).
+3. Do not stop at the first "DONE without MORE" before EOM: nothing in the observed streams
+   put one before the end, but EOM is the authoritative boundary (FS p.8). go-dblib, in the
+   other direction, invents a `DONE_FINAL` when EOM arrives without one
+   (`go-dblib/tds/channel.go:628`).
+4. The DONE with `DONE_ATTN` is a special final token (§8).
+
+### 5.7 Errors interleaved with results (LIVE L1, L2, L9)
+
+| Kind | Stream | Batch continues? |
+|---|---|---|
+| Compile-time error (syntax, missing object) | `EED(class 15/16)` `DONE(ERROR)` — no other statement of the batch ran | no |
+| Runtime error that aborts the batch (divide by zero 3607, conversion 249) | earlier results intact; the failing select may already have sent its ROWFMT: `ROWFMT2 EED DONE(ERROR)` final; transaction rolled back (TranState 3) | no |
+| `raiserror` | `EED(class 16)` `DONE(MORE\|ERROR)` | yes |
+| Constraint violation (2601 dup key, 233 not-null) | `EED(status 0x01)` `PARAMFMT` `PARAMS` (extended error data) `DONE(MORE)`, then `EED 3621 "Command has been aborted." (class 10)` `DONE(MORE\|ERROR\|COUNT, 0)` | yes (statement aborted) |
+| Error inside a procedure | `EED` `DONEINPROC(MORE\|ERROR\|0x40)` | procedure continues unless the error aborts the batch |
+
+Driver policy suggestion: keep a per-request list of messages; attach every EED to the
+statement whose DONE follows it; fail the request (or the statement, in a multi-result API)
+when an EED with class > 10 or a `DONE_ERROR` was seen; still drain the response to EOM before
+reporting, so the connection stays usable. go-ase only fails on `DONE_ERROR`
+(`go-ase/helper.go:14-34`) and aggregates EEDs into the error (`go-dblib/tds/channel.go:389-438`).
+
+---
+
+## 6. Messages
+
+### 6.1 EED (0xE5) — FS p.215
+
+```
+Length:u16 | MsgNumber:u32 | State:u8 | Class:u8 | SQLStateLen:u8 SQLState |
+Status:u8 | TranState:u16 | MsgLen:u16 msg | ServerLen:u8 server | ProcLen:u8 proc | Line:u16
+```
+* `Status`: `0x00 TDS_NO_EED`; `0x01 TDS_EED_FOLLOWS` — extended error data follows as
+  PARAMFMT + PARAMS(+…) and is terminated by a `DONE(MORE)` (FS p.217–219); `0x02 TDS_EED_INFO`
+  — library-private (cluster redirect), must not be shown to the application (FS p.216–219;
+  go-dblib drops it, `go-dblib/tds/channel.go:258`). LIVE: status 1 for 2601 (index, database,
+  owner, table, column) and 233 (database, owner, table, column); always narrow PARAMFMT
+  (L1, L5). Never observed status 2.
+* The PARAMFMT/PARAMS after an `EED_FOLLOWS` are **not** output parameters. FreeTDS consumes them
+  right after the EED (`freetds/src/tds/token.c:2390` onward). AdoNetCore does not special-case
+  them (`adonet/Internal/Handler/ResponseParameterTokenHandler.cs`), and go-ase's result loop
+  would hit "unhandled package type" for them — avoid both mistakes: after an EED with status
+  bit 0x01, attach following PARAMFMT/PARAMS to that message until the next DONE.
+* `TranState` in EED is the raw `@@transtate` (0 in progress, 1 committed/none, 2 statement
+  aborted, 3 transaction aborted) — a *different* encoding from DONE's (LIVE L2).
+* `SQLState`: 5 ASCII bytes, e.g. `42000`, `23000`, `22012`; `ZZZZZ` means "none" (FreeTDS maps
+  it to null, `freetds/src/tds/token.c` near `:2380`); empty for `print` and `raiserror`.
+* Message text often ends in `\n`; trim one trailing newline (`go-dblib/tds/packageEED.go:98`).
+* `Line` is 1-based within the batch or procedure; `0` = not applicable; 65535 was observed
+  (LIVE L5, error 590) — treat as unknown.
+* `ServerLen/server`: server name (`DB_TEST`); `proc`: procedure name or empty (temporary
+  procedure names like `s3` for prepared statements, LIVE L5).
+
+### 6.2 ERROR (0xAA) / INFO (0xAB) — FS p.225, p.229
+
+Identical layout without SQLState/Status/TranState: `Length:u16 MsgNumber:i32 State:u8 Class:u8
+MsgLen:u16 msg ServerLen:u8 server ProcLen:u8 proc Line:u16`. ASE 15/16 sends them only when
+the client sets `TDS_RES_NOEED` (2) — LIVE L8: `INFO 5701 class 0`, `ERROR 208 class 16`
+(informational messages lose their class 10 and become class 0). jTDS sets NOEED (its capture
+shows `0xAA` for a missing table, CAP-jtds). Parse them; do not request NOEED.
+
+### 6.3 Severity classification
+
+* ASE classes observed: 10 for informational messages (`print`, 5701/5703/5704
+  environment changes, 2528 DBCC, 3621 "Command has been aborted"); 11–16 for user errors
+  (102/156 syntax = 15, 208 = 16, raiserror = 16 regardless of the number, 2601 = 16); 18 for
+  internal/protocol errors (3807 bad OPTIONCMD, 3813 bad dynamic token, 1622 unknown packet
+  type).
+* Rule used by the reference clients: **class ≤ 10 → informational, > 10 → error**
+  (`adonet/Internal/Handler/MessageTokenHandler.cs:36`, `freetds/src/tds/token.c:2369`; jConnect
+  surfaces ≤ 10 as `SQLWarning` and > 10 as `SQLException` — from jConnect documentation, not
+  re-verified here). Adopt the same rule, but decide *request failure* by "any error-class
+  message or DONE_ERROR" (3621 is class 10 yet always accompanies a failed statement).
+* `print 'x'` → `EED msg=0 state=1 class=10 sqlstate='' line=N`, followed by its own DONE
+  (LIVE L1). `print 'after %1!', 'x'` is formatted server-side.
+* `raiserror N 'text'` → `EED msg=N class=16 sqlstate=''` + `DONE(MORE|ERROR)` and the batch
+  continues (LIVE L1).
+* Severity ≥ 19 conventionally terminates the connection — **VERIFY LIVE** (see §12).
+
+### 6.4 Delivery timing
+
+Messages are buffered with the rest of the output: a `print` before a `waitfor` was delivered
+only at the end of the batch (LIVE L11). Applications cannot use `print` for progress
+reporting over TDS unless the packet fills.
+
+---
+
+## 7. ENVCHANGE and OPTIONCMD
+
+### 7.1 ENVCHANGE (0xE3) — FS p.223
+
+`Length:u16`, then repeated `Type:u8 NewLen:u8 new OldLen:u8 old` until the length is used up.
+
+| Type | Meaning | Observed |
+|---|---|---|
+| 1 | database | login (`master`), `use tempdb` → `(1,'tempdb','master')` + EED 5701 (class 10) |
+| 2 | language | login, `set language us_english` → EED 5703 |
+| 3 | character set | login (`iso_1`) + EED 5704 |
+| 4 | packet size | login (`'2048'`, old value empty) — new packet size applies to subsequent packets |
+
+* Parse generically; ignore unknown types (each entry is self-delimiting). Values are strings in
+  the connection charset (packet size is decimal text).
+* No ENVCHANGE is emitted for `set textsize`, `set rowcount`, `set chained`, `set transaction
+  isolation level`, `set quoted_identifier`, nor for the equivalent OPTIONCMDs (LIVE L7). A driver
+  cannot learn session option changes made by user SQL from the token stream; it must re-query
+  (`select @@textsize, @@isolation, @@tranchained, @@options`) if it needs to know.
+* Changing the database through a parameter works: jConnect sends `use @p0` with a varchar
+  parameter (CAP-jconnect).
+
+### 7.2 OPTIONCMD (0xA6) — FS p.273–279
+
+```
+0xA6 | Length:u16 | Command:u8 | Option:u8 | ArgLen:u8 | arg
+```
+Commands: `1 SET`, `2 DEFAULT`, `3 LIST` (client asks), `4 INFO` (server answers a LIST).
+
+Options (spec numbering — **verified** for the ones marked ✓):
+
+| # | Option | Arg | | # | Option | Arg |
+|---|---|---|---|---|---|---|
+| 1 | DATEFIRST | 1 byte | | 24 | FORMATONLY | bool |
+| 2 | TEXTSIZE ✓ | int32 | | 25 | CHAINXACTS ✓ | bool |
+| 3 | STAT_TIME ✓ | bool | | 26 | CURCLOSEONXACT | bool |
+| 4 | STAT_IO | bool | | 27 | FIPSFLAG | bool |
+| 5 | ROWCOUNT ✓ | int32 | | 28 | RESTREES | bool |
+| 6 | NATLANG | string | | 29 | IDENTITYON | table name |
+| 7 | DATEFORMAT | 1 byte (1 mdy … 6 dym) | | 30/31 | CURREAD / CURWRITE | string |
+| 8 | ISOLATION ✓ | 1 byte 0–3 | | 32 | IDENTITYOFF | table name |
+| 9 | AUTHON | string | | 33 | AUTHOFF | string |
+| 10 | CHARSET | string | | 34 | ANSINULL | bool |
+| 13 | SHOWPLAN | bool | | 35 | QUOTED_IDENT ✓ | bool |
+| 14 | NOEXEC | bool | | 36 | ANSIPERM | bool |
+| 15 | ARITHIGNOREON | int32 flags | | 37 | STR_RTRUNC | bool |
+| 17 | ARITHABORTON | int32 flags | | 38 | SORTMERGE | bool |
+| 18 | PARSEONLY | bool | | 39 | JTC | bool |
+| 20 | GETDATA | bool | | 40–42 | CLIENTREALNAME / HOSTNAME / APPLNAME | string |
+| 21 | NOCOUNT ✓ (LIST) | bool | | 43/44 | IDENTITYUPD_ON/OFF | table name |
+| 23 | FORCEPLAN | bool | | 45–48 | NODATA, CIPHERTEXT, SHOW_FI, HIDE_VCC | bool |
+
+* go-dblib numbers the options sequentially and is wrong from 11 upward (`go-dblib/tds/
+  packageOptionCmd.go:42-81`, e.g. its CHAINXACTS = 23). LIVE L7: `SET 25 = 1` made
+  `@@tranchained` = 1. FreeTDS (`freetds/include/freetds/proto.h` option enum) and AdoNetCore
+  (`adonet/Token/OptionCommandToken.cs:107-329`) agree with the spec up to 35; FreeTDS's 36–38
+  (ARITHIGNOREOFF…) differ from the spec — use the spec table.
+* Integer arguments are in the client's byte order (LIVE L7), not XDR as FS p.276 claims;
+  AdoNetCore's little-endian `BitConverter.GetBytes` (`adonet/Token/OptionCommandToken.cs:57`)
+  works because it logs in little-endian.
+* Responses: SET → `DONE(FINAL)`; LIST → `OPTIONCMD(cmd=4 INFO, option, arg)` + `DONE`; an
+  unknown option or the DEFAULT command → `EED 3807 class 18` + `DONE(ERROR)` (LIVE L7 — DEFAULT
+  is not implemented by ASE 16).
+* When to use OPTIONCMD instead of SQL: cheap, parse-free session tweaks that can be prepended to
+  the next request in the same message (LIVE L7: OPTIONCMD + LANGUAGE in one request), e.g.
+  textsize / rowcount / isolation before a query; and a parse-free ping (AdoNetCore pings with
+  `LIST STAT_TIME`, `adonet/Internal/InternalConnection.cs:266`). Plain SQL `set …` is equivalent
+  and more readable; prefer it in the post-login batch.
+
+---
+
+## 8. Cancel / attention
+
+### 8.1 Protocol
+
+* Client: a header-only packet (length 8) of type `TDS_BUF_ATTN` (6) with status
+  `TDS_BUFSTAT_ATTN|EOM` (0x05) (FS p.21–22; `adonet/Packet/AttentionPacket.cs:11`). jConnect sends
+  status `0x01` only (CAP-jconnect); ASE 16 accepted both (LIVE L6). It is sent in-band, while
+  the response is still being read.
+* Spec: the server stops, discards the rest of the request, and answers with a packet of type
+  NORMAL carrying status `ATTNACK` (0x02) + EOM; the client discards everything until then
+  (FS p.22). The spec also notes that older servers instead acknowledge with a
+  `DONE(DONE_ATTN)` at the end of a message.
+* **ASE 16 does the latter** (LIVE L6): the acknowledgement is an ordinary `RESPONSE` message
+  (type 4, status `0x01`, no ATTNACK bit) whose last token is `DONE` with status `0x0020`
+  (count = rows already produced for the current statement, e.g. 881). The stream before it is
+  cut on a **token boundary** (complete ROW, then DONE(ATTN)) in all three trials, so it can be
+  parsed normally. For an RPC, the stream contained the partial procedure output,
+  `RETURNSTATUS(0)`, `DONEINPROC` and then `DONE(ATTN)`.
+* Latency: the ack for a `waitfor` arrived within ~10 ms; while streaming a large result ASE
+  first flushed the packet it was building (plus at most one more) before the ack.
+
+### 8.2 Driver algorithm
+
+1. On cancel (user request, timeout, or iterator abandoned): if a request is outstanding and no
+   attention is pending, send the attention packet; set `attentionPending`.
+2. Keep reading and **parsing** tokens but discard rows/messages (you still need format state
+   and EOM tracking). Each time an EOM-terminated message ends, check whether its last token
+   was a DONE-family token with `DONE_ATTN`:
+   * yes → the connection is idle again; resolve the cancel; the request ends as "cancelled";
+   * no → this was the (already complete) response of the request; keep reading — **one more
+     message containing the DONE(ATTN) will follow**.
+3. Defensive extras for other servers/versions: also treat a packet header with `ATTNACK`
+   (0x02) as the acknowledgement (then discard the rest of that message); if a message does not
+   parse, fall back to the spec's tail check (last 9 bytes of the EOM message =
+   `FD xx2x …`).
+4. If no acknowledgement arrives within a grace period (e.g. 5–30 s, configurable), destroy the
+   socket; the session is unusable.
+
+### 8.3 Edge cases (LIVE L6)
+
+| Situation | What ASE 16 did |
+|---|---|
+| Attention while the connection is idle (previous response fully read) | replied with a separate message `DONE(ATTN)` (count from the last statement). The client must consume it before or as part of the next request — so never send an attention when idle, or track it as pending |
+| Request completes just as the attention is sent (race) | two messages: the normal complete response, then `DONE(ATTN)` |
+| Attention during `waitfor` | immediate `DONE(ATTN)` |
+| Attention during a large select | ≤ 2 more full packets, then `… ROW DONE(ATTN)` in the final packet |
+| Next request after an acknowledged cancel | works normally |
+
+Notes: a cancel does not undo work already done — earlier statements of the batch and a
+transaction's state remain (cursors: the spec recommends `CURINFO(INQUIRE)` afterwards,
+FS p.22–23). AdoNetCore treats a header with ATTN/ATTNACK as "cancelled" and synthesises a
+`DONE(ATTN)` (`adonet/Internal/TokenReceiveStream.cs:190`, `adonet/Internal/TokenReader.cs:41-49`);
+with ASE 16 that header bit never comes, so it relies on the real DONE. FreeTDS's TDS 5 cancel
+handling just reads until a DONE with the cancelled flag (`freetds/src/tds/token.c:2560-2590`).
+
+---
+
+## 9. Cursors
+
+### 9.1 Tokens (FS p.115–165)
+
+| Token | Layout (after the token byte) |
+|---|---|
+| CURDECLARE 0x86 | `Length:u16 NameLen:u8 name Options:u8 Status:u8 StmtLen:u16 stmt NumCols:u8 [ColNameLen:u8 col]…` |
+| CURDECLARE2 0x23 | `Length:u32 NameLen:u8 name Options:u8 Status:u8 StmtLen:u32 stmt NumCols:u16 […]` |
+| CURDECLARE3 0x10 | `Length:u32 NameLen:u8 name Options:u32 Status:u8 StmtLen:u32 stmt NumCols:? […]` (NumCols width not stated — **VERIFY**) |
+| CUROPEN 0x84 | `Length:u16 CursorId:i32 [NameLen:u8 name if id=0] Status:u8` (0x01 HASARGS → PARAMFMT? + PARAMS follow) |
+| CURFETCH 0x82 | `Length:u16 CursorId:i32 [name] Type:u8 [Row:i32 for ABS(5)/REL(6)]`; types 1 NEXT, 2 PREV, 3 FIRST, 4 LAST |
+| CURINFO 0x83 | `Length:u16 CursorId:i32 [name] Command:u8 Status:u16 [RowCount:i32 if 4 bytes remain]` |
+| CURINFO2 0x87 | `… Command:u8 Status:u32 RowCount:i32 RowNum:i32 TotalRows:i32` |
+| CURINFO3 0x88 | `… Command:u8 Status:u32 RowNum:i32 TotalRows:i32 [RowCount:i32 if Status & ROWCNT]` |
+| CURUPDATE 0x85 | `Length:u16 CursorId:i32 [name] Status:u8 TableLen:u8 table [StmtLen:u16 stmt]` + KEY (+ PARAMFMT/PARAMS) |
+| CURDELETE 0x81 | `Length:u16 CursorId:i32 [name] Status:u8 TableLen:u8 table` + KEY |
+| CURCLOSE 0x80 | `Length:u16 CursorId:i32 [name] Options:u8` (0x01 = deallocate) |
+
+Declare options: `0x01 RDONLY, 0x02 UPDATABLE, 0x08 DYNAMIC` (declared on a prepared
+statement id), `0x10 IMPLICIT`, CURDECLARE3 adds `0x04 SENSITIVE, 0x20 INSENSITIVE, 0x40
+SEMISENSITIVE, 0x80 KEYSETDRIVEN, 0x100 SCROLLABLE`. CURINFO commands: `1 SETCURROWS, 2 INQUIRE,
+3 INFORM, 4 LISTALL`; status bits `0x01 DECLARED 0x02 OPEN 0x04 CLOSED 0x08 RDONLY 0x10 UPDATABLE
+0x20 ROWCNT 0x40 DEALLOC` (+ scroll bits in the 4-byte forms).
+
+### 9.2 Lifecycle (LIVE L10, with `TDS_REQ_CURINFO3` granted)
+
+```
+CURDECLARE(c1, RDONLY, "select name, dbid from master..sysdatabases")
+    -> CURINFO3(id=0x005c0001, INFORM, status DECLARED|CLOSED|RDONLY, rownum 0, total -1) DONE
+CURINFO(name c1, SETCURROWS, ROWCNT, 2)  -> CURINFO3(... ROWCNT, rowcount 2) DONE
+CUROPEN(c1)                               -> ROWFMT2 CURINFO3(OPEN|RDONLY) DONE
+CURFETCH(c1, NEXT)                        -> ROW ROW DONE(COUNT,2)      (repeat)
+CURCLOSE(c1, DEALLOC)                     -> CURINFO3(CLOSED) CURINFO3(DEALLOC) DONE
+DECLARE+OPEN+FETCH in one request         -> CURINFO3 DONE(MORE) ROWFMT2 CURINFO3 DONE(MORE) ROW DONE
+```
+Parameterized cursors use named host variables in the statement (`where dbid > @d`, status
+HASARGS + PARAMFMT at declare, PARAMFMT + PARAMS at open); `?` was a syntax error (LIVE L10).
+Cursor rows are not marked by anything special — they are ordinary ROWs following the cursor's
+ROWFMT, which is sent at open time.
+
+### 9.3 Does v1 need cursors?
+
+No. go-ase uses cursors for every `Query` by default (`go-ase/conn.go:143-161`) and its README
+warns this may be slower; AdoNetCore, thda, jTDS and the default jConnect path stream plain
+language results. With plain results ASE pushes the whole result set, blocking on the socket
+when the client stops reading — so socket back-pressure gives bounded memory. Cursors add
+state, extra round trips (one per fetch block) and cancel complications (FS p.23). Their real
+benefits — interleaving other commands on the same connection between fetches, scrolling, and
+positioned update/delete — are v2 features. Do keep the cursor tokens in the parser table so a
+stray CURINFO never breaks the stream.
+
+---
+
+## 10. Bulk copy
+
+How it works on ASE (FreeTDS `freetds/src/tds/bulk.c` + LIVE L12):
+
+1. The login record must allow bulk copy (the `ldmpld` byte of the login record = 0;
+   FreeTDS writes `!bulk_copy` there, `freetds/src/tds/login.c:906`). With our default (1) the
+   `insert bulk` statement fails with 4805 "front end tool … does not support … bulk insert"
+   (LIVE L12). Request capability `TDS_REQ_BCP` (5) too. *(Login-record detail: coordinate with
+   the login document.)*
+2. Optionally `select * from t` with `set fmtonly on` to get the column formats
+   (`freetds/src/tds/bulk.c:93-130`), and check the lock scheme (`sysstat2 & 0x8000` =
+   datarows/DOL), which changes the row image format (`freetds/src/tds/bulk.c:231-330`).
+3. LANGUAGE `insert bulk <table>`. ASE answers (LIVE L12) with a narrow `ROWFMT` describing the
+   physical row layout — columns `minlen, maxlen, colcnt, name, colid, type, length, status,
+   offset, dflt, prec, scale` — one ROW per table column (variable-length columns have negative
+   offsets −1, −2…), possibly a second result with default values, and `DONE(INXACT)`.
+4. The client switches to packet type `TDS_BUF_BULK` (7) and streams rows in ASE's **internal
+   on-disk row format**: per row a 2-byte length, then the row image — variable-column count,
+   fixed columns at their offsets, row length, variable columns, an offset table stored in
+   reverse with an optional high-byte "adjust" table, extra 4 leading bytes for DOL tables —
+   followed by text/image values sent separately against 16-byte text pointer placeholders
+   (`freetds/src/tds/bulk.c:544-640`, `:783-900`). Numeric values use the server's internal
+   numeric format. The last packet has EOM.
+5. ASE answers `DONE(COUNT, rows)` (LIVE L12: an empty bulk stream → `DONE(COUNT,0)`); errors
+   arrive as EEDs. Identity columns need `set identity_insert` / TDS_OPT_IDENTITYON handling
+   (FS p.55–57).
+
+"Fast" vs "slow" BCP is a server-side distinction (fast = minimally logged, possible when the
+table has no indexes/triggers and `select into/bulkcopy` is enabled on the database); the
+protocol is identical.
+
+**Complexity estimate:** high — 2–4 engineer-weeks including tests: re-implementing ASE's row
+layout for APL and DOL tables, every datatype's storage form, NULL/variable-column offset
+tables, text pointers and LOB streaming, identity/default handling, and error recovery mid-load.
+**v1 alternative:** batched parameters (`LANGUAGE` status `0x05` + one PARAMFMT + N PARAMS,
+capability 99) — verified LIVE (L13), one round trip for N rows, minimal code.
+
+---
+
+## 11. Other topics
+
+### 11.1 TDS_MSG outside login
+
+`0x65 | Length:u8 | Status:u8 (0x01 = PARAMFMT/PARAMS follow) | MsgId:u16` (FS p.257). After login
+ASE may use it for connection migration (`TDS_MSG_MIG_REQ 17`, `MIG_CONT 19`, `MIG_IGN 20`,
+client answers `MIG_SYNC 18`/`MIG_FAIL 21`) and HA failover — only if the client requested
+`TDS_REQ_MIGRATE` (89) / `TDS_CAP_CLUSTERFAILOVER` (81). Don't request them in v1; parse and
+ignore MSG (it is self-delimiting; consume a following PARAMFMT/PARAMS when status = 1). A
+client-sent MSG is acknowledged with DONE (FS p.259).
+
+### 11.2 Event notifications
+
+Pre-5.0: `EVENTNOTICE(name)` + `RETURNVALUE…` + `DONE(EVENT|FINAL)` in a RESPONSE message. 5.0
+(with request cap `TDS_REQ_URGEVT` 44): a separate message of packet type `TDS_BUF_URGENT` (16)
+with status `EVENT|EOM`, containing `EVENTNOTICE PARAMFMT PARAMS DONE(EVENT)` (FS p.25–27).
+They come from Open Server registered procedures; ASE has no `sp_reg*` procedures (checked in
+`sybsystemprocs`), so they are not expected. Defensive handling: a message with packet type 16
+must be processed out-of-band (it is not part of the current response).
+
+### 11.3 TDS_KEY
+
+Server → client only after a cursor update changes a key (`ROWFMT` describing the key + `KEY`);
+client → server after `CURUPDATE`/`CURDELETE` to identify the current row (FS p.231). Not needed
+without cursors.
+
+### 11.4 Transactions
+
+* Unchained mode (ASE default, `@@tranchained = 0`): every statement autocommits;
+  `begin tran` … `commit tran` / `rollback tran` for explicit transactions. Chained mode
+  (`set chained on`, or OPTIONCMD 25): the first DML **or select** implicitly begins a
+  transaction (LIVE L15: `select` returned `DONE(INXACT|COUNT)`, `@@trancount = 1`); it lasts
+  until `commit`/`rollback`.
+* `set chained` is refused inside a transaction (226, LIVE L15). DDL inside a transaction is
+  restricted per database option (`create table` in tempdb inside `begin tran` → 2762, LIVE L2).
+  Batch-aborting errors roll the transaction back (LIVE L2).
+* How clients map autocommit: jConnect `setAutoCommit(false)` → `set CHAINED on`, `commit` /
+  `rollback` as language commands, `setAutoCommit(true)` → `set CHAINED off` (CAP-jconnect).
+  AdoNetCore: `SET TRANSACTION ISOLATION LEVEL n` + `BEGIN TRANSACTION`, `COMMIT TRANSACTION`
+  (`adonet/AseTransaction.cs:95-130`). thda: OPTIONCMD isolation + `begin tran`,
+  `if @@trancount > 0 commit tran` / `… rollback tran` (`thda/session.go:409-423`). go-ase:
+  `begin transaction` then queues an OPTIONCMD isolation that only goes out with the next request
+  (`go-ase/transaction.go:77-90`), and its isolation constants start at 1
+  (`go-dblib/isolationlevels.go:17-18`) — read committed would be sent as 2.
+* Recommendation: stay in unchained mode; implement `beginTransaction(isolation)` as one language
+  request `set transaction isolation level N begin tran`, `commit tran` / `rollback tran`; track
+  "transaction open" from `DONE_INXACT` of the last DONE of each response; on pool release send
+  `if @@trancount > 0 rollback tran` when INXACT was last seen.
+
+### 11.5 Text size and other session defaults
+
+`@@textsize` defaults to 32768 bytes (LIVE L7 baseline), so `text/image/unitext` values are
+silently truncated by default. Clients raise it: jConnect and jTDS send `set textsize 2147483647`
+right after login, AdoNetCore uses OPTIONCMD TEXTSIZE with a configurable default 32768
+(`adonet/Internal/ConnectionPool.cs:69-70`).
+
+### 11.6 What clients send right after login
+
+| Client | Post-login requests |
+|---|---|
+| jConnect | `DBRPC sp_mda (1, 9)` (metadata-access version), `LANGUAGE "set quoted_identifier on set textsize 2147483647"`, `LANGUAGE "use @p0"` + param (when a database is configured), `DBRPC sp_sql_type_name(…)`, `DBRPC sp_drv_iscasesensitive` (CAP-jconnect) |
+| jTDS | `SET TRANSACTION ISOLATION LEVEL 1 / SET CHAINED OFF / SET QUOTED_IDENTIFIER ON / SET TEXTSIZE 2147483647` in one batch (CAP-jtds) |
+| AdoNetCore | `USE <db>` (language), OPTIONCMD TEXTSIZE, optional OPTIONCMD ANSINULL (`adonet/Internal/ConnectionPool.cs:69-76`, `adonet/Internal/InternalConnection.cs:285-309`, `:538-578`) |
+| go-ase | `use <db>` only (`go-ase/conn.go`, `NewConnWithHooks`) |
+| thda | `use <db>` only (`thda/session.go`, end of `login`) |
+| isql | nothing (CAP-isql) |
+
+Recommended default init batch (one LANGUAGE request, configurable): `set textsize 2147483647`,
+`set chained off`, optional `set quoted_identifier on` (jConnect/jTDS turn it on; it changes how
+double-quoted strings are parsed — make it an option), optional `set transaction isolation
+level`, then `use <db>` (quote the name or pass it as a parameter like jConnect).
+
+### 11.7 Output buffering and streaming
+
+ASE fills a packet before sending it (LIVE L11: `select 1 waitfor delay '00:00:03' select 2`
+delivered everything after 3 s in one packet; a large `syscolumns` cross join streamed 22 652
+full 2048-byte packets in ~1.1 s, the first ones within milliseconds). So: emit rows to the application as soon as each packet is decoded, apply
+back-pressure by pausing socket reads, and do not expect real-time `print` output.
+
+---
+
+## 12. Discrepancies between implementations, and open questions
+
+### 12.1 Discrepancies (with what ASE 16 actually does)
+
+| Topic | Spec | go-dblib / go-ase | AdoNetCore | thda | FreeTDS | ASE 16 LIVE |
+|---|---|---|---|---|---|---|
+| DYNAMIC2 value | 0x62 (p.75) / 0xA3 (p.17 list) | 0x62 | 0x62 | 0x62 | **0xA3** | 0x62 |
+| ROWFMT length field | 2 bytes | **4 bytes** (`packageRowFmt.go:26`) | 2 | 2 | 2 | 2 |
+| DONE TranState meaning | 1 succeed, 2 progress, 3 stmt abort, 4 tran abort | 1 progress, 2 completed, 3 fail, 4 stmt fail | = spec | 0 none,1 succeed,2 progress,3 abort | ignored | = go-dblib (§5.5) |
+| DONE bit 0x40 | DONE_EVENT | DONE_EVENT | DONE_EVENT | "procCount" | — | set on every DONEINPROC |
+| EED TranState | same table as DONE | raw u16 | TranState enum | — | ignored | raw `@@transtate` (different encoding from DONE) |
+| OPTIONCMD numbering | spec table | sequential (wrong ≥ 11) | spec (to 48) | spec-like | spec to 35, different 36–38 | spec (25 = CHAINXACTS) |
+| OPTIONCMD int args | XDR (network order) | — | little-endian | — | — | client byte order |
+| DYNAMIC StmtLen on EXEC/DEALLOC | present, 0 | omitted | n/a | — | present | both accepted |
+| DYNAMIC ACK type | 0x20 | checks bit 0x20 | n/a | — | requires == 0x20 | == 0x20 |
+| Bare PREPARE (no `create proc`) | client adds prefix if DYNPROC | always adds | n/a | always adds | adds if DYNPROC granted | executes immediately; with `?` → server task SIGSEGV |
+| DESCIN/DESCOUT | supported with PROTO_DYNAMIC | not used | — | — | — | error 3813 |
+| Attention ack | NORMAL packet with ATTNACK bit | — | header bit **or** DONE_ATTN | — | DONE with cancel flag | RESPONSE packet, no ATTNACK bit, DONE(ATTN), token-aligned |
+| Procedure completion | DONEPROC | handles both | handles both | handles both | handles both | outermost RPC ends with DONE; dynamic EXEC ends with DONEPROC |
+| Output params | PARAMFMT/PARAMS unless NOPARAM | PARAMFMT/PARAMS | PARAMS only | PARAMFMT | both | PARAMFMT2/PARAMS with WIDETABLE; RETURNVALUE without |
+| EED extra data (status 1) | PARAMFMT/PARAMS after EED | passed to caller | treated like output params | — | consumed | PARAMFMT (narrow) + PARAMS + DONE(MORE) |
+| Unknown-token skipping | class rules | consumes the rest of the buffer (`package.go:95`) | class rules (`CatchAllToken.cs`) | table of known tokens | closes connection | — |
+| TDS_ERROR/INFO | obsolete | parsed | not parsed | parsed (INFO) | parsed | only with RES_NOEED |
+| Isolation level codes | 0–3 | 1–4 (`isolationlevels.go:18`) | via SQL | OPTIONCMD | — | 0–3 |
+
+### 12.2 Open questions — VERIFY LIVE
+
+| # | Question | Suggested experiment |
+|---|---|---|
+| V1 | Exact NumCols width in CURDECLARE3 (1 or 2 bytes?) | send CURDECLARE3 with `NumCols` as u8 and as u16 (0 columns) and see which ASE accepts; or capture jConnect with scrollable `ResultSet.TYPE_SCROLL_INSENSITIVE` |
+| V2 | Does severity ≥ 19/20 close the connection, and what tokens precede the close? | `raiserror` cannot exceed 16; use a fatal condition in a scratch DB (e.g. `kill` own spid from a second session: `select spid` then `kill <spid>`) and capture the stream until the TCP close |
+| V3 | Effect of `TDS_RES_CUMULATIVE_DONE` (71) and `TDS_DONE_CUMULATIVE` (0x80) | granted but no difference in L16; try nested procs with `set nocount on`, and multi-row RPC batches (`TDS_REQ_RPC_BATCH` was refused) |
+| V4 | Can `TDS_EED_INFO` (status 2) appear without HA/cluster features? | only with `TDS_CAP_CLUSTERFAILOVER`; needs a cluster edition — out of scope; keep the "hide" rule |
+| V5 | ASE 15.x behaviour for the same matrix (ROWFMT2 default, RETURNVALUE, attention ack, transtate encoding) | rerun Appendix A experiments against an ASE 15.7 image if one is available |
+| V6 | Behaviour of `TDS_DYNAMIC_SUPPRESS_FMT` with `TDS_RES_SUPPRESS_FMT` (62) and `TDS_DYNAMIC_SUPPRESS_PARAMFMT` (104) | prepare, execute twice with the bits set, check whether ROWFMT2 is omitted / PARAMFMT may be omitted (jConnect does the latter) |
+| V7 | Attention while the client is still *sending* a large request (multi-packet LANGUAGE) | send half of a 100 KB request, then ATTN with EOM; FS p.22 says the server reads to EOM first |
+| V8 | Statement-cache interaction: are parameterized language batches with different literal types cached separately? | `sp_configure 'statement cache size'`, run the same parameterized text twice, check `sp_monitorconfig 'statement cache size'` / `monCachedStatement` |
+| V9 | Whether `PARAMFMT` (narrow) from the client is enough for long strings (>255) or PARAMFMT2 is required | send a LONGCHAR parameter > 64 KB with both forms |
+| V10 | Exact meaning of `0x10` (UPDATABLE) on ordinary ROWFMT2 columns | compare with a read-only view and an updatable cursor |
+
+---
+
+## Appendix A — live experiments (ASE 16.0 SP03 PL02, little-endian client, packet 2048)
+
+| ID | What was sent | Key observations |
+|---|---|---|
+| L1 | multi-statement batches, print, DDL/DML, `set nocount`, compile/runtime errors, raiserror, dup key, empty batch | §2.3, §5.4–5.7; dup key → EED status 1 + PARAMFMT/PARAMS + DONE(MORE) + EED 3621; empty batch → DONE(FINAL) |
+| L2 | `begin/commit/rollback`, errors inside transactions, `@@transtate` | DONE TranState 1/2/3/4 mapping; EED TranState = `@@transtate`; divide-by-zero rolls back |
+| L3 | procedures via language and DBRPC/DBRPC2, named/positional/output params, nested procs, missing proc, `sp_executesql` | §3.3; outermost RPC ends with DONE; RETURNSTATUS before PARAMFMT2; DONEINPROC always has 0x40; no sp_executesql |
+| L4 | LANGUAGE + PARAMFMT/PARAMFMT2 + PARAMS: naming, unused params, `?`, output flag, use in exec, 300/1024/2048/2049 params | §2.2 rules (3801, 102, 137) |
+| L5 | DYNAMIC/DYNAMIC2 prepare/exec/dealloc/exec-immediate, ids, errors, describe | §4; ACK = 0x20; bare prepare executes or crashes (SIGSEGV logged); DESCIN/DESCOUT → 3813 |
+| L6 | attention during waitfor, during large result, during RPC, while idle, race | §8 |
+| L7 | OPTIONCMD SET/LIST/DEFAULT, byte order, option numbers; `set` statements vs ENVCHANGE; OPTIONCMD+LANGUAGE in one request | §7 |
+| L8 | capability matrix: no response caps (CONTROL), no WIDETABLE, NOWIDETABLES, NOXNLDATA, NOEED, NOPARAM, SUPPRESS_DONEINPROC (refused), COLUMNSTATUS (refused), CUMULATIVE_DONE | §1.3, §3.3, §5.1, §6.2 |
+| L9 | COMPUTE BY / COMPUTE, ORDER BY, FOR BROWSE, message variants, system proc | ALTNAME/ALTFMT/ORDERBY/ALTROW, TABNAME/COLINFO + hidden columns |
+| L10 | CURDECLARE/CURINFO/CUROPEN/CURFETCH/CURCLOSE, parameterized cursor, batched declare+open+fetch | §9.2; CURINFO3 layout confirmed |
+| L11 | timing of packet delivery around `waitfor`, large result | §11.7 |
+| L12 | `insert bulk` with ldmpld=1 (4805) and 0 (column-layout result), empty bulk packet | §10 |
+| L13 | LANGUAGE status 0x05 and DYNAMIC EXEC status 0x05 with 3 PARAMS rows | batched parameters work; caps 98/99 granted, 100 refused |
+| L14 | ROWFMT2 label/catalog/schema/table/column fields | §5.1 |
+| L15 | chained mode: select/insert/commit, `set chained` in tran, ATTN during RPC | §11.4, §8.1 |
+| L16 | response cap 71 (CUMULATIVE_DONE) vs none, DML batch and RPC | no observable difference |
+
+## Appendix B — capabilities used by the probe
+
+Request bits requested: 1, 2, 4, 5–9, 10–32, 40, 44, 45, 46, 49–52, 59, 61–67, 71, 72, 74–80, 82,
+83, 85, 86, 87, 93, 94 (+47/48/58/98–100/102 in specific runs). ASE 16 refused 4 (MSTMT), 50
+(DATA_BITN), 75 (CSR_SENSITIVE), 58 (DATA_COLUMNSTATUS), 100 (RPC_BATCH), and accepted the rest.
+Response bits: 67 (`TDS_RES_NO_TDSCONTROL`) by default; 2, 3, 45, 61, 63 (refused), 70, 71 tested
+individually. Bit numbering and mask layout: the login document (mask bytes are most-significant
+first; bit N lives in byte `len-1-N/8`, bit `N%8`).
