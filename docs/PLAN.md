@@ -12,7 +12,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 |---|---|---|---|
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
 | M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
-| M1 | Bytes and packet framing | ⬜ todo | #6 (#7-#8) |
+| M1 | Bytes and packet framing | 🟨 in progress | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
@@ -129,11 +129,15 @@ header, packet types and status bits, packet size), ARCHITECTURE "Bytes" and
 "Framing".
 
 Tasks:
-- [ ] `src/protocol/bytes/byte-reader.ts`: chunk-list reader; `u8 i8 u16 i16
-      u32 i32 u64 i64 (bigint) f32 f64 bytes(n) skip(n) available()`;
+- [x] `src/protocol/bytes/byte-reader.ts`: chunk-list reader; `u8 i8 u16 i16
+      u32 i32 u64 i64 (bigint) f32 f64 bytes(n) view(n) skip(n) available()`;
       `mark()/reset()/commit()`; byte order per instance; throws the
-      `NEED_MORE_DATA` sentinel; `compact()` releases consumed chunks
-- [ ] `src/protocol/bytes/byte-writer.ts`: growable, endian-aware writer
+      `NEED_MORE_DATA` sentinel; `compact()` releases consumed chunks;
+      big-endian `u16be()` (packet length) and `bigUintBE(n)` (NUMERIC
+      magnitude)
+- [x] `src/protocol/bytes/byte-writer.ts`: growable, endian-aware writer with
+      the same methods, plus `zeros(n)`, `setU16`/`setU32` (patch a length
+      written earlier) and `toBuffer()`
 - [ ] `src/protocol/packet.ts`: packet type and status constants, header
       encode/decode (length always big-endian)
 - [ ] `PacketReader`: bytes in → messages (payload chunks + EOM). Message

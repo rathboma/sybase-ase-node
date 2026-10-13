@@ -267,7 +267,7 @@ The login record declares the client's native representations: `lint2`, `lint4`,
 | datetime 2026-10-12 13:14:15.996 | `e1b40000 df26da00` | `0000b4e1 00da26df` |
 | bigdatetime | `003a9d22663ae300` | `00e33a66229d3a00` |
 | univarchar U+4E2D | `2d4e` | `4e2d` |
-| numeric(10,2) 12345678.90 | `06 00 00 00 49 96 02 d2` | **identical** |
+| numeric(10,2) 12345678.90 | `06 00 00 49 96 02 d2` | **identical** |
 | token length fields (ROWFMT2 length, etc.) | LE | BE |
 
 Further facts:
@@ -369,7 +369,7 @@ LIVE samples:
 
 | Value | Bytes |
 |---|---|
-| numeric(10,2) 12345678.90 | `06 00 00 00 49 96 02 d2` |
+| numeric(10,2) 12345678.90 | `06 00 00 49 96 02 d2` |
 | numeric(10,2) -0.01 | `06 01 00 00 00 00 01` |
 | numeric(1,0) 9 | `02 00 09` |
 | decimal(38,0) 10³⁸-1 | `11 00 4b3b4ca85a86c47a098a223fffffffff` |
