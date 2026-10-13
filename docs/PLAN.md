@@ -11,7 +11,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | # | Milestone | Status | Issues |
 |---|---|---|---|
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
-| M0 | Project foundation: toolchain, CI, test harness | ⬜ todo | #1 (#2-#5) |
+| M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
 | M1 | Bytes and packet framing | ⬜ todo | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
@@ -77,16 +77,16 @@ Read first: `docs/research/ecosystem.md` §5 (toolchain) and §6 (licensing),
 `docs/TESTING.md`, `test/fixtures/captures/README.md`.
 
 Tasks:
-- [ ] `package.json`: name `sybase-ase-node`, `type: module`,
+- [x] `package.json`: name `sybase-ase-node`, `type: module`,
       `engines.node: ">=22.12"`, `exports` map with types, `files: ["dist"]`,
       zero runtime deps, `sideEffects: false`
-- [ ] `tsconfig.json` per ecosystem.md §5.2 (strict,
+- [x] `tsconfig.json` per ecosystem.md §5.2 (strict,
       `noUncheckedIndexedAccess`, `isolatedDeclarations`,
       `erasableSyntaxOnly`); type-check with TypeScript 7 (`npm run typecheck`)
-- [ ] Build with **tsdown** to dual ESM + CJS with `.d.mts`/`.d.cts`; check the
+- [x] Build with **tsdown** to dual ESM + CJS with `.d.mts`/`.d.cts`; check the
       package with `publint` and `@arethetypeswrong/cli` (`npm run check:package`)
-- [ ] **Biome 2** for lint + format (`npm run lint`, `npm run format`)
-- [ ] **Vitest 5** with two projects: `unit` (`test/unit/**`, default
+- [x] **Biome 2** for lint + format (`npm run lint`, `npm run format`)
+- [x] **Vitest 5** with two projects: `unit` (`test/unit/**`, default
       `npm test`) and `integration` (`test/integration/**`,
       `npm run test:integration`, skipped when `ASE_HOST` is unset);
       `fast-check` for property tests

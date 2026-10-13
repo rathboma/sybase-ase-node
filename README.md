@@ -4,7 +4,8 @@ A pure TypeScript driver for **SAP (Sybase) Adaptive Server Enterprise**. It
 speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
 bridge and no ODBC/FreeTDS.
 
-> **Status: pre-alpha, planning stage.** Nothing is published yet. See
+> **Status: pre-alpha.** The package scaffold and toolchain are in place
+> (M0); there is no driver code yet and nothing is published. See
 > [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
@@ -26,8 +27,23 @@ runs.
 
 ## Development
 
+Needs Node 22.18 or later for the dev tooling (the published package
+supports Node 22.12+).
+
 ```sh
-docker compose -f docker/docker-compose.yml up -d --wait   # ASE 16.0 on localhost:5000
+npm ci
+npm run build              # tsdown: dual ESM + CJS with .d.mts/.d.cts in dist/
+npm run lint               # Biome lint + format check (npm run format to fix)
+npm run typecheck          # TypeScript 7, no emit
+npm test                   # unit tests (Vitest), no server needed
+npm run check:package      # build, then publint and arethetypeswrong
+```
+
+Integration tests need a live ASE. They skip when `ASE_HOST` is unset:
+
+```sh
+tools/ase.sh up            # ASE 16.0 on localhost:5000 (tools/dev-setup.sh on a fresh machine)
+ASE_HOST=127.0.0.1 npm run test:integration
 ```
 
 Contributors (human or AI) should start with [`CLAUDE.md`](CLAUDE.md).
