@@ -91,8 +91,11 @@ git-ignored `.cache/jars/`, or use `JCONNECT_JAR=/path/to/jconn4.jar`.
 
 ## Conventions
 
-- TypeScript strict, ESM source. Toolchain and commands are listed in
-  `docs/PLAN.md` M0 (and `package.json` once it exists).
+- TypeScript strict, ESM source. Commands are the `package.json` scripts
+  (listed in `README.md` "Development"); toolchain choices are in
+  `docs/PLAN.md` M0 and D10.
+- Relative imports carry the `.ts` extension (`./bytes/byte-reader.ts`);
+  Biome enforces it, and it lets Node run any source file directly.
 - Protocol/type code is sans-I/O: no sockets, timers or promises under
   `src/protocol`, `src/types`, `src/charset`, `src/sql`.
 - Every parser test also runs over every chunk boundary

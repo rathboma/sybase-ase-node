@@ -5,3 +5,4 @@ coverage/
 *.log
 *.pcap
 .DS_Store
+*.tgz
