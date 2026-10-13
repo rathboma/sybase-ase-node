@@ -21,6 +21,29 @@ Pure tests of the sans-I/O core (`src/protocol`, `src/types`, `src/charset`,
   produce an `EPROTOCOL` error (or `NEED_MORE_DATA` for truncation), never an
   infinite loop or an uncaught exception.
 
+Helpers (`test/helpers/`):
+
+```ts
+import { drainAll, parseAllSplits } from '../helpers/chunked.ts';
+import { loadCapture } from '../helpers/captures.ts';
+import { describeIntegration, serverConfig } from '../helpers/server.ts';
+
+// Runs the parser whole, split in two at every byte, and in 1-byte chunks;
+// fails naming the first split that disagrees. Errors must agree too.
+expect(parseAllSplits(bytes, drainAll(() => new TokenStreamParser(ctx)))).toEqual([...]);
+
+// Packets, messages per direction (reassembled up to EOM) and byte order.
+const { messages, byteOrder } = loadCapture('jconnect/select1');
+
+// Skips its tests unless ASE_HOST is set; serverConfig has the env + defaults.
+describeIntegration('...', () => { ... });
+```
+
+`drainAll` adapts any parser with `push(chunk)` / `next()`; for another
+shape, pass `parseAllSplits` your own `(chunks) => result` function.
+`test/unit/fixtures.test.ts` checks every capture's framing (header lengths,
+EOM on every message, byte order per client).
+
 ## 2. Capture replay (no server): `npm test`
 
 Golden byte streams recorded from SAP's own clients live in
