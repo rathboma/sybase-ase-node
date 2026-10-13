@@ -99,12 +99,13 @@ Tasks:
 - [x] `test/helpers/server.ts`: integration config from env (`ASE_HOST`,
       `ASE_PORT`, `ASE_USER`, `ASE_PASSWORD`, `ASE_DATABASE`, `ASE_SA_PASSWORD`)
       with the docker defaults
-- [ ] GitHub Actions: `lint + typecheck + unit + check:package` on Node 22,
-      24 and 26 (Linux; unit tests also on macOS and Windows); an
-      `integration` job matrix over **ASE 16.0** (`docker compose -f
-      docker/docker-compose.yml up -d --wait`) and **ASE 15.7 utf8**
-      (`--profile ase157 up -d --wait ase157`, `ASE_PORT=5015`), with images
-      from `mirror.gcr.io` to avoid Docker Hub limits. See ecosystem.md §5.6.
+- [x] GitHub Actions (`.github/workflows/ci.yml`): `lint + typecheck +
+      unit + check:package` on Node 22, 24 and 26 (Linux; unit tests also on
+      macOS and Windows); an `integration` job matrix over **ASE 16.0**
+      (`docker compose -f docker/docker-compose.yml up -d --wait`, Node 22
+      and 24) and **ASE 15.7 utf8** (`--profile ase157 up -d --wait ase157`,
+      `ASE_PORT=5015`, Node 24), with images from `mirror.gcr.io` to avoid
+      Docker Hub limits. See ecosystem.md §5.6 and TESTING.md "CI".
 - [ ] `LICENSE` (Apache-2.0 proposed, D9: confirm with the owner first),
       `NOTICE` (attributions, see ecosystem.md §6), `README.md` status update
 - [ ] Keep `spike/login-spike.mjs` runnable as a reference until M3 is done,
@@ -553,7 +554,7 @@ Tasks:
 | Server-side crashes or connection drops on unusual requests (bare dynamic prepare with `?`, SINT1 parameters) | lost sessions | the documented rules (always `create proc` prefix, never SINT1); fuzz and integration tests stay on documented paths |
 | Password-encryption variants differ by client capability/server version | can't log in to some servers | ENCRYPT3 and ENCRYPT4 proved on 16.0 SP03; jConnect uses the same MSG 30/31 exchange on 15.7; M2 tests run against 15.7 too |
 | The `blieusong/ase-server` / `datagrip/sybase` images disappear from Docker Hub | no CI server | `mirror.gcr.io` copies; the blieusong Dockerfile can rebuild from SAP's (free, registration-required) developer edition installer. Don't re-host SAP binaries ourselves. |
-| Docker Hub rate limits in CI | flaky CI | `tools/ase.sh`/`lib.sh` fall back to `mirror.gcr.io`; CI pulls from the mirror |
+| Docker Hub rate limits in CI | flaky CI | `tools/ase.sh`/`lib.sh` fall back to `mirror.gcr.io`; CI pulls from the mirror and retries a failed pull once |
 | Charset edge cases (non-Latin params on iso_1 servers, legacy charsets) | errors or mojibake | utf8 client charset; UTF-16 params for unrepresentable strings; tests on iso_1 and utf8 servers |
 | Decoding performance in JS | slow large reads | sans-I/O hot path with no per-value closures; benchmark in M6 |
 | TLS can't be enabled in the developer-edition container | TLS untested | M7 spike; stunnel-sidecar fallback |

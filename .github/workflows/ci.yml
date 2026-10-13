@@ -1,0 +1,109 @@
+# Static checks and unit tests on every supported Node, unit tests on macOS
+# and Windows, and integration tests against live ASE servers in Docker
+# (docker/docker-compose.yml). See docs/research/ecosystem.md §5.6.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run check:package # builds first
+      - run: npm test
+
+  unit:
+    name: Unit tests (${{ matrix.os }}, Node 24)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  integration:
+    name: Integration (${{ matrix.server }}, Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server: ASE 16.0 SP03 iso_1
+            service: ase
+            port: 5000
+            sa_password: sybase
+            node: 24
+          - server: ASE 16.0 SP03 iso_1
+            service: ase
+            port: 5000
+            sa_password: sybase
+            node: 22
+          - server: ASE 15.7 utf8
+            service: ase157
+            port: 5015
+            sa_password: password
+            node: 24
+    env:
+      # Docker Hub rate-limits anonymous pulls; Google's mirror doesn't. Only
+      # ever pull these images: they hold SAP binaries and must not be re-hosted.
+      ASE_IMAGE: mirror.gcr.io/blieusong/ase-server:latest
+      ASE157_IMAGE: mirror.gcr.io/datagrip/sybase:15.7
+      COMPOSE: docker compose -f docker/docker-compose.yml --profile ase157
+      SERVICE: ${{ matrix.service }}
+      ASE_HOST: 127.0.0.1
+      ASE_PORT: ${{ matrix.port }}
+      ASE_SA_PASSWORD: ${{ matrix.sa_password }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      # Start the server first so it boots while npm installs.
+      - name: Pull and start ${{ matrix.server }}
+        run: |
+          $COMPOSE pull "$SERVICE" || { echo "pull failed, retrying in 15 s"; sleep 15; $COMPOSE pull "$SERVICE"; }
+          $COMPOSE up -d "$SERVICE"
+      - run: npm ci
+      - name: Wait for ${{ matrix.server }}
+        run: $COMPOSE up -d --wait --wait-timeout 300 "$SERVICE"
+      - run: npm run test:integration
+      - name: Dump ASE container logs
+        if: failure()
+        run: |
+          $COMPOSE ps -a
+          $COMPOSE logs --no-color --timestamps --tail 500 "$SERVICE"

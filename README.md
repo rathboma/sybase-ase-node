@@ -1,5 +1,7 @@
 # sybase-ase-node
 
+[![CI](https://github.com/rathboma/sybase-ase-node/actions/workflows/ci.yml/badge.svg)](https://github.com/rathboma/sybase-ase-node/actions/workflows/ci.yml)
+
 A pure TypeScript driver for **SAP (Sybase) Adaptive Server Enterprise**. It
 speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
 bridge and no ODBC/FreeTDS.

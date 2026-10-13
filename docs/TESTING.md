@@ -108,9 +108,36 @@ Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
 | ASE 16.0 SP03, iso_1 | `docker/docker-compose.yml` (blieusong image) | every PR (CI) |
 | ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
 | ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
-| ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR once M0 CI exists (cheap: 740 MB image) |
+| ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR (CI) |
 | TLS-enabled ASE | derived image (M8) | every PR once built |
 | `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
+
+## CI
+
+`.github/workflows/ci.yml` runs on every PR and on pushes to `main`:
+
+| Job | Runs on | Does |
+|---|---|---|
+| `check` | ubuntu, Node 22 / 24 / 26 | `npm ci`, `lint`, `typecheck`, `check:package` (builds), unit tests |
+| `unit` | macOS and Windows, Node 24 | unit tests |
+| `integration` | ubuntu: ASE 16.0 on Node 22 and 24, ASE 15.7 utf8 on Node 24 | starts the compose service, `npm run test:integration` |
+
+The integration job pulls the images from `mirror.gcr.io` (Docker Hub
+rate-limits anonymous pulls), retrying a failed pull once, and starts the
+server before `npm ci` so it boots while dependencies install. On failure it
+prints `docker compose ps` and the container log (for ASE 16.0 that
+includes the ASE error log). To reproduce a job locally:
+
+```sh
+export ASE_IMAGE=mirror.gcr.io/blieusong/ase-server:latest ASE157_IMAGE=mirror.gcr.io/datagrip/sybase:15.7
+docker compose -f docker/docker-compose.yml up -d --wait                       # ASE 16.0
+ASE_HOST=127.0.0.1 npm run test:integration
+docker compose -f docker/docker-compose.yml --profile ase157 up -d --wait ase157   # ASE 15.7
+ASE_HOST=127.0.0.1 ASE_PORT=5015 ASE_SA_PASSWORD=password npm run test:integration
+```
+
+Never publish or re-host the ASE images: they contain SAP binaries. Only
+pull them.
 
 ## Debugging tips
 
