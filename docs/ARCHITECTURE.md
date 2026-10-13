@@ -84,14 +84,20 @@ channels. We don't. Every packet uses channel 0.)
 - `ByteReader` reads across a list of `Buffer` chunks without concatenating
   them, so there's no copy per packet. Reads are synchronous. If not enough
   bytes are buffered it throws the `NEED_MORE_DATA` sentinel (a frozen
-  singleton, not an `Error`, so no stack capture). Callers `mark()` before a
-  token and `reset()` on `NEED_MORE_DATA`.
+  singleton, not an `Error`, so no stack capture). Each read is
+  all-or-nothing: a read that throws hasn't moved. Callers `mark()` before a
+  token, `commit()` after it and `reset()` on `NEED_MORE_DATA`, then
+  `compact()` to drop the chunks read before the mark. `view(n)` returns a
+  zero-copy slice when the bytes lie in one chunk.
 - Integer, float, money and datetime reads take the **session byte order**.
   The client chooses it in the login record and the server honours it (see
   `docs/research/reference-clients.md`). We send little-endian. Readers are
   parameterised so the test suite can also decode jConnect's big-endian
-  captures. The packet header length is always big-endian.
-- `ByteWriter` is a growable buffer with the same endian-aware API.
+  captures. Two things ignore the session order and have explicit
+  big-endian methods: the packet header length (`u16be`) and the
+  NUMERIC/DECIMAL magnitude (`bigUintBE`, 02 §3.8).
+- `ByteWriter` is a growable buffer with the same endian-aware API, plus
+  `setU16`/`setU32` to patch a length once the body after it is written.
 
 ## Protocol layer
 
