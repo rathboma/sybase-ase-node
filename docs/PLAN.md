@@ -13,7 +13,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
 | M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
 | M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
-| M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo | #9 (#10-#14) |
+| M2 | Token parser core and login (plaintext + encrypted password) | 🟨 in progress | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
 | M5 | Parameters and stored procedures | ⬜ todo | #25 (#26-#29) |
@@ -185,12 +185,14 @@ master table), §5.5 (DONE), §6 (EED), §7.1 (ENVCHANGE),
 `docs/research/reference-clients.md` (Login), `spike/login-spike.mjs`.
 
 Tasks:
-- [ ] Token length classes from the token byte (03 §1.2), implemented once
+- [x] Token length classes from the token byte (03 §1.2), implemented once
       and used for parsing **and** skipping unknown tokens; unknown tokens in
       the no-length class (0xC0-0xDF) → `EPROTOCOL` (no way to resync)
-- [ ] `TokenStreamParser` with mark/reset on `NEED_MORE_DATA` and the
+      (`src/protocol/tokens/index.ts`)
+- [x] `TokenStreamParser` with mark/reset on `NEED_MORE_DATA` and the
       "wait for the full declared length" fast path; always advance by the
       declared length even if the decoder read fewer bytes (03 §1.2)
+      (`src/protocol/tokens/token-stream-parser.ts`, D19)
 - [ ] Token parsers: `LOGINACK`, `ENVCHANGE`, `EED`, `ERROR`/`INFO` (legacy),
       `DONE`/`DONEPROC`/`DONEINPROC`, `CAPABILITY`, `MSG`, `PARAMFMT`,
       `PARAMFMT2`, `PARAMS` (enough types for the key exchange: INT4,
@@ -613,3 +615,4 @@ Record answers in the decision log when resolved.
 | D16 | End of request = EOM consumed; never key on a specific DONE flavour; message boundaries from EOM only, never packet type | observed DONE vs DONEPROC endings, and a packet-type switch mid-login | 01 §2.1, 03 §5.6 |
 | D17 | Cancel = in-band ATTN packet, then drain to `DONE_ATTN`, always consuming the ack | ASE 16 never sets ATTNACK and acks even when idle | 01 §10, 03 §8 |
 | D18 | `PacketReader` yields packets, not whole messages; each carries its message's first type and EOM. The receive limit is 65535 until the login response is read, then the negotiated size | large results stream into the token parser; the server switches to the negotiated size inside the login response | 01 §2.3, §3 |
+| D19 | `TokenStreamParser` takes a `Map` of decoders by code and is generic over the token union. A decoder of a token with a length reads from a reader holding just the body (over-reading is `EPROTOCOL`, leftovers are skipped); no-length tokens read the stream and are retried after more data. Tokens without a decoder are skipped and reported via `onSkip`; `endMessage()` rejects a token cut off by EOM; errors are sticky | decoders can loop to the end of a body and can't run into the next token; the session owns message boundaries | 03 §1.2, §1.4 |
