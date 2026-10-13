@@ -12,7 +12,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 |---|---|---|---|
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
 | M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
-| M1 | Bytes and packet framing | 🟨 in progress | #6 (#7-#8) |
+| M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ⬜ todo | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
@@ -120,7 +120,7 @@ Acceptance:
 
 ---
 
-## M1: Bytes and packet framing
+## M1: Bytes and packet framing ✅
 
 **Goal:** sans-I/O byte and packet primitives with exhaustive tests.
 
@@ -138,21 +138,27 @@ Tasks:
 - [x] `src/protocol/bytes/byte-writer.ts`: growable, endian-aware writer with
       the same methods, plus `zeros(n)`, `setU16`/`setU32` (patch a length
       written earlier) and `toBuffer()`
-- [ ] `src/protocol/packet.ts`: packet type and status constants, header
+- [x] `src/protocol/packet.ts`: packet type and status constants, header
       encode/decode (length always big-endian)
-- [ ] `PacketReader`: bytes in → messages (payload chunks + EOM). Message
+- [x] `PacketReader` (`src/protocol/packet-reader.ts`): bytes in → packets
+      out as they complete, each with its message's first type and EOM, so
+      the token parser can stream a large response (D18). Message
       boundaries come **only from the EOM bit**: the server changed packet
       type mid-message during login negotiation (01 §2.1). Validate header
-      lengths (`EPROTOCOL` for < 8 or > negotiated size).
-- [ ] `PacketWriter`: message payload + type → packets of the current send
-      size, EOM on the last packet **even when it is exactly full** (go-dblib
-      gets this wrong, 01 §2.3). The send size is 512 until login completes.
-      Never exceed the negotiated size: the server drops the connection
-      (01 §3). A header-only `attention()` packet goes through the same
-      serialized write queue (01 §11).
-- [ ] `src/errors.ts`: `AseError` with `code` (see ecosystem.md §4.3 for the
-      code list), `ServerError` subclass, and `isAseError()` brand check.
-      Fields only, no behaviour yet.
+      lengths (`EPROTOCOL` for < 8 or > `maxPacketSize`); SEAL, ENCRYPT and
+      SYMENCRYPT status bits are `EPROTOCOL` too; `end()` reports a stream
+      cut inside a packet or a message.
+- [x] `PacketWriter` (`src/protocol/packet-writer.ts`): message payload +
+      type → packets of the current send size, EOM on the last packet
+      **even when it is exactly full** (go-dblib gets this wrong, 01 §2.3).
+      The send size is 512 until login completes. Never exceed the
+      negotiated size: the server drops the connection (01 §3). A
+      header-only `attention()` packet; the transport (M2.4) writes it
+      through the same serialized write queue (01 §11).
+- [x] `src/errors.ts`: `AseError` with `code` (see ecosystem.md §4.3 for the
+      code list), `ServerError` subclass, and `isAseError()` brand check
+      (`instanceof` uses the brand too, so both work across ESM/CJS
+      copies). Fields only, no behaviour yet.
 
 Acceptance:
 - Unit tests for every reader/writer method in both byte orders, including
@@ -160,8 +166,9 @@ Acceptance:
 - Every capture fixture's byte stream, fed in 1-byte and random chunks,
   reassembles into the same messages as the fixture loader.
 - `PacketWriter` reproduces the exact packet boundaries of the jConnect
-  `lob` capture's request (5000-char text param over 512-byte packets) for
-  the same payload.
+  `lob` capture's request (5000-char text param over the negotiated
+  2048-byte packets) and of the logins (512-byte packets) for the same
+  payload.
 
 ---
 
@@ -605,3 +612,4 @@ Record answers in the decision log when resolved.
 | D15 | Encrypt passwords by default (ENCRYPT3, RSA-OAEP SHA-1 via node:crypto); plaintext only when the server doesn't offer it or the user disables it | works on every tested server, required where `net password encryption reqd` is set | 01 §7 |
 | D16 | End of request = EOM consumed; never key on a specific DONE flavour; message boundaries from EOM only, never packet type | observed DONE vs DONEPROC endings, and a packet-type switch mid-login | 01 §2.1, 03 §5.6 |
 | D17 | Cancel = in-band ATTN packet, then drain to `DONE_ATTN`, always consuming the ack | ASE 16 never sets ATTNACK and acks even when idle | 01 §10, 03 §8 |
+| D18 | `PacketReader` yields packets, not whole messages; each carries its message's first type and EOM. The receive limit is 65535 until the login response is read, then the negotiated size | large results stream into the token parser; the server switches to the negotiated size inside the login response | 01 §2.3, §3 |

@@ -1,0 +1,134 @@
+// The driver's error types (docs/research/ecosystem.md §4.3). Errors stay
+// flat: a `code` to switch on, the server's fields on `ServerError`, and the
+// underlying error, if any, as `cause`.
+
+/**
+ * What went wrong, as a stable string to switch on:
+ *
+ * - `ECONNECT`: the TCP connection couldn't be opened.
+ * - `ETLS`: the TLS handshake failed.
+ * - `ELOGIN`: the server refused the login.
+ * - `ETIMEOUT`: a connect, request or pool timeout ran out.
+ * - `ECANCEL`: the request was cancelled.
+ * - `ECANCEL_TIMEOUT`: the server didn't acknowledge a cancel in time, so
+ *   the connection was dropped.
+ * - `ESOCKET`: the socket failed.
+ * - `ECLOSED`: the connection is closed.
+ * - `EPROTOCOL`: the server sent bytes that aren't valid TDS, or uses a
+ *   feature the driver doesn't support.
+ * - `ECHARSET`: text couldn't be converted to or from the session character set.
+ * - `EPARAM`: a parameter value can't be sent as the requested type.
+ * - `ESERVER`: the server reported an error (see {@link ServerError}).
+ * - `EPOOL_TIMEOUT`: no pooled connection became free in time.
+ */
+export type AseErrorCode =
+  | 'ECONNECT'
+  | 'ETLS'
+  | 'ELOGIN'
+  | 'ETIMEOUT'
+  | 'ECANCEL'
+  | 'ECANCEL_TIMEOUT'
+  | 'ESOCKET'
+  | 'ECLOSED'
+  | 'EPROTOCOL'
+  | 'ECHARSET'
+  | 'EPARAM'
+  | 'ESERVER'
+  | 'EPOOL_TIMEOUT';
+
+/** One message from the server: an error, a warning or an informational `print`. */
+export interface ServerMessage {
+  readonly number: number;
+  /** Above 10 is an error. */
+  readonly severity: number;
+  readonly state: number;
+  readonly message: string;
+  readonly server?: string;
+  readonly procedure?: string;
+  readonly line: number;
+  readonly sqlState?: string;
+}
+
+// The brand behind `isAseError()` and `instanceof`. A registered symbol is
+// the same in every copy of the package, so an error thrown by one copy
+// (the ESM build next to the CJS one, or two versions in one node_modules)
+// still passes the checks of another, where the prototype chain wouldn't.
+// Its value on a prototype names the class.
+const BRAND = Symbol.for('sybase-ase-node.error');
+
+function brandOf(value: unknown): unknown {
+  return typeof value === 'object' && value !== null
+    ? (value as { [BRAND]?: unknown })[BRAND]
+    : undefined;
+}
+
+/**
+ * Every error the driver throws or rejects with. `instanceof` works across
+ * copies of the package, for `ServerError` too; so does {@link isAseError}.
+ */
+export class AseError extends Error {
+  readonly code: AseErrorCode;
+
+  constructor(code: AseErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.code = code;
+  }
+}
+
+/**
+ * An error reported by the server (severity above 10), with its fields.
+ * `messages` holds everything the request produced, warnings and prints
+ * included, not just this error.
+ */
+export class ServerError extends AseError {
+  readonly number: number;
+  readonly severity: number;
+  readonly state: number;
+  readonly procedure: string | undefined;
+  readonly line: number;
+  readonly server: string | undefined;
+  readonly sqlState: string | undefined;
+  readonly messages: readonly ServerMessage[];
+
+  /**
+   * `error` is the message this error stands for. `code` is `ESERVER`,
+   * or `ELOGIN` when the server refused a login.
+   */
+  constructor(
+    error: ServerMessage,
+    options?: ErrorOptions & { code?: AseErrorCode; messages?: readonly ServerMessage[] },
+  ) {
+    super(options?.code ?? 'ESERVER', error.message, options);
+    this.number = error.number;
+    this.severity = error.severity;
+    this.state = error.state;
+    this.procedure = error.procedure;
+    this.line = error.line;
+    this.server = error.server;
+    this.sqlState = error.sqlState;
+    this.messages = options?.messages ?? [error];
+  }
+}
+
+for (const [cls, name] of [
+  [AseError, 'AseError'],
+  [ServerError, 'ServerError'],
+] as const) {
+  // Non-enumerable, on the prototype, so errors print and compare by their fields alone.
+  Object.defineProperty(cls.prototype, 'name', { value: name, writable: true, configurable: true });
+  Object.defineProperty(cls.prototype, BRAND, { value: name });
+  // `instanceof` checks the brand. A subclass defined elsewhere inherits
+  // this and gets the ordinary prototype check.
+  Object.defineProperty(cls, Symbol.hasInstance, {
+    value(this: unknown, value: unknown): boolean {
+      if (this !== cls) return Function.prototype[Symbol.hasInstance].call(this, value);
+      return cls === AseError ? isAseError(value) : brandOf(value) === name;
+    },
+  });
+}
+
+/** True for any error from this driver, whichever copy of the package made it. */
+export function isAseError(value: unknown): value is AseError {
+  // Any class name: a newer copy may brand subclasses this one doesn't know.
+  return typeof brandOf(value) === 'string';
+}
