@@ -90,13 +90,13 @@ Tasks:
       `npm test`) and `integration` (`test/integration/**`,
       `npm run test:integration`, skipped when `ASE_HOST` is unset);
       `fast-check` for property tests
-- [ ] `test/helpers/chunked.ts`: run a parser over input split at every byte
+- [x] `test/helpers/chunked.ts`: run a parser over input split at every byte
       boundary and in 1-byte chunks, and assert identical output
-- [ ] `test/helpers/captures.ts`: load `test/fixtures/captures/<dir>/<name>.jsonl`,
+- [x] `test/helpers/captures.ts`: load `test/fixtures/captures/<dir>/<name>.jsonl`,
       return the per-direction packet list and reassembled messages
       (payloads concatenated until EOM, regardless of packet type; see M2
       notes), plus the session byte order from login payload byte 124
-- [ ] `test/helpers/server.ts`: integration config from env (`ASE_HOST`,
+- [x] `test/helpers/server.ts`: integration config from env (`ASE_HOST`,
       `ASE_PORT`, `ASE_USER`, `ASE_PASSWORD`, `ASE_DATABASE`, `ASE_SA_PASSWORD`)
       with the docker defaults
 - [ ] GitHub Actions: `lint + typecheck + unit + check:package` on Node 22,
