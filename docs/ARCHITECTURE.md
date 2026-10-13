@@ -108,11 +108,12 @@ channels. We don't. Every packet uses channel 0.)
   packet size (header 8 bytes; `EOM` bit 0x01 on the last packet). Packet type
   is 0x02 for login and 0x0F for all TDS 5.0 requests. Attention is a bare
   8-byte packet of type 0x06.
-- **Incoming**: `PacketReader` strips 8-byte headers and pushes payloads into
-  the token parser, reporting `EOM`. Tokens can and do span packet
-  boundaries. Messages are delimited **only** by the EOM bit: responses
-  normally arrive as type 0x04, but ASE switched to 0x0F in the middle of a
-  message during login negotiation.
+- **Incoming**: `PacketReader` strips 8-byte headers and yields each packet
+  as it completes, with the type of its message's first packet and `EOM`;
+  the connection pushes the payloads into the token parser. Tokens can and
+  do span packet boundaries. Messages are delimited **only** by the EOM bit:
+  responses normally arrive as type 0x04, but ASE switched to 0x0F in the
+  middle of a message during login negotiation.
 - Packet size: the client proposes one in the login record, and the server
   confirms with `ENVCHANGE` type 4. The writer always uses the confirmed
   value.
@@ -296,7 +297,7 @@ can be diffed against jConnect's.
 ```
 src/
   index.ts  connection.ts  pool.ts  config.ts  errors.ts
-  protocol/ bytes/ packet.ts tokens/ requests/ login/ capabilities.ts
+  protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts
   types/    charset/  sql/  session/  transport/
 test/
   unit/            pure tests (no server), including capture replays

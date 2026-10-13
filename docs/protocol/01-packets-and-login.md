@@ -107,9 +107,9 @@ Our driver only sets EOM, plus ATTN on the attention packet. It should treat SEA
 
 - The sender splits the message body into chunks of `packetSize - 8` bytes. Every packet except the last has status 0; the last has EOM. The spec gives an example of a 1500-byte request sent in 512-byte packets: lengths 512, 512 and 500, with EOM on the third (spec p.269).
 - **Tokens are not aligned to packets.** A token, and even a single value, can straddle a packet boundary. **LIVE:** in the CT-Lib capture, the 32-byte nonce was split 7 + 25 bytes across two packets. The reader must reassemble the bodies and then parse the result as one stream; a streaming parser that can wait for more bytes works too.
-- **LIVE:** the server fills its packets completely. A 207-row result arrived as 2048 + 2048 + 1960 bytes.
+- **LIVE:** the server usually fills its packets completely. A 207-row result arrived as 2048 + 2048 + 1960 bytes. Not always, though: in `test/fixtures/captures/isql/select1.jsonl` the login response came as 512 + **17** + 174 bytes, the 17-byte packet without EOM. A reader must take each packet's length from its header and never assume intermediate packets are full.
 - **LIVE:** the server accepts *short* intermediate packets from the client, so a 3 KB request sent as 100-byte packets worked. Real clients fill packets, and so should we.
-- go-dblib has an edge-case bug: it sets EOM only when the last packet is *not* full, so a message that exactly fills its last packet gets no EOM (`SAP_go-dblib/tds/channel.go:555-558`). Our writer must always mark the final packet EOM, even when it is full.
+- go-dblib has an edge-case bug: it sets EOM only when the last packet is *not* full, so a message that exactly fills its last packet gets no EOM (`SAP_go-dblib/tds/channel.go:555-558`). Our writer must always mark the final packet EOM, even when it is full. **LIVE:** a `TDS_LANGUAGE` request of exactly 2 × 2040 bytes, sent by `PacketWriter` as 2048 + 2048 with EOM on the second (full) packet, ran normally.
 - A header-only message (length 8, EOM) is legal. The attention packet is one.
 
 ---
@@ -142,7 +142,7 @@ The spec's stated limits ("minimum 256, maximum 9999", p.246) are out of date. O
 
 **Sending a packet larger than the negotiated size is fatal. LIVE:** after the size was negotiated to 2048, a 4096-byte packet caused the server to log `ksmask__rpacket: Invalid tdslength value …` and close the TCP connection without replying.
 
-**Receiving:** never assume a size limit. Read the length from each header; any value from 8 to 65535 is valid.
+**Receiving:** read the length from each header. The server switches to the negotiated size **inside the login response**, before the client has seen the `ENVCHANGE`: in `test/fixtures/captures/jconnect/encrypted-password.jsonl` the client still sends 512-byte packets while the final login response arrives as 2048 + 2048 + 2048 + 872 bytes. So during login any length from 8 to 65535 is valid. After the login response, no capture has a server packet longer than the negotiated size, so `PacketReader` can then treat a longer one as a corrupt stream (`EPROTOCOL`) instead of waiting for bytes that will never come.
 
 **Recommendation:**
 - Send `lpacketsize = "512"` with `TDS_REQ_SRVPKTSIZE`, as CT-Lib and jConnect do. The server then picks its own default.
