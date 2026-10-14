@@ -27,6 +27,7 @@ Helpers (`test/helpers/`):
 import { drainAll, parseAllSplits } from '../helpers/chunked.ts';
 import { loadCapture } from '../helpers/captures.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
+import { loadSpikeCapture, SPIKE_LOGIN } from '../helpers/spike.ts';
 import { parseTokens, tokenBytes } from '../helpers/tokens.ts';
 
 // Runs the parser whole, split in two at every byte, and in 1-byte chunks;
@@ -35,6 +36,10 @@ expect(parseAllSplits(bytes, drainAll(() => new TokenStreamParser({ decoders, co
 
 // Packets, messages per direction (reassembled up to EOM) and byte order.
 const { messages, byteOrder } = loadCapture('jconnect/select1');
+
+// The packets of a spike/captures/*.txt hex dump (the golden plaintext
+// login), plus the inputs that produced it.
+const golden = loadSpikeCapture('login-select1');
 
 // Skips its tests unless ASE_HOST is set; serverConfig has the env + defaults.
 describeIntegration('...', () => { ... });

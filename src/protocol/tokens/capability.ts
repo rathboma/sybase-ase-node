@@ -1,6 +1,6 @@
 // TDS_CAPABILITY (0xE2): the capability masks. The server's comes after
 // LOGINACK(SUCCEED) and says what it granted (docs/protocol/01 §5.1). The
-// bits themselves get names with the canonical set (M2.3).
+// bits are named, and the masks read and written, in ../capabilities.ts.
 
 import type { ByteReader } from '../bytes/byte-reader.ts';
 

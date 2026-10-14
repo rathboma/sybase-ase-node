@@ -165,7 +165,7 @@ The "spike sends" column is what `spike/login-spike.mjs` sends. It is also the r
 | 30 | 1 | `lhostnlen` | len | |
 | 31 | 30 | `lusername` | user | Login name |
 | 61 | 1 | `lusernlen` | len | |
-| 62 | 30 | `lpw` | password, or **empty** when encrypting | Plaintext password. **The 30-byte cap is a protocol limit** (§7.1) |
+| 62 | 30 | `lpw` | password, or **empty** when encrypting | Plaintext password. 30 bytes is also all ASE keeps of a password (§7.1) |
 | 92 | 1 | `lpwnlen` | len, or 0 | |
 | 93 | 30 | `lhostproc` | `String(process.pid)` | ASCII process id (`sysprocesses.hostprocess`) |
 | 123 | 1 | `lhplen` | len | |
@@ -180,20 +180,20 @@ The "spike sends" column is what `spike/login-spike.mjs` sends. It is also the r
 | 132 | 1 | `ltype` | 0 | 0 = ordinary client. 1 = `TDS_LSERVER`, 2 = `TDS_LREMUSER`, 4 = `TDS_LINTERNAL_RPC` |
 | 133 | 4 | `lbufsize` | 0 | "Never specified by TDS" (spec p.240). jConnect sends `00 00 02 00`; everyone else sends 0 |
 | 137 | 3 | `lspare` | 0 | |
-| 140 | 30 | `lappname` | app name | `sysprocesses.program_name`. Make it configurable |
+| 140 | 30 | `lappname` | app name | `sysprocesses.program_name`. Configurable; the driver defaults to `sybase-ase-node` |
 | 170 | 1 | `lappnlen` | len | |
 | 171 | 30 | `lservname` | server name | Meant to be the interfaces-file name of the server. **LIVE:** ASE ignores it (CT-Lib sent `LOGINPROXY` and logged in fine). For SQL Anywhere it selects the database |
 | 201 | 1 | `lservnlen` | len | |
 | 202 | 255 | `lrempw` | `00, pwlen, password…` or all zero | Remote-password list (§4.3) |
 | 457 | 1 | `lrempwlen` | `pwlen + 2`, or 0 | Number of bytes used in `lrempw` |
 | 458 | 4 | `ltds` | `05 00 00 00` | Requested TDS version 5.0.0.0 |
-| 462 | 10 | `lprogname` | `node-spike` | Client library name, at most 10 bytes. CT-Lib sends `CT-Library` |
+| 462 | 10 | `lprogname` | `node-spike` | Client library name, at most 10 bytes. CT-Lib sends `CT-Library`; the driver sends `ase-node` |
 | 472 | 1 | `lprognlen` | len | |
-| 473 | 4 | `lprogvers` | `00 01 00 00` | Library version, 4 bytes major.minor.sp.patch. CT-Lib sends `10 00 03 02` |
+| 473 | 4 | `lprogvers` | `00 01 00 00` | Library version, 4 bytes major.minor.sp.patch. CT-Lib sends `10 00 03 02`; the driver sends its package version |
 | 477 | 1 | `lnoshort` | **0** | 0 = `TDS_NOCVT_SHORT` (keep 4-byte datetime, money and real). 1 = the server widens them to 8 bytes |
 | 478 | 1 | `lflt4` | **13** | 12 = IEEE big-endian, 13 = IEEE little-endian, 14 = VAX F, 15 = ND5000 |
 | 479 | 1 | `ldate4` | **17** | smalldatetime as two uint16s. 16 = `LSB_HI`, 17 = `LSB_LO` |
-| 480 | 30 | `llanguage` | `us_english` | If the length is 0, the server default is used. CT-Lib sends length 0 |
+| 480 | 30 | `llanguage` | `us_english` | If the length is 0, the login's default language is used. CT-Lib and jTDS send length 0, and so does the driver unless asked for a language; the LANG ENVCHANGE still reports the result (`"" -> "us_english"` in `test/fixtures/captures/jtds/select1.jsonl`) |
 | 510 | 1 | `llanglen` | len | |
 | 511 | 1 | `lsetlang` | **1** | 1 = notify language changes via ENVCHANGE (see note 1) |
 | 512 | 2 | `loldsecure` | 0 | **Must be zero.** Non-zero means a login to a 1.0 "secure server" and is rejected (spec p.236) |
@@ -480,9 +480,9 @@ What some of these bits unlock (the data-type and token documents own the detail
 
 - **WIDETABLE (59), with response 61 *not* set:** the server sends `ROWFMT2` (0x61). That token carries catalog/schema/table/column/label names and 4-byte status, and supports up to 1024 columns. **LIVE:** with bit 59 set and bit 61 clear, ASE sends ROWFMT2 even for `select 1`. With 61 set, as CT-Lib does, it sends `ROWFMT` (0xEE). WIDETABLE is also what lets *us* send `PARAMFMT2`, `DYNAMIC2` and `CURDECLARE2`.
 - **LARGEIDENT (83):** identifiers longer than 30 bytes in formats and names. **VERIFY LIVE** what happens to long names without it (presumably truncation).
-- **BIGDATETIME/USECS (93/94):** the bigdatetime/bigtime types. **VERIFY LIVE** how they are converted when the bit is absent.
+- **BIGDATETIME/USECS (93/94):** the bigdatetime/bigtime types. Both are needed; without them ASE sends `DATETIMN(8)` and the precision is lost (LIVE, 02 §6).
 - **NLBIN (66), UNITEXT (80), BLOB_NCHAR_* (68-70, 84):** unichar/univarchar/unitext.
-- **DATE/TIME (71/72), UINT* (61-64), INT8 (51), SINT1 (82):** the corresponding types. Without them, the server either converts the value or refuses the query (**VERIFY LIVE** per type in the data doc).
+- **DATE/TIME (71/72), UINT* (61-64), INT8 (51), SINT1 (82):** the corresponding types. Without them the server converts the value: bigint to `NUMN(20,0)`, unsigned types to `INTN`/`NUMN`, date and time to `DATETIMN(8)` (LIVE, per type in 02 §6).
 - **SRVPKTSIZE (79):** see §3.
 - **CURSOR (6), CSR_* (33-38, 74-78), CURINFO3 (86), CUR_IMPLICIT (65):** cursor protocol.
 - **OBJECT_CHAR/BINARY (55/57), LOBLOCATOR (101), RPCPARAM_LOB (95):** LOB streaming and locators.
@@ -571,7 +571,12 @@ Surface these EEDs as warnings. If there is no LOGINACK, or its status is 6, the
 
 The password goes in `lpw`, which holds at most **30 bytes**, and is repeated as the universal entry in `lrempw` (§4.3). `lseclogin` is 0. The password crosses the wire in clear: see the golden capture, offset 0x46 of packet #1.
 
-**VERIFY LIVE:** whether ASE accepts passwords longer than 30 bytes sent only through `lrempw`. Testing it would need a new login on the server, so it was not done here. Encrypted login avoids the limit entirely.
+**LIVE (ASE 16.0 SP03 and 15.7, 2026-10-14): ASE keeps only the first 30 bytes of a password, so the `lpw` cap costs nothing.**
+- `create login x with password '<42 bytes>'` succeeds silently; `sp_addlogin` warns "Using only the first 30 characters for password"; `alter login … modify password '<42 bytes>'` fails with Msg 103 "… is too long. Maximum length is 30."
+- For the 42-byte login: the first 30 bytes in `lpw` log in, whatever `lrempw` holds (the same 30 bytes, the full 42, or nothing). `lpw` empty with the full 42 bytes in `lrempw` fails (4002): `lrempw` plays no part in authentication.
+- Encrypted (ENCRYPT3), the first 30 bytes log in and the full 42 fail with 4002. So the driver sends the first 30 bytes of a longer password either way (`passwordBytes()` in `src/protocol/login/login-record.ts`).
+- ASE 15.7 ESD#1 behaves the same: `create login` with 42 bytes succeeds, the first 30 log in (plaintext and encrypted), the first 29 fail.
+- Login names are capped at 30 bytes as well: `sp_addlogin` refuses a 32-byte name (Msg 17240 "… is not a valid name"), and `syslogins.name` is 30 long. The driver refuses a longer user name rather than truncating it.
 
 ### 7.2 Encrypted password (ENCRYPT3 / ENCRYPT4) — implemented in the spike and verified live
 
@@ -636,7 +641,7 @@ S→C  ENVCHANGE…/EED…  LOGINACK(5)  CAPABILITY  DONE(FINAL)      (same as p
   crypto.publicEncrypt({ key: pem, padding: RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, data)
   ```
   The output is the modulus size: 256 bytes for the live key.
-- **Size limit:** OAEP-SHA1 with a 2048-bit key fits 256 − 42 = 214 bytes. After the 32-byte nonce, the password can be at most 182 bytes. With ASE 15.7's 1024-bit key it is 128 − 42 − 32 = **54 bytes**, and the ciphertext is 128 bytes (jConnect's LOGPWD3 in the same capture).
+- **Size limit:** OAEP-SHA1 with a 2048-bit key fits 256 − 42 = 214 bytes. After the 32-byte nonce, the password can be at most 182 bytes. With ASE 15.7's 1024-bit key it is 128 − 42 − 32 = **54 bytes**, and the ciphertext is 128 bytes (jConnect's LOGPWD3 in the same capture). Neither limit bites: ASE keeps only 30 bytes of a password, and only those 30 log in (§7.1).
 - **Remote passwords:** the REMPWD3 message is sent by every reference client: CT-Lib, FreeTDS (`FreeTDS/src/tds/sec_negotiate.c:141-146`), go-dblib (`SAP_go-dblib/tds/login.go:238-281`) and AdoNetCore (`AdoNetCore/Internal/Encryption.cs:53-80`, which sends a NULL varchar instead of an empty one). It carries a "universal" entry with an empty name and the *same* ciphertext. Send it.
 - **`PARAMFMT` maximum length for LONGBINARY:** CT-Lib and FreeTDS use 0x7FFFFFFF; AdoNetCore uses 512. Both work. Use 0x7FFFFFFF.
 - **Do not use `PARAMFMT2`** for the negotiation (`SAP_go-dblib/tds/login.go:228`; spec p.259).
@@ -769,7 +774,7 @@ The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state 
   - Keep the spid from the DONE count, or query `@@spid`.
 - **Defaults:**
   - Byte order: little-endian.
-  - `lcharset = utf8`, `llanguage = us_english`, `lsetlang = lsetcharset = lusedb = 1`, `lhalogin = 0`.
+  - `lcharset = utf8`, `llanguage` empty (the login's default language), `lsetlang = lsetcharset = lusedb = 1`, `lhalogin = 0`.
   - `lpacketsize = "512"` with SRVPKTSIZE.
   - Capability masks as in §5.4.
   - Encrypted password (ENCRYPT3).
@@ -802,11 +807,10 @@ The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state 
 
 Other items still marked **VERIFY LIVE**:
 - TLS details (§8).
-- Passwords longer than 30 bytes in plaintext (§7.1).
 - Non-ASCII login strings and passwords (§6.3, §7.2).
 - Truncated request plus attention (§10).
 - Whether `ldmpld = 0` blocks BCP (§4.1).
-- Effects of absent type capabilities (§5.4).
+- What LARGEIDENT (83) changes when absent (§5.4).
 
 ---
 
