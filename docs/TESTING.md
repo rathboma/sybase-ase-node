@@ -27,6 +27,7 @@ Helpers (`test/helpers/`):
 import { drainAll, parseAllSplits } from '../helpers/chunked.ts';
 import { loadCapture } from '../helpers/captures.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
+import { parseTokens, tokenBytes } from '../helpers/tokens.ts';
 
 // Runs the parser whole, split in two at every byte, and in 1-byte chunks;
 // fails naming the first split that disagrees. Errors must agree too.
@@ -37,6 +38,11 @@ const { messages, byteOrder } = loadCapture('jconnect/select1');
 
 // Skips its tests unless ASE_HOST is set; serverConfig has the env + defaults.
 describeIntegration('...', () => { ... });
+
+// A hand-made token (length prefix filled in), parsed with the driver's
+// decoders at every split. The decoders are strict here: one that leaves
+// part of a token unread fails, since on known data that is a misread layout.
+expect(parseTokens(tokenBytes('be', TokenCode.MSG, (w) => w.u8(1).u16(30)), 'be')).toEqual([...]);
 ```
 
 `drainAll` adapts any parser with `push(chunk)` / `next()`; for another

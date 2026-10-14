@@ -651,7 +651,7 @@ Status:u8 | TranState:u16 | MsgLen:u16 msg | ServerLen:u8 server | ProcLen:u8 pr
 
 ### 6.2 ERROR (0xAA) / INFO (0xAB) — FS p.225, p.229
 
-Identical layout without SQLState/Status/TranState: `Length:u16 MsgNumber:i32 State:u8 Class:u8
+Identical layout without SQLState/Status/TranState: `Length:u16 MsgNumber:u32 State:u8 Class:u8
 MsgLen:u16 msg ServerLen:u8 server ProcLen:u8 proc Line:u16`. ASE 15/16 sends them only when
 the client sets `TDS_RES_NOEED` (2) — LIVE L8: `INFO 5701 class 0`, `ERROR 208 class 16`
 (informational messages lose their class 10 and become class 0). jTDS sets NOEED (its capture

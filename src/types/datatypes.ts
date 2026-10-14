@@ -1,0 +1,186 @@
+// The TDS datatypes (docs/protocol/02-datatypes.md §2.2) and the type
+// information that ROWFMT, ROWFMT2, PARAMFMT and PARAMFMT2 carry for each
+// column or parameter (§2.1). A format token can be read only if every
+// datatype in it is known: the type decides how many bytes of length
+// information follow it.
+
+import { AseError } from '../errors.ts';
+import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
+import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
+
+/** Datatype tokens (02 §2.2), including the ones ASE 16 never sends. */
+export const DataType = {
+  VOID: 0x1f,
+  IMAGE: 0x22,
+  TEXT: 0x23,
+  BLOB: 0x24,
+  VARBINARY: 0x25,
+  INTN: 0x26,
+  VARCHAR: 0x27,
+  BINARY: 0x2d,
+  INTERVAL: 0x2e,
+  CHAR: 0x2f,
+  INT1: 0x30,
+  DATE: 0x31,
+  BIT: 0x32,
+  TIME: 0x33,
+  INT2: 0x34,
+  INT4: 0x38,
+  SHORTDATE: 0x3a,
+  FLT4: 0x3b,
+  MONEY: 0x3c,
+  DATETIME: 0x3d,
+  FLT8: 0x3e,
+  UINT2: 0x41,
+  UINT4: 0x42,
+  UINT8: 0x43,
+  UINTN: 0x44,
+  SENSITIVITY: 0x67,
+  BOUNDARY: 0x68,
+  DECN: 0x6a,
+  NUMN: 0x6c,
+  FLTN: 0x6d,
+  MONEYN: 0x6e,
+  DATETIMN: 0x6f,
+  SHORTMONEY: 0x7a,
+  DATEN: 0x7b,
+  TIMEN: 0x93,
+  XML: 0xa3,
+  UNITEXT: 0xae,
+  LONGCHAR: 0xaf,
+  SINT1: 0xb0,
+  BIGDATETIMEN: 0xbb,
+  BIGTIMEN: 0xbc,
+  BIGDATETIME: 0xbd,
+  BIGTIME: 0xbe,
+  INT8: 0xbf,
+  LONGBINARY: 0xe1,
+} as const;
+
+export type DataTypeName = keyof typeof DataType;
+
+const NAMES: ReadonlyMap<number, DataTypeName> = new Map(
+  Object.entries(DataType).map(([name, code]) => [code, name as DataTypeName]),
+);
+
+/** The datatype's name, or its code in hex (`DATATYPE_0x99`) if it has none. */
+export function dataTypeName(code: number): string {
+  return NAMES.get(code) ?? `DATATYPE_0x${code.toString(16).padStart(2, '0')}`;
+}
+
+/**
+ * What a format holds about a column's or parameter's type, after the
+ * datatype byte and before the locale (02 §2.1). Which fields are present
+ * depends on the datatype.
+ */
+export interface TypeInfo {
+  /** The datatype token: one of {@link DataType}. */
+  readonly dataType: number;
+  /**
+   * The maximum length of a value in bytes, for every type that isn't
+   * fixed-length. Don't size buffers from it: ASE can send longer values
+   * (02 §0.9) and echoes a parameter's actual length here (02 §2.4).
+   */
+  readonly length?: number;
+  /** NUMN and DECN. */
+  readonly precision?: number;
+  /** NUMN and DECN; for BIGDATETIMEN and BIGTIMEN, the fraction digits (always 6). */
+  readonly scale?: number;
+  /** TEXT, IMAGE, UNITEXT and XML: the column's base table, empty for a computed value. */
+  readonly tableName?: string;
+  /** BLOB: what kind of object (02 §3.13-3.14). */
+  readonly blobType?: number;
+  /** BLOB: the class id, often empty. */
+  readonly classId?: string;
+}
+
+// The length-information classes of 02 §2.1.
+type Layout = 'fixed' | 'length1' | 'numeric' | 'bigdatetime' | 'length4' | 'textptr' | 'blob';
+
+const LAYOUTS: ReadonlyMap<number, Layout> = new Map<number, Layout>([
+  ...(
+    [
+      'INT1',
+      'INT2',
+      'INT4',
+      'INT8',
+      'UINT2',
+      'UINT4',
+      'UINT8',
+      'SINT1',
+      'FLT4',
+      'FLT8',
+      'BIT',
+      'MONEY',
+      'SHORTMONEY',
+      'DATETIME',
+      'SHORTDATE',
+      'DATE',
+      'TIME',
+      'INTERVAL',
+      'VOID',
+    ] as const
+  ).map((name) => [DataType[name], 'fixed'] as const),
+  ...(
+    [
+      'INTN',
+      'UINTN',
+      'FLTN',
+      'MONEYN',
+      'DATETIMN',
+      'DATEN',
+      'TIMEN',
+      'CHAR',
+      'VARCHAR',
+      'BINARY',
+      'VARBINARY',
+      'SENSITIVITY',
+      'BOUNDARY',
+    ] as const
+  ).map((name) => [DataType[name], 'length1'] as const),
+  [DataType.NUMN, 'numeric'],
+  [DataType.DECN, 'numeric'],
+  [DataType.BIGDATETIMEN, 'bigdatetime'],
+  [DataType.BIGTIMEN, 'bigdatetime'],
+  [DataType.LONGCHAR, 'length4'],
+  [DataType.LONGBINARY, 'length4'],
+  [DataType.TEXT, 'textptr'],
+  [DataType.IMAGE, 'textptr'],
+  [DataType.UNITEXT, 'textptr'],
+  [DataType.XML, 'textptr'],
+  [DataType.BLOB, 'blob'],
+]);
+
+/**
+ * Reads the length information that follows the datatype byte in a
+ * format (02 §2.1). A datatype outside the master table is `EPROTOCOL`:
+ * there's no telling how much of the format it takes up. So are BIGDATETIME
+ * and BIGTIME, which ASE only ever sends as their "N" forms.
+ */
+export function readTypeInfo(reader: ByteReader, dataType: number, ctx: ParseContext): TypeInfo {
+  switch (LAYOUTS.get(dataType)) {
+    case 'fixed':
+      return { dataType };
+    case 'length1':
+      return { dataType, length: reader.u8() };
+    case 'numeric':
+      return { dataType, length: reader.u8(), precision: reader.u8(), scale: reader.u8() };
+    case 'bigdatetime':
+      return { dataType, length: reader.u8(), scale: reader.u8() };
+    case 'length4':
+      return { dataType, length: reader.u32() };
+    case 'textptr': {
+      const length = reader.u32();
+      return { dataType, length, tableName: ctx.decodeText(reader.view(reader.u16())) };
+    }
+    case 'blob': {
+      const blobType = reader.u8();
+      return { dataType, blobType, classId: ctx.decodeText(reader.view(reader.u16())) };
+    }
+    case undefined:
+      throw new AseError(
+        'EPROTOCOL',
+        `no known type information layout for datatype ${dataTypeName(dataType)}`,
+      );
+  }
+}

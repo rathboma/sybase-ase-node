@@ -629,14 +629,14 @@ S→C  ENVCHANGE…/EED…  LOGINACK(5)  CAPABILITY  DONE(FINAL)      (same as p
 
 **Crypto details**, identical across `SAP_go-dblib/tds/crypto.go:20-32`, `AdoNetCore/Internal/Encryption.cs:85-107`, `thda_tds/session.go:218-281` and FreeTDS (`FreeTDS/src/tds/sec_negotiate_openssl.h:79-95`, facts):
 
-- **The key** is PEM text `-----BEGIN RSA PUBLIC KEY-----`, i.e. PKCS#1 `RSAPublicKey`, not SPKI. The live key is 2048-bit. Strip any trailing NULs before parsing (`AdoNetCore/Internal/Encryption.cs:114-118`). In Node, `crypto.createPublicKey(pem)` accepts it directly.
+- **The key** is PEM text `-----BEGIN RSA PUBLIC KEY-----`, i.e. PKCS#1 `RSAPublicKey`, not SPKI. The live key is 2048-bit on ASE 16.0, but **1024-bit on ASE 15.7 ESD#1** (a 252-byte PEM, so PARAMFMT announces LONGBINARY 252 rather than 426; `test/fixtures/captures/ase157/jconnect-encrypted-password.jsonl`). Strip any trailing NULs before parsing (`AdoNetCore/Internal/Encryption.cs:114-118`). In Node, `crypto.createPublicKey(pem)` accepts it directly.
 - **Plaintext:** `nonce ‖ password` (nonce first). The password is in bytes. go-dblib uses the Go string's UTF-8 bytes, AdoNetCore uses ASCII, and the spike uses Latin-1. **VERIFY LIVE** for non-ASCII passwords; the client charset is the likely right answer.
 - **Cipher:** RSA-OAEP with **SHA-1** for both the OAEP digest and MGF1, and an empty label. In Node:
   ```js
   crypto.publicEncrypt({ key: pem, padding: RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, data)
   ```
   The output is the modulus size: 256 bytes for the live key.
-- **Size limit:** OAEP-SHA1 with a 2048-bit key fits 256 − 42 = 214 bytes. After the 32-byte nonce, the password can be at most 182 bytes.
+- **Size limit:** OAEP-SHA1 with a 2048-bit key fits 256 − 42 = 214 bytes. After the 32-byte nonce, the password can be at most 182 bytes. With ASE 15.7's 1024-bit key it is 128 − 42 − 32 = **54 bytes**, and the ciphertext is 128 bytes (jConnect's LOGPWD3 in the same capture).
 - **Remote passwords:** the REMPWD3 message is sent by every reference client: CT-Lib, FreeTDS (`FreeTDS/src/tds/sec_negotiate.c:141-146`), go-dblib (`SAP_go-dblib/tds/login.go:238-281`) and AdoNetCore (`AdoNetCore/Internal/Encryption.cs:53-80`, which sends a NULL varchar instead of an empty one). It carries a "universal" entry with an empty name and the *same* ciphertext. Send it.
 - **`PARAMFMT` maximum length for LONGBINARY:** CT-Lib and FreeTDS use 0x7FFFFFFF; AdoNetCore uses 512. Both work. Use 0x7FFFFFFF.
 - **Do not use `PARAMFMT2`** for the negotiation (`SAP_go-dblib/tds/login.go:228`; spec p.259).

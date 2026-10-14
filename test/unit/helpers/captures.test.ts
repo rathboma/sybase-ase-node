@@ -2,7 +2,22 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { CAPTURES_DIR, loadCapture, PACKET_ATTN, PACKET_LOGIN } from '../../helpers/captures.ts';
+import {
+  CAPTURES_DIR,
+  listCaptures,
+  loadCapture,
+  PACKET_ATTN,
+  PACKET_LOGIN,
+} from '../../helpers/captures.ts';
+
+describe('listCaptures', () => {
+  // readdirSync gives `isql\select1.jsonl` on Windows; callers match on `/`.
+  it('lists the captures as <client>/<scenario>.jsonl on every OS', () => {
+    const files = listCaptures();
+    expect(files).toContain('isql/select1.jsonl');
+    expect(files.filter((file) => !/^[\w-]+\/[\w-]+\.jsonl$/.test(file))).toEqual([]);
+  });
+});
 
 describe('loadCapture', () => {
   it('reassembles messages from packets', () => {

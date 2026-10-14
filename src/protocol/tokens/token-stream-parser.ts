@@ -6,24 +6,30 @@
 import { AseError, type AseErrorCode } from '../../errors.ts';
 import { type ByteOrder, ByteReader, isNeedMoreData } from '../bytes/byte-reader.ts';
 import { type TokenLength, tokenLength, tokenName } from './index.ts';
+import type { ParamFormat } from './paramfmt.ts';
 
 /**
  * Session state the decoders need, shared by all of them and owned by the
  * session. Decoders may update it: format tokens set the format that
- * describes the rows after them (03 §1.4). The format slots and the
- * negotiated capabilities join it with the decoders that need them (M2.2,
- * M2.3, M3.1).
+ * describes the rows or parameters after them (03 §1.4). The row format
+ * and the negotiated capabilities join it with the decoders that need them
+ * (M2.3, M3.1).
  */
 export interface ParseContext {
   /** The session byte order from the login record. Every length and number in a token uses it. */
   readonly byteOrder: ByteOrder;
   /** Text in the session charset to a string. utf8 unless the login negotiated another (ENVCHANGE 3). */
   decodeText: (bytes: Buffer) => string;
+  /**
+   * What the PARAMS tokens after the last PARAMFMT or PARAMFMT2 hold, set
+   * by those decoders. `undefined` before the first one.
+   */
+  paramFormat: readonly ParamFormat[] | undefined;
 }
 
 /** A context for a session in `byteOrder` with the utf8 charset we ask for at login. */
 export function createParseContext(byteOrder: ByteOrder = 'le'): ParseContext {
-  return { byteOrder, decodeText: (bytes) => bytes.toString('utf8') };
+  return { byteOrder, decodeText: (bytes) => bytes.toString('utf8'), paramFormat: undefined };
 }
 
 /**
