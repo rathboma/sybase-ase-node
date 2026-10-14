@@ -120,25 +120,40 @@ channels. We don't. Every packet uses channel 0.)
 
 ### Token stream parser
 
-`TokenStreamParser.push(payload)` appends bytes; `parser.next()` returns the
-next complete token or `undefined` if more bytes are needed. Rules:
+`src/protocol/tokens/`: `index.ts` has the token codes, names and the
+length rule; `token-stream-parser.ts` the parser. `parser.push(payload)`
+appends a packet's payload; `parser.next()` returns the next complete token
+or `undefined` if more bytes are needed; `parser.endMessage()` after the
+packet with EOM checks that no partial token is left (a token never spans
+messages). Rules:
 
-- Every token type has a parse function `(reader, ctx) => Token` in
-  `src/protocol/tokens/<name>.ts`, registered in a table with its
-  **length kind** (fixed N / u8 / u16 / u32 length prefix / "described by
-  previous ROWFMT/PARAMFMT"). Unknown tokens with a length prefix are skipped
-  and reported in debug output. Unknown non-self-delimiting tokens are an
-  `EPROTOCOL` error.
-- Parse context (`ctx`) carries the byte order, the current row format
-  (needed to decode `ROW`), the current param format (needed for `PARAMS`),
-  negotiated capabilities, and the charset decoder.
-- For length-prefixed tokens the parser checks `reader.available() >= len`
-  before parsing, so a huge token isn't re-parsed for every incoming packet.
-  `ROW` tokens have no length prefix. They're re-attempted from the mark when
-  more data arrives. Rows are small relative to packets except for LOBs,
-  which is acceptable in v1, and the cost is bounded by row size.
-- Tokens are plain objects (discriminated union on `type`). Values in `ROW` and
-  `PARAMS` are decoded eagerly into JS values using the column's type info.
+- The token byte alone gives the **length kind** (03 §1.2): fixed 1/2/4/8,
+  a u8/u16/u32 length prefix, or none ("described by the previous
+  ROWFMT/PARAMFMT/ALTFMT"). `tokenLength(code)` implements that rule once,
+  from a 256-entry table, for decoding and skipping alike.
+- Every token type has a decoder `(reader, ctx) => Token` in
+  `src/protocol/tokens/<name>.ts`, registered by code in a `Map` handed to
+  the parser. Tokens with a length and no decoder are skipped and reported
+  through `onSkip` (for the debug hook). A no-length token without a decoder,
+  or a byte that is no token, is `EPROTOCOL`: there's no finding the next
+  token. Errors are sticky, like `PacketReader`'s.
+- A decoder for a token with a length gets a reader holding exactly the
+  body, so `reader.available()` is what's left of the token, reading past
+  the end is `EPROTOCOL`, and unread trailing bytes are skipped: the parser
+  always advances by the declared length.
+- For length-prefixed tokens the parser waits until the whole body is
+  buffered, so a huge token is decoded once, not re-parsed for every
+  incoming packet. No-length tokens (`ROW`, `PARAMS`...) are read straight
+  from the stream and re-attempted from the token byte when more data
+  arrives. Rows are small relative to packets except for LOBs, which is
+  acceptable in v1, and the cost is bounded by row size.
+- Parse context (`ctx`) carries the byte order and the charset decoder, and
+  will carry the current row format (needed to decode `ROW`), the current
+  param format (needed for `PARAMS`) and the negotiated capabilities as the
+  decoders that need them arrive.
+- Tokens are plain objects (discriminated union on `type`; the parser is
+  generic over the union). Values in `ROW` and `PARAMS` are decoded eagerly
+  into JS values using the column's type info.
 
 ### Requests (client → server)
 

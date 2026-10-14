@@ -30,7 +30,7 @@ import { describeIntegration, serverConfig } from '../helpers/server.ts';
 
 // Runs the parser whole, split in two at every byte, and in 1-byte chunks;
 // fails naming the first split that disagrees. Errors must agree too.
-expect(parseAllSplits(bytes, drainAll(() => new TokenStreamParser(ctx)))).toEqual([...]);
+expect(parseAllSplits(bytes, drainAll(() => new TokenStreamParser({ decoders, context })))).toEqual([...]);
 
 // Packets, messages per direction (reassembled up to EOM) and byte order.
 const { messages, byteOrder } = loadCapture('jconnect/select1');
