@@ -193,10 +193,12 @@ Tasks:
       "wait for the full declared length" fast path; always advance by the
       declared length even if the decoder read fewer bytes (03 §1.2)
       (`src/protocol/tokens/token-stream-parser.ts`, D19)
-- [ ] Token parsers: `LOGINACK`, `ENVCHANGE`, `EED`, `ERROR`/`INFO` (legacy),
+- [x] Token parsers: `LOGINACK`, `ENVCHANGE`, `EED`, `ERROR`/`INFO` (legacy),
       `DONE`/`DONEPROC`/`DONEINPROC`, `CAPABILITY`, `MSG`, `PARAMFMT`,
       `PARAMFMT2`, `PARAMS` (enough types for the key exchange: INT4,
-      LONGBINARY), `CONTROL`, `RETURNSTATUS`
+      LONGBINARY), `CONTROL`, `RETURNSTATUS` (`src/protocol/tokens/<name>.ts`,
+      registered in `decoders.ts`; type info for every datatype in
+      `src/types/datatypes.ts`, values so far in `src/types/values.ts`, D20)
 - [ ] `src/protocol/capabilities.ts`: named request/response capability bits;
       the **canonical set** from 01 §5.4 as the default; parse the server's
       echo and expose it as `connection.serverCapabilities`. Never request bit
@@ -616,3 +618,4 @@ Record answers in the decision log when resolved.
 | D17 | Cancel = in-band ATTN packet, then drain to `DONE_ATTN`, always consuming the ack | ASE 16 never sets ATTNACK and acks even when idle | 01 §10, 03 §8 |
 | D18 | `PacketReader` yields packets, not whole messages; each carries its message's first type and EOM. The receive limit is 65535 until the login response is read, then the negotiated size | large results stream into the token parser; the server switches to the negotiated size inside the login response | 01 §2.3, §3 |
 | D19 | `TokenStreamParser` takes a `Map` of decoders by code and is generic over the token union. A decoder of a token with a length reads from a reader holding just the body (over-reading is `EPROTOCOL`, leftovers are skipped); no-length tokens read the stream and are retried after more data. Tokens without a decoder are skipped and reported via `onSkip`; `endMessage()` rejects a token cut off by EOM; errors are sticky | decoders can loop to the end of a body and can't run into the next token; the session owns message boundaries | 03 §1.2, §1.4 |
+| D20 | Token decoders return what was sent, as plain objects: status bits stay raw, with helpers (`hasMore`, `rowCount`, `loginStatus`...), and ENVCHANGE keeps unknown types. The one normalisation is dropping the trailing newline of message text. PARAMFMT/PARAMFMT2 set `ctx.paramFormat`; PARAMS values come from the `src/types` codecs, and a type without one is `EPROTOCOL` | the debug hook shows the wire faithfully; the session decides what a token means | 03 §5.5, §6.1, §7.1 |

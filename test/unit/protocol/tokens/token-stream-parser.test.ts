@@ -2,7 +2,7 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { AseError } from '../../../../src/errors.ts';
 import type { ByteOrder, ByteReader } from '../../../../src/protocol/bytes/byte-reader.ts';
-import { ByteWriter } from '../../../../src/protocol/bytes/byte-writer.ts';
+import type { ByteWriter } from '../../../../src/protocol/bytes/byte-writer.ts';
 import { TokenCode, tokenLength } from '../../../../src/protocol/tokens/index.ts';
 import {
   createParseContext,
@@ -12,6 +12,7 @@ import {
 } from '../../../../src/protocol/tokens/token-stream-parser.ts';
 import { listCaptures, loadCapture } from '../../../helpers/captures.ts';
 import { parseAllSplits } from '../../../helpers/chunked.ts';
+import { tokenBytes as token } from '../../../helpers/tokens.ts';
 
 // Synthetic tokens, one per length class, on real token codes. The bodies
 // are made up: what's under test is finding each token's end, not the real
@@ -60,23 +61,6 @@ const DECODERS: ReadonlyMap<number, TokenDecoder<TestToken>> = new Map<
     },
   ],
 ]);
-
-/** One token: its code, then a length prefix if its class has one, then the body. */
-function token(order: ByteOrder, code: number, body: (w: ByteWriter) => void = () => {}): Buffer {
-  const bodyWriter = new ByteWriter(order);
-  body(bodyWriter);
-  const bytes = bodyWriter.toBuffer();
-  const length = tokenLength(code);
-  const w = new ByteWriter(order).u8(code);
-  if (length?.kind === 'prefix') {
-    if (length.size === 1) w.u8(bytes.length);
-    else if (length.size === 2) w.u16(bytes.length);
-    else w.u32(bytes.length);
-  } else if (length?.kind === 'fixed' && length.size !== bytes.length) {
-    throw new Error(`a ${length.size}-byte token can't have a ${bytes.length}-byte body`);
-  }
-  return Buffer.concat([w.toBuffer(), bytes]);
-}
 
 /** Writes each value as a u8 length and its utf8 bytes. */
 function strings(...values: string[]): (w: ByteWriter) => ByteWriter {
