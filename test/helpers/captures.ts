@@ -3,7 +3,7 @@
 // byte order the client chose at login.
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const CAPTURES_DIR: string = fileURLToPath(
@@ -102,10 +102,14 @@ export function loadCapture(name: string, conn?: number): Capture {
   return { file, conn: chosen, byteOrder: loginByteOrder(file, messages.c2s), packets, messages };
 }
 
-/** Every capture file under `test/fixtures/captures/`, as paths relative to it. */
+/**
+ * Every capture file under `test/fixtures/captures/`, as paths relative to
+ * it with `/` separators on every OS (`'isql/select1.jsonl'`).
+ */
 export function listCaptures(): string[] {
   return readdirSync(CAPTURES_DIR, { recursive: true, encoding: 'utf8' })
     .filter((path) => path.endsWith('.jsonl'))
+    .map((path) => path.split(sep).join('/'))
     .sort();
 }
 
