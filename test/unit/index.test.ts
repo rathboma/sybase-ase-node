@@ -6,7 +6,14 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports the error classes', () => {
-    expect(Object.keys(entry).sort()).toEqual(['AseError', 'ServerError', 'isAseError', 'version']);
+  it('exports connect() and the error classes', () => {
+    expect(Object.keys(entry).sort()).toEqual([
+      'AseError',
+      'ServerError',
+      'connect',
+      'isAseError',
+      'version',
+    ]);
+    expect(entry.connect).toBeTypeOf('function');
   });
 });

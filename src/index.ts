@@ -1,3 +1,10 @@
+export type { ConnectOptions, SessionOptions } from './config.ts';
+export {
+  type Connection,
+  type ConnectionEvents,
+  type ConnectionState,
+  connect,
+} from './connection.ts';
 export {
   AseError,
   type AseErrorCode,
@@ -5,4 +12,7 @@ export {
   ServerError,
   type ServerMessage,
 } from './errors.ts';
+export type { Capabilities } from './protocol/capabilities.ts';
+export type { ServerInfo } from './session/session.ts';
+export type { SocketFactory, SocketOptions } from './transport/socket.ts';
 export { version } from './version.ts';

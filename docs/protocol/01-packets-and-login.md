@@ -538,7 +538,7 @@ The server then **closes the TCP connection** (LIVE). The message is identical f
 | `CAPABILITY` 0xE2 | §5 | Only after a SUCCEED status |
 | `MSG` 0x65 | `u8 len (=3)`, `u8 status` (1 = `TDS_MSG_HASARGS`), `u16 msgid` | Negotiation (§7). spec p.257 |
 | `PARAMFMT` 0xEC / `PARAMS` 0xD7 | see the token document | Negotiation parameters |
-| `DONE` 0xFD | `u16 status`, `u16 tranState`, `i32 count` | **LIVE:** in the login DONE, `count` is the session's **spid**: the login DONE said 55 and `select @@spid` returned 55. The COUNT bit is not set, so treat this as an observation, not a guarantee. It is handy for logging and for `kill` |
+| `DONE` 0xFD | `u16 status`, `u16 tranState`, `i32 count` | **LIVE:** in the login DONE, `count` is the session's **spid**: the login DONE said 55 and `select @@spid` returned 55. The COUNT bit is not set, but it held on ASE 16.0 SP03 and 15.7 ESD#1, plaintext and encrypted (where the negotiation's own DONE says 0), and the integration tests check it against `@@spid`; the driver takes the spid from it (D23). It is handy for logging and for `kill` |
 
 **What counts as success:** `LOGINACK.status & 0x7F == 5` **and** the message ends with a DONE without the MORE bit. Neither `DONE_ERROR` nor the presence of a severity > 10 EED means failure:
 - **LIVE:** an unknown `llanguage` produced EED 4017 (severity 16) and `DONE(ERROR)`, yet `LOGINACK(5)`; the session works.
@@ -547,7 +547,7 @@ The server then **closes the TCP connection** (LIVE). The message is identical f
 Surface these EEDs as warnings. If there is no LOGINACK, or its status is 6, the login has failed. Report the EED texts, then close the socket; the server closes its side too.
 
 **State to keep after login:**
-- spid (from the DONE count, or query `@@spid`).
+- spid (from the final DONE's count; see the table above).
 - Server program name and version (from LOGINACK).
 - Current database, language and charset (from ENVCHANGE).
 - Packet size.

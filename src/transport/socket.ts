@@ -1,0 +1,114 @@
+// Opening the byte stream to the server: a TCP connection, or whatever the
+// caller's `socket` hook returns (an SSH tunnel, say). TLS joins in M7: ASE
+// speaks it from the first byte, so it is one more way to open the stream
+// (docs/protocol/01 §8).
+
+import { connect as tcpConnect } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { AseError, isAseError } from '../errors.ts';
+
+export interface SocketOptions {
+  readonly host: string;
+  readonly port: number;
+  /** Aborts when the connect times out or the caller gives up: stop, and release what you opened. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Opens the stream the session runs over, in place of a TCP connection.
+ * Resolve with a connected binary `Duplex` (`net.Socket`, an SSH channel...),
+ * or reject; a rejection that isn't an `AseError` becomes `ECONNECT`.
+ */
+export type SocketFactory = (options: SocketOptions) => Promise<Duplex>;
+
+/**
+ * Opens the stream: with `factory` if given, else a TCP connection with
+ * Nagle off (requests are whole messages written at once). Rejects with
+ * `ECONNECT`, or with `signal.reason` once the signal aborts; a stream that
+ * opens after that is destroyed.
+ */
+export async function openStream(options: SocketOptions, factory?: SocketFactory): Promise<Duplex> {
+  const { host, port, signal } = options;
+  signal.throwIfAborted();
+  if (factory === undefined) return await openTcp(options);
+  let stream: Duplex;
+  try {
+    stream = await untilAborted(factory(options), signal, (late) => late.destroy());
+  } catch (error) {
+    if (signal.aborted || isAseError(error)) throw error;
+    throw new AseError(
+      'ECONNECT',
+      `the socket hook failed for ${host}:${port}: ${describe(error)}`,
+      {
+        cause: error,
+      },
+    );
+  }
+  if (stream.destroyed) {
+    throw new AseError('ECONNECT', `the socket hook returned a closed stream for ${host}:${port}`);
+  }
+  return stream;
+}
+
+function openTcp({ host, port, signal }: SocketOptions): Promise<Duplex> {
+  return new Promise((resolve, reject) => {
+    const socket = tcpConnect({ host, port });
+    const settle = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      socket.off('connect', onConnect);
+      socket.off('error', onError);
+    };
+    const onConnect = (): void => {
+      settle();
+      socket.setNoDelay(true);
+      resolve(socket);
+    };
+    const onError = (error: Error): void => {
+      settle();
+      socket.destroy();
+      reject(
+        new AseError('ECONNECT', `can't connect to ${host}:${port}: ${error.message}`, {
+          cause: error,
+        }),
+      );
+    };
+    const onAbort = (): void => {
+      settle();
+      socket.destroy();
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    socket.once('connect', onConnect);
+    socket.once('error', onError);
+  });
+}
+
+/**
+ * `promise`, unless `signal` aborts first: then rejects with its reason, and
+ * hands a value that arrives later to `discard`.
+ */
+function untilAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  discard: (late: T) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) discard(value);
+        else resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

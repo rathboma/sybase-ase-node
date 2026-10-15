@@ -28,7 +28,8 @@ import { drainAll, parseAllSplits } from '../helpers/chunked.ts';
 import { loadCapture } from '../helpers/captures.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
 import { loadSpikeCapture, SPIKE_LOGIN } from '../helpers/spike.ts';
-import { parseTokens, tokenBytes } from '../helpers/tokens.ts';
+import { doneBytes, eedBytes, parseTokens, tokenBytes } from '../helpers/tokens.ts';
+import { FakeServer, serverMessage } from '../helpers/fake-server.ts';
 
 // Runs the parser whole, split in two at every byte, and in 1-byte chunks;
 // fails naming the first split that disagrees. Errors must agree too.
@@ -48,6 +49,16 @@ describeIntegration('...', () => { ... });
 // decoders at every split. The decoders are strict here: one that leaves
 // part of a token unread fails, since on known data that is a misread layout.
 expect(parseTokens(tokenBytes('be', TokenCode.MSG, (w) => w.u8(1).u16(30)), 'be')).toEqual([...]);
+
+// A scripted server for the session layer, no ASE needed: hand its stream
+// over through the `socket` hook; it answers each client message as the
+// script says (captured packets, or tokens built with doneBytes, eedBytes,
+// loginAckBytes, envChangeBytes), a packet or a byte at a time.
+const server = new FakeServer((message, index) =>
+  index === 0 ? { packets: capture.messages.s2c[0].packets.map((p) => p.bytes) }
+              : { packets: serverMessage([doneBytes('le')]) });
+const conn = await connect({ host: 'fake', user: 'u', socket: server.socket });
+server.received; // the client's messages: type, payload, packet lengths
 ```
 
 `drainAll` adapts any parser with `push(chunk)` / `next()`; for another

@@ -209,29 +209,32 @@ Tasks:
       notify-on-change bits on, packet size proposal `"512"` (the server
       picks; asking above its max fails the login), app/host/program names,
       language (D21). The login is sent in 512-byte packets.
-- [ ] Transport (`src/transport/`): `net` socket (TLS lands in M7), connect
-      timeout, error/close propagation, custom `socket` hook
-- [ ] Session login orchestration (01 §6-7): success is
+- [x] Transport (`src/transport/`): `net` socket (TLS lands in M7), connect
+      timeout, error/close propagation, custom `socket` hook (D23)
+- [x] Session login orchestration (01 §6-7): success is
       `LOGINACK status & 0x7F == 5`. An error-severity EED during login does
       not by itself mean failure. On status 6 → `ELOGIN` with the server
-      message fields. On status 7 (negotiate) run the password-encryption
-      exchange.
+      message fields. On status 7 (negotiate) hand over to the
+      password-encryption exchange (next task; until then status 7 is
+      `ELOGIN`) (`src/session/login.ts`, `src/session/session.ts`)
 - [ ] **Encrypted password (ENCRYPT3)** per 01 §7.2: RSA-OAEP(SHA-1) of
       `nonce ‖ password` with the server's PKCS#1 key via `node:crypto`, plus
       the remote-password message. Do not request bit 106 (that selects
       ENCRYPT4/ODCE). Option `passwordEncryption: 'auto' | 'require' |
       'disable'` (default `'auto'`, which encrypts whenever the server allows
       it).
-- [ ] Adopt the negotiated packet size (ENVCHANGE 4) and charset (ENVCHANGE 3)
-- [ ] Post-login setup batch: `set textsize 2147483647` plus configurable
+- [x] Adopt the negotiated packet size (ENVCHANGE 4) and charset (ENVCHANGE 3)
+      (utf8 and iso_1 for now, `src/charset/`; the rest is M4.3)
+- [x] Post-login setup batch: `set textsize 2147483647` plus configurable
       `set` options (decide the defaults for `quoted_identifier`,
       `ansinull`, `chained`; record the decision). Use SQL, not OPTIONCMD
-      (go-dblib's OPTIONCMD numbering is wrong, 03 §7.2).
-- [ ] `connection.close()`: `TDS_LOGOUT`, await `DONE`, end socket; also
+      (go-dblib's OPTIONCMD numbering is wrong, 03 §7.2). (D22)
+- [x] `connection.close()`: `TDS_LOGOUT`, await `DONE`, end socket; also
       `destroy()` for hard close
-- [ ] `Connection` exposes `serverInfo` (`version` from LOGINACK, `tdsVersion`,
+- [x] `Connection` exposes `serverInfo` (`version` from LOGINACK, `tdsVersion`,
       `packetSize`, `charset`, `database`, `spid`) and the server's
-      capability echo as `serverCapabilities`
+      capability echo as `serverCapabilities` (`src/connection.ts`; the spid
+      is the login DONE's count, D23)
 
 Acceptance:
 - Capture replay: the login responses of all `isql`, `jconnect` (big-endian)
@@ -260,8 +263,9 @@ Read first: `docs/protocol/03-commands-and-tokens.md` §1.4, §2, §5, §6;
 layer" and "Public API"; ecosystem.md §3.3 (consumer needs).
 
 Tasks:
-- [ ] `TDS_LANGUAGE` request encoder
-- [ ] `database` option (`use` after login)
+- [x] `TDS_LANGUAGE` request encoder (`src/protocol/requests/language.ts`,
+      done in M2.4 for the setup batch; matches every capture byte for byte)
+- [x] `database` option (`use` after login; done in M2.4, D22)
 - [ ] `ROWFMT`, `ROWFMT2` → `ColumnMetadata` (label, name, catalog/schema/table
       where ROWFMT2 provides them, type, length, precision, scale, nullable,
       identity, usertype, status flags); `ROW` decoding; `ORDERBY`/`ORDERBY2`;
@@ -585,8 +589,8 @@ Record answers in the decision log when resolved.
    users, but ambiguous with local variables in batches) vs `:name`. *Lean:*
    `?` positional plus `@name` when params is an object, documenting that
    `declare @x` in the same batch conflicts. (M5)
-2. Default `quoted_identifier` on/off after login (jConnect/jTDS turn it on;
-   Beekeeper wants it on). (M2)
+2. ~~Default `quoted_identifier` on/off after login (jConnect/jTDS turn it on;
+   Beekeeper wants it on). (M2)~~ On: D22.
 3. Date handling default: `Date` as UTC vs local vs strings (Beekeeper wants
    strings, so `types.dateTime: 'string'` must be first-class). (M4)
 4. Should `execute()` offer `errors: 'report'` so GUIs keep later result sets
@@ -621,3 +625,5 @@ Record answers in the decision log when resolved.
 | D19 | `TokenStreamParser` takes a `Map` of decoders by code and is generic over the token union. A decoder of a token with a length reads from a reader holding just the body (over-reading is `EPROTOCOL`, leftovers are skipped); no-length tokens read the stream and are retried after more data. Tokens without a decoder are skipped and reported via `onSkip`; `endMessage()` rejects a token cut off by EOM; errors are sticky | decoders can loop to the end of a body and can't run into the next token; the session owns message boundaries | 03 §1.2, §1.4 |
 | D20 | Token decoders return what was sent, as plain objects: status bits stay raw, with helpers (`hasMore`, `rowCount`, `loginStatus`...), and ENVCHANGE keeps unknown types. The one normalisation is dropping the trailing newline of message text. PARAMFMT/PARAMFMT2 set `ctx.paramFormat`; PARAMS values come from the `src/types` codecs, and a type without one is `EPROTOCOL` | the debug hook shows the wire faithfully; the session decides what a token means | 03 §5.5, §6.1, §7.1 |
 | D21 | Login record defaults: `llanguage` empty (the login's default language, as CT-Lib and jTDS send it), app name `sybase-ase-node`, program `ase-node` with the package version, `lhalogin = 0`, `ldmpld = 1`, every notify flag on. User name, language and charset must fit and be Latin-1 (else `RangeError`); the password is cut to its first 30 bytes; descriptive names are cut to fit | ASE (16.0 and 15.7) stores only 30 bytes of a password and only those log in, plaintext or encrypted; truncating a user name would log in as someone else; the LANG ENVCHANGE still reports the language | 01 §4.1, §7.1 |
+| D22 | Setup batch after login, one LANGUAGE request: `set textsize 2147483647`, `set quoted_identifier on`, `set chained off`, `set ansinull off`, then `use [<database>]` when one is configured; `session.init` SQL follows as its own request. All three options are sent explicitly and are configurable (`session.quotedIdentifier/chained/ansiNull`). The database name is bracket-quoted with `]` doubled | `quoted_identifier` on is what jConnect and jTDS do and what Beekeeper wants; chained and ansinull off are ASE's defaults, sent so the session state never depends on the server's or a login trigger's; brackets delimit whatever `quoted_identifier` is (LIVE 16.0 and 15.7: `use "db"` is a syntax error with it off); one round trip | 03 §11.5-11.6, reference-clients.md |
+| D23 | `connect()`: `connectTimeoutMs` (default 15 s) covers the socket, login and setup, and runs out with `ETIMEOUT`; `signal` aborts with `ECANCEL`; the `socket` hook gets `{ host, port, signal }`, and its non-`AseError` rejections become `ECONNECT`. The spid is the login DONE's count. `close()` sends LOGOUT, waits for the DONE and up to 1 s for the server to close, then destroys, and never rejects. The `'close'` event carries an error only when the connection failed (`ECLOSED` when the server dropped it, `ESOCKET`, `EPROTOCOL`) | a server that accepts TCP but never answers must not hang the caller; the login DONE's count equals `@@spid` on 16.0 and 15.7, plaintext and encrypted (LIVE), so no extra query; a killed session gets a bare TCP close (LIVE), which only the event can report | 01 §6.2, §9 |

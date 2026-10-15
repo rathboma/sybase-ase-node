@@ -973,7 +973,13 @@ right after login, AdoNetCore uses OPTIONCMD TEXTSIZE with a configurable defaul
 Recommended default init batch (one LANGUAGE request, configurable): `set textsize 2147483647`,
 `set chained off`, optional `set quoted_identifier on` (jConnect/jTDS turn it on; it changes how
 double-quoted strings are parsed — make it an option), optional `set transaction isolation
-level`, then `use <db>` (quote the name or pass it as a parameter like jConnect).
+level`, then `use <db>` (quote the name or pass it as a parameter like jConnect). The driver
+sends `set textsize 2147483647`, `set quoted_identifier on`, `set chained off`,
+`set ansinull off` and `use [<db>]` (PLAN D22).
+
+Quoting the database name (LIVE, ASE 16.0 SP03 and 15.7 ESD#1): `use [name]` works whatever
+`quoted_identifier` is set to, and `]]` inside brackets stands for `]` (`use [we]]ird]` reached
+database `we]ird`); `use "name"` is a syntax error (102) while `quoted_identifier` is off.
 
 ### 11.7 Output buffering and streaming
 
@@ -1014,7 +1020,7 @@ back-pressure by pausing socket reads, and do not expect real-time `print` outpu
 | # | Question | Suggested experiment |
 |---|---|---|
 | V1 | Exact NumCols width in CURDECLARE3 (1 or 2 bytes?) | send CURDECLARE3 with `NumCols` as u8 and as u16 (0 columns) and see which ASE accepts; or capture jConnect with scrollable `ResultSet.TYPE_SCROLL_INSENSITIVE` |
-| V2 | Does severity ≥ 19/20 close the connection, and what tokens precede the close? | `raiserror` cannot exceed 16; use a fatal condition in a scratch DB (e.g. `kill` own spid from a second session: `select spid` then `kill <spid>`) and capture the stream until the TCP close |
+| V2 | Does severity ≥ 19/20 close the connection, and what tokens precede the close? | `raiserror` cannot exceed 16; use a fatal condition in a scratch DB. **Partly answered (LIVE, 16.0 and 15.7):** `kill <spid>` from a second session makes the server close an idle session's TCP connection with no token first, so the client sees only the close (integration test "a killed session"). A session killed mid-request is still to check |
 | V3 | Effect of `TDS_RES_CUMULATIVE_DONE` (71) and `TDS_DONE_CUMULATIVE` (0x80) | granted but no difference in L16; try nested procs with `set nocount on`, and multi-row RPC batches (`TDS_REQ_RPC_BATCH` was refused) |
 | V4 | Can `TDS_EED_INFO` (status 2) appear without HA/cluster features? | only with `TDS_CAP_CLUSTERFAILOVER`; needs a cluster edition — out of scope; keep the "hide" rule |
 | V5 | ASE 15.x behaviour for the same matrix (ROWFMT2 default, RETURNVALUE, attention ack, transtate encoding) | rerun Appendix A experiments against an ASE 15.7 image if one is available |
