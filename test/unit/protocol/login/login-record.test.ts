@@ -1,0 +1,329 @@
+// The login record and message (docs/protocol/01 §4, §5): byte for byte
+// against the spike's golden login, and field by field against what
+// CT-Lib, jTDS and jConnect sent in the captures.
+
+import { describe, expect, it } from 'vitest';
+import type { ByteOrder } from '../../../../src/protocol/bytes/byte-reader.ts';
+import {
+  CANONICAL_CAPABILITIES,
+  encodeCapabilityToken,
+} from '../../../../src/protocol/capabilities.ts';
+import {
+  DEFAULT_APP_NAME,
+  DEFAULT_PROGRAM_NAME,
+  ENCRYPTED_PASSWORD_SECLOGIN,
+  encodeLoginMessage,
+  encodeLoginRecord,
+  LOGIN_RECORD_LENGTH,
+  type LoginRecordOptions,
+  MAX_PASSWORD_LENGTH,
+  passwordBytes,
+} from '../../../../src/protocol/login/login-record.ts';
+import { PacketType } from '../../../../src/protocol/packet.ts';
+import { PacketWriter } from '../../../../src/protocol/packet-writer.ts';
+import { version } from '../../../../src/version.ts';
+import { listCaptures, loadCapture } from '../../../helpers/captures.ts';
+import { loadSpikeCapture, SPIKE_CAPABILITIES, SPIKE_LOGIN } from '../../../helpers/spike.ts';
+
+type FieldKind = 'string' | 'bytes';
+
+/** The login record's fields (01 §4.1): offset, size, and whether a length byte follows. */
+const FIELDS: readonly (readonly [name: string, offset: number, size: number, kind: FieldKind])[] =
+  [
+    ['lhostname', 0, 30, 'string'],
+    ['lusername', 31, 30, 'string'],
+    ['lpw', 62, 30, 'string'],
+    ['lhostproc', 93, 30, 'string'],
+    ['lint2', 124, 1, 'bytes'],
+    ['lint4', 125, 1, 'bytes'],
+    ['lchar', 126, 1, 'bytes'],
+    ['lflt', 127, 1, 'bytes'],
+    ['ldate', 128, 1, 'bytes'],
+    ['lusedb', 129, 1, 'bytes'],
+    ['ldmpld', 130, 1, 'bytes'],
+    ['linterfacespare', 131, 1, 'bytes'],
+    ['ltype', 132, 1, 'bytes'],
+    ['lbufsize', 133, 4, 'bytes'],
+    ['lspare', 137, 3, 'bytes'],
+    ['lappname', 140, 30, 'string'],
+    ['lservname', 171, 30, 'string'],
+    ['lrempw', 202, 255, 'string'],
+    ['ltds', 458, 4, 'bytes'],
+    ['lprogname', 462, 10, 'string'],
+    ['lprogvers', 473, 4, 'bytes'],
+    ['lnoshort', 477, 1, 'bytes'],
+    ['lflt4', 478, 1, 'bytes'],
+    ['ldate4', 479, 1, 'bytes'],
+    ['llanguage', 480, 30, 'string'],
+    ['lsetlang', 511, 1, 'bytes'],
+    ['loldsecure', 512, 2, 'bytes'],
+    ['lseclogin', 514, 1, 'bytes'],
+    ['lsecbulk', 515, 1, 'bytes'],
+    ['lhalogin', 516, 1, 'bytes'],
+    ['lhasessionid', 517, 6, 'bytes'],
+    ['lsecspare', 523, 2, 'bytes'],
+    ['lcharset', 525, 30, 'string'],
+    ['lsetcharset', 556, 1, 'bytes'],
+    ['lpacketsize', 557, 6, 'string'],
+    ['ldummy', 564, 4, 'bytes'],
+  ];
+
+/** Each field's bytes as hex: a string field's whole array, then its length byte. */
+function fields(record: Buffer): Record<string, string> {
+  return Object.fromEntries(
+    FIELDS.map(([name, offset, size, kind]) => [
+      name,
+      record.subarray(offset, offset + size + (kind === 'string' ? 1 : 0)).toString('hex'),
+    ]),
+  );
+}
+
+/** A string field's value: its used length of bytes. */
+function text(record: Buffer, name: string): string {
+  const [, offset, size] = FIELDS.find(([n]) => n === name) ?? [];
+  if (offset === undefined || size === undefined) throw new Error(`no field ${name}`);
+  return record.toString('latin1', offset, offset + (record[offset + size] ?? 0));
+}
+
+/** The fields of `ours` that differ from `theirs`. */
+function differences(ours: Buffer, theirs: Buffer): string[] {
+  const a = fields(ours);
+  const b = fields(theirs);
+  return Object.keys(a).filter((name) => a[name] !== b[name]);
+}
+
+/** Our record for the same user, names, versions and options as a captured one. */
+function recordLike(theirs: Buffer, byteOrder: ByteOrder): Buffer {
+  const encrypted = theirs[514] !== 0;
+  return encodeLoginRecord({
+    user: text(theirs, 'lusername'),
+    password: text(theirs, 'lpw'),
+    encryptPassword: encrypted,
+    hostName: text(theirs, 'lhostname'),
+    hostProcess: text(theirs, 'lhostproc'),
+    appName: text(theirs, 'lappname'),
+    serverName: text(theirs, 'lservname'),
+    programName: text(theirs, 'lprogname'),
+    programVersion: [...theirs.subarray(473, 477)] as [number, number, number, number],
+    language: text(theirs, 'llanguage'),
+    charset: text(theirs, 'lcharset'),
+    packetSize: Number(text(theirs, 'lpacketsize')),
+    byteOrder,
+  });
+}
+
+describe('encodeLoginMessage against the golden capture', () => {
+  it('reproduces the spike login in spike/captures/login-select1.txt byte for byte', () => {
+    const golden = loadSpikeCapture('login-select1').filter((p) => p.seq <= 2);
+    expect(golden.map((p) => [p.dir, p.bytes.length])).toEqual([
+      ['c2s', 512],
+      ['c2s', 107],
+    ]);
+    const message = encodeLoginMessage(SPIKE_LOGIN, SPIKE_CAPABILITIES);
+    const packets = new PacketWriter().encode(PacketType.LOGIN, message);
+    expect(packets.map((p) => p.toString('hex'))).toEqual(
+      golden.map((p) => p.bytes.toString('hex')),
+    );
+  });
+});
+
+describe('encodeLoginRecord against SAP clients and jTDS, field by field', () => {
+  // Each client's fields that differ from ours, given the same inputs, and why:
+  //
+  // - lsetlang, lsetcharset: CT-Lib and jConnect leave some of the
+  //   notification flags off. We want every LANG/CHARSET change as an
+  //   ENVCHANGE to track session state (01 §4.1 note 1).
+  // - lhalogin: CT-Lib and jConnect say they can follow a login redirect
+  //   (0x08). We can't, so a clustered server would answer a redirect we'd
+  //   report as a failed login (01 §4.5).
+  // - llanguage: CT-Lib sends length 0 with stale bytes behind it
+  //   ("\0s_english"); we zero the unused part of every field.
+  // - ldmpld: jConnect sends 0, CT-Lib 1, with no observable difference;
+  //   we follow CT-Lib (01 §4.1 note 2).
+  // - lbufsize: jConnect sends 512; the spec says it's never specified,
+  //   and everyone else sends 0.
+  const expected: Record<string, string[]> = {
+    isql: ['llanguage', 'lsetlang', 'lhalogin', 'lsetcharset'],
+    jconnect: ['ldmpld', 'lbufsize', 'lsetlang', 'lhalogin'],
+    ase157: ['ldmpld', 'lbufsize', 'lsetlang', 'lhalogin'],
+    jtds: [],
+  };
+
+  it.each(listCaptures())('%s', (file) => {
+    const capture = loadCapture(file);
+    const theirs = capture.messages.c2s[0]?.payload.subarray(0, LOGIN_RECORD_LENGTH);
+    expect(theirs?.length).toBe(LOGIN_RECORD_LENGTH);
+    const client = file.split('/')[0] ?? '';
+    const ours = recordLike(theirs as Buffer, capture.byteOrder);
+    expect(differences(ours, theirs as Buffer)).toEqual(expected[client]);
+  });
+});
+
+describe('encodeLoginRecord', () => {
+  const minimal: LoginRecordOptions = { user: 'sa', password: 'sybase' };
+
+  it('is 568 bytes', () => {
+    expect(encodeLoginRecord(minimal).length).toBe(LOGIN_RECORD_LENGTH);
+  });
+
+  it('defaults to a little-endian utf8 session asking for 512-byte packets (01 §11)', () => {
+    const record = encodeLoginRecord(minimal);
+    const f = fields(record);
+    expect([f.lint2, f.lint4, f.lchar, f.lflt, f.ldate, f.lflt4, f.ldate4]).toEqual([
+      '03',
+      '01',
+      '06',
+      '0a',
+      '09',
+      '0d',
+      '11',
+    ]);
+    expect(text(record, 'lcharset')).toBe('utf8');
+    expect(text(record, 'lpacketsize')).toBe('512');
+    expect(text(record, 'llanguage')).toBe('');
+    expect(text(record, 'lappname')).toBe(DEFAULT_APP_NAME);
+    expect(text(record, 'lprogname')).toBe(DEFAULT_PROGRAM_NAME);
+    expect(text(record, 'lhostname')).toBe('');
+    expect(f.lprogvers).toBe(Buffer.from([...version.split('.').map(Number), 0]).toString('hex'));
+    expect(f.ltds).toBe('05000000');
+    expect([f.lusedb, f.lsetlang, f.lsetcharset]).toEqual(['01', '01', '01']);
+    expect([f.ldmpld, f.ltype, f.lnoshort, f.lseclogin, f.lsecbulk, f.lhalogin]).toEqual([
+      '01',
+      '00',
+      '00',
+      '00',
+      '00',
+      '00',
+    ]);
+    expect(f.loldsecure).toBe('0000');
+  });
+
+  it('writes a big-endian session as jConnect does (01 §4.2)', () => {
+    const f = fields(encodeLoginRecord({ ...minimal, byteOrder: 'be' }));
+    expect([f.lint2, f.lint4, f.lchar, f.lflt, f.ldate, f.lflt4, f.ldate4]).toEqual([
+      '02',
+      '00',
+      '06',
+      '04',
+      '08',
+      '0c',
+      '10',
+    ]);
+  });
+
+  it('sends a plaintext password in lpw and as the universal remote password (01 §4.3)', () => {
+    const record = encodeLoginRecord(minimal);
+    expect(text(record, 'lpw')).toBe('sybase');
+    expect(record.subarray(202, 210).toString('hex')).toBe(
+      `0006${Buffer.from('sybase').toString('hex')}`,
+    );
+    expect(record[457]).toBe(8);
+    expect(record[514]).toBe(0);
+  });
+
+  it('leaves the password out when it will be encrypted (01 §7.2)', () => {
+    const record = encodeLoginRecord({ user: 'sa', password: 'secret!', encryptPassword: true });
+    expect(record[514]).toBe(ENCRYPTED_PASSWORD_SECLOGIN);
+    expect(ENCRYPTED_PASSWORD_SECLOGIN).toBe(0xa1);
+    expect(record[92]).toBe(0);
+    expect(record.subarray(202, 458).every((b) => b === 0)).toBe(true);
+    expect(record.includes(Buffer.from('secret!'))).toBe(false);
+  });
+
+  it('sends no remote password for an empty password', () => {
+    const record = encodeLoginRecord({ user: 'guest' });
+    expect(record.subarray(62, 93).every((b) => b === 0)).toBe(true);
+    expect(record.subarray(202, 458).every((b) => b === 0)).toBe(true);
+  });
+
+  it('sends the first 30 bytes of a longer password, all ASE keeps (01 §7.1)', () => {
+    const password = 'Abcdefghij1234567890Abcdefghij1234567890ZZ';
+    const record = encodeLoginRecord({ ...minimal, password });
+    expect(MAX_PASSWORD_LENGTH).toBe(30);
+    expect(text(record, 'lpw')).toBe(password.slice(0, 30));
+    expect(record[457]).toBe(32);
+    expect(record.toString('latin1', 204, 234)).toBe(password.slice(0, 30));
+    expect(passwordBytes(password).toString('latin1')).toBe(password.slice(0, 30));
+  });
+
+  it('writes the strings as Latin-1', () => {
+    const record = encodeLoginRecord({ ...minimal, password: 'pässwörd', appName: 'Café' });
+    expect(record.subarray(62, 70).toString('hex')).toBe(
+      Buffer.from('pässwörd', 'latin1').toString('hex'),
+    );
+    expect(text(record, 'lappname')).toBe('Café');
+  });
+
+  it.each([
+    ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes/],
+    ['language', { language: 'l'.repeat(31) }, /language is 31 bytes/],
+    ['charset', { charset: 'c'.repeat(31) }, /charset is 31 bytes/],
+    ['user', { user: 'Łukasz' }, /user name has characters outside Latin-1/],
+    ['password', { password: 'pass€' }, /password has characters outside Latin-1/],
+  ] as const)('refuses a %s that would change the login', (_, options, message) => {
+    expect(() => encodeLoginRecord({ ...minimal, ...options })).toThrow(message);
+    expect(() => encodeLoginRecord({ ...minimal, ...options })).toThrow(RangeError);
+  });
+
+  it('accepts a 30-byte user name', () => {
+    expect(text(encodeLoginRecord({ user: 'u'.repeat(30) }), 'lusername')).toBe('u'.repeat(30));
+  });
+
+  it('cuts descriptive names to fit, with ? outside Latin-1', () => {
+    const record = encodeLoginRecord({
+      ...minimal,
+      hostName: 'h'.repeat(40),
+      hostProcess: '1'.repeat(40),
+      appName: `Beekeeper Studio™ ${'x'.repeat(30)}`,
+      serverName: 's'.repeat(40),
+      programName: 'sybase-ase-node',
+    });
+    expect(text(record, 'lhostname')).toBe('h'.repeat(30));
+    expect(text(record, 'lhostproc')).toBe('1'.repeat(30));
+    expect(text(record, 'lappname')).toBe(`Beekeeper Studio? ${'x'.repeat(12)}`);
+    expect(text(record, 'lservname')).toBe('s'.repeat(30));
+    expect(text(record, 'lprogname')).toBe('sybase-ase');
+  });
+
+  it.each([512, 2048, 65535])('asks for packet size %i', (packetSize) => {
+    expect(text(encodeLoginRecord({ ...minimal, packetSize }), 'lpacketsize')).toBe(
+      String(packetSize),
+    );
+  });
+
+  it.each([0, 511, 65536, 1024.5, Number.NaN])('refuses packet size %s', (packetSize) => {
+    expect(() => encodeLoginRecord({ ...minimal, packetSize })).toThrow(RangeError);
+  });
+
+  it.each([[[1, 2, 3]], [[1, 2, 3, 256]], [[1, 2, 3, -1]], [[1, 2, 3, 0.5]]])(
+    'refuses program version %j',
+    (programVersion) => {
+      const options = { ...minimal, programVersion } as unknown as LoginRecordOptions;
+      expect(() => encodeLoginRecord(options)).toThrow(RangeError);
+    },
+  );
+});
+
+describe('encodeLoginMessage', () => {
+  it('is the record and the canonical CAPABILITY token, in two 512-byte packets', () => {
+    const message = encodeLoginMessage({ user: 'sa', password: 'sybase' });
+    expect(message.subarray(0, LOGIN_RECORD_LENGTH)).toEqual(
+      encodeLoginRecord({ user: 'sa', password: 'sybase' }),
+    );
+    expect(message.subarray(LOGIN_RECORD_LENGTH)).toEqual(
+      encodeCapabilityToken(CANONICAL_CAPABILITIES),
+    );
+    const packets = new PacketWriter().encode(PacketType.LOGIN, message);
+    expect(packets.map((p) => [p[0], p[1], p.length])).toEqual([
+      [0x02, 0x00, 512],
+      [0x02, 0x01, 8 + 603 - 504],
+    ]);
+  });
+
+  it('writes the token length in the session byte order', () => {
+    const message = encodeLoginMessage({ user: 'sa', byteOrder: 'be' });
+    expect(message.subarray(LOGIN_RECORD_LENGTH, LOGIN_RECORD_LENGTH + 3).toString('hex')).toBe(
+      'e20020',
+    );
+  });
+});

@@ -199,16 +199,16 @@ Tasks:
       LONGBINARY), `CONTROL`, `RETURNSTATUS` (`src/protocol/tokens/<name>.ts`,
       registered in `decoders.ts`; type info for every datatype in
       `src/types/datatypes.ts`, values so far in `src/types/values.ts`, D20)
-- [ ] `src/protocol/capabilities.ts`: named request/response capability bits;
+- [x] `src/protocol/capabilities.ts`: named request/response capability bits;
       the **canonical set** from 01 §5.4 as the default; parse the server's
-      echo and expose it as `connection.serverCapabilities`. Never request bit
-      82 (SINT1), 39, 44, 81, 89, 96, 97 or 106; never set response bit 2.
-- [ ] Login record builder (`src/protocol/login/login-record.ts`): byte-exact
+      echo (`capabilitiesFromToken`). Never request bit 82 (SINT1), 39, 44,
+      81, 89, 96, 97 or 106; never set response bit 2.
+- [x] Login record builder (`src/protocol/login/login-record.ts`): byte-exact
       568-byte layout (01 §4), little-endian session (lint2=3, lint4=1,
       lflt=10, ldate=9, lflt4=13, ldate4=17), client charset `utf8`,
       notify-on-change bits on, packet size proposal `"512"` (the server
       picks; asking above its max fails the login), app/host/program names,
-      language. The login is sent in 512-byte packets.
+      language (D21). The login is sent in 512-byte packets.
 - [ ] Transport (`src/transport/`): `net` socket (TLS lands in M7), connect
       timeout, error/close propagation, custom `socket` hook
 - [ ] Session login orchestration (01 §6-7): success is
@@ -230,7 +230,8 @@ Tasks:
 - [ ] `connection.close()`: `TDS_LOGOUT`, await `DONE`, end socket; also
       `destroy()` for hard close
 - [ ] `Connection` exposes `serverInfo` (`version` from LOGINACK, `tdsVersion`,
-      `packetSize`, `charset`, `database`, `spid`)
+      `packetSize`, `charset`, `database`, `spid`) and the server's
+      capability echo as `serverCapabilities`
 
 Acceptance:
 - Capture replay: the login responses of all `isql`, `jconnect` (big-endian)
@@ -619,3 +620,4 @@ Record answers in the decision log when resolved.
 | D18 | `PacketReader` yields packets, not whole messages; each carries its message's first type and EOM. The receive limit is 65535 until the login response is read, then the negotiated size | large results stream into the token parser; the server switches to the negotiated size inside the login response | 01 §2.3, §3 |
 | D19 | `TokenStreamParser` takes a `Map` of decoders by code and is generic over the token union. A decoder of a token with a length reads from a reader holding just the body (over-reading is `EPROTOCOL`, leftovers are skipped); no-length tokens read the stream and are retried after more data. Tokens without a decoder are skipped and reported via `onSkip`; `endMessage()` rejects a token cut off by EOM; errors are sticky | decoders can loop to the end of a body and can't run into the next token; the session owns message boundaries | 03 §1.2, §1.4 |
 | D20 | Token decoders return what was sent, as plain objects: status bits stay raw, with helpers (`hasMore`, `rowCount`, `loginStatus`...), and ENVCHANGE keeps unknown types. The one normalisation is dropping the trailing newline of message text. PARAMFMT/PARAMFMT2 set `ctx.paramFormat`; PARAMS values come from the `src/types` codecs, and a type without one is `EPROTOCOL` | the debug hook shows the wire faithfully; the session decides what a token means | 03 §5.5, §6.1, §7.1 |
+| D21 | Login record defaults: `llanguage` empty (the login's default language, as CT-Lib and jTDS send it), app name `sybase-ase-node`, program `ase-node` with the package version, `lhalogin = 0`, `ldmpld = 1`, every notify flag on. User name, language and charset must fit and be Latin-1 (else `RangeError`); the password is cut to its first 30 bytes; descriptive names are cut to fit | ASE (16.0 and 15.7) stores only 30 bytes of a password and only those log in, plaintext or encrypted; truncating a user name would log in as someone else; the LANG ENVCHANGE still reports the language | 01 §4.1, §7.1 |
