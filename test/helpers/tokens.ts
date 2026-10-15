@@ -5,7 +5,7 @@
 import type { ByteOrder, ByteReader } from '../../src/protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../../src/protocol/bytes/byte-writer.ts';
 import { TOKEN_DECODERS, type Token } from '../../src/protocol/tokens/decoders.ts';
-import { tokenLength, tokenName } from '../../src/protocol/tokens/index.ts';
+import { TokenCode, tokenLength, tokenName } from '../../src/protocol/tokens/index.ts';
 import {
   createParseContext,
   type ParseContext,
@@ -96,4 +96,60 @@ export function parseMessage(
  */
 export function parseTokens(input: Uint8Array, order: ByteOrder): Token[] {
   return parseAllSplits(input, (chunks) => parseMessage(chunks, order));
+}
+
+// Whole tokens the way the server sends them, for scripted responses.
+
+/** DONE (or DONEPROC/DONEINPROC with `code`): status, transaction state (2: none), count. */
+export function doneBytes(
+  order: ByteOrder,
+  status = 0,
+  count = 0,
+  { tranState = 2, code = TokenCode.DONE }: { tranState?: number; code?: number } = {},
+): Buffer {
+  return tokenBytes(order, code, (w) => w.u16(status).u16(tranState).i32(count));
+}
+
+export interface EedFields {
+  number: number;
+  severity: number;
+  message: string;
+  state?: number;
+  sqlState?: string;
+  status?: number;
+  tranState?: number;
+  server?: string;
+  procedure?: string;
+  line?: number;
+}
+
+export function eedBytes(order: ByteOrder, fields: EedFields): Buffer {
+  const { number, severity, message, state = 1, sqlState = 'ZZZZZ', status = 0 } = fields;
+  const { tranState = 1, server = 'DB_TEST', procedure = '', line = 0 } = fields;
+  return tokenBytes(order, TokenCode.EED, (w) => {
+    w.u32(number).u8(state).u8(severity);
+    text8(w, sqlState).u8(status).u16(tranState);
+    text16(w, `${message}\n`);
+    text8(w, server);
+    text8(w, procedure).u16(line);
+  });
+}
+
+/** LOGINACK from ASE 16.0.3.2 speaking TDS 5.0. */
+export function loginAckBytes(order: ByteOrder, status: number): Buffer {
+  return tokenBytes(order, TokenCode.LOGINACK, (w) => {
+    text8(w.u8(status).bytes(Buffer.from([5, 0, 0, 0])), 'ASE').bytes(Buffer.from([16, 0, 3, 2]));
+  });
+}
+
+/** ENVCHANGE with one entry (`EnvChangeType`). */
+export function envChangeBytes(
+  order: ByteOrder,
+  kind: number,
+  newValue: string,
+  oldValue = '',
+): Buffer {
+  return tokenBytes(order, TokenCode.ENVCHANGE, (w) =>
+    text8(text8(w.u8(kind), newValue), oldValue),
+  );
 }

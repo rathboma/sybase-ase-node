@@ -1,0 +1,126 @@
+// The public connect options (docs/research/ecosystem.md §4.3), checked and
+// with their defaults applied. Options for later milestones (TLS, password
+// encryption, timeouts per request, type mapping...) join as they land.
+
+import { hostname } from 'node:os';
+import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
+import type { SessionConfig } from './session/session.ts';
+import type { SocketFactory } from './transport/socket.ts';
+
+/** `set` options for the session, sent in the setup batch after login (D22). */
+export interface SessionOptions {
+  /** `set quoted_identifier`: double quotes delimit identifiers, not strings. Default `true`, as jConnect and jTDS. */
+  readonly quotedIdentifier?: boolean;
+  /** `set chained`: chained (implicit) transaction mode. Default `false`, ASE's own default. */
+  readonly chained?: boolean;
+  /** `set ansinull`: SQL-standard NULL comparisons and warnings. Default `false`, ASE's own default. */
+  readonly ansiNull?: boolean;
+  /**
+   * SQL to run after the setup batch and `use`, as a request of its own. An
+   * error in it fails the connect. It mustn't return rows yet: the driver
+   * reads result sets from M3 on.
+   */
+  readonly init?: string;
+}
+
+export interface ConnectOptions {
+  /** The server's host name or address. Passed to the `socket` hook when there is one. */
+  readonly host: string;
+  /** TCP port. Default 5000. */
+  readonly port?: number;
+  /** Login name, at most 30 bytes of Latin-1. */
+  readonly user: string;
+  /** Only its first 30 bytes count: ASE keeps no more. Default empty. */
+  readonly password?: string;
+  /** The database to `use` after login. Default: the login's default database. */
+  readonly database?: string;
+  /** Shown in `sysprocesses.program_name`. Default `sybase-ase-node`. */
+  readonly appName?: string;
+  /** Shown in `sysprocesses.hostname`. Default: this machine's host name. */
+  readonly clientHostName?: string;
+  /** Language for server messages. Default: the login's default language. */
+  readonly language?: string;
+  /**
+   * Packet size to ask for, 512-65535. Default 512, which lets the server
+   * pick its default network packet size. More than the server's `max
+   * network packet size` fails the login (EED 4024). `conn.packetSize` is
+   * what the server chose.
+   */
+  readonly packetSize?: number;
+  /**
+   * Time allowed for the whole connect: TCP or the socket hook, login and
+   * setup. Runs out with `ETIMEOUT`. 0 for none. Default 15000.
+   */
+  readonly connectTimeoutMs?: number;
+  /**
+   * `set textsize`: the most bytes of a text, image or unitext value the
+   * server sends. ASE's default, 32768, truncates large values silently.
+   * Default 2147483647 (D8).
+   */
+  readonly textSize?: number;
+  readonly session?: SessionOptions;
+  /**
+   * Opens the stream to the server instead of a TCP connection to
+   * `host:port`, for an SSH tunnel say. It gets `host`, `port` and an
+   * `AbortSignal` that fires if the connect times out or is aborted.
+   */
+  readonly socket?: SocketFactory;
+  /** Aborts the connect, which then rejects with `ECANCEL`. No effect once connected. */
+  readonly signal?: AbortSignal;
+}
+
+export const DEFAULT_PORT = 5000;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+/** The largest `set textsize`: 2^31 - 1. */
+export const MAX_TEXT_SIZE = 2_147_483_647;
+
+/**
+ * Checks `options` and fills in the defaults. Throws a `TypeError` or
+ * `RangeError` for an option that can't be right; the login record checks
+ * the user name and other strings when it is built.
+ */
+export function resolveConfig(options: ConnectOptions): SessionConfig {
+  const { host, user, session = {} } = options;
+  if (typeof host !== 'string' || host === '')
+    throw new TypeError('host must be a non-empty string');
+  if (typeof user !== 'string') throw new TypeError('user must be a string');
+  const port = options.port ?? DEFAULT_PORT;
+  checkInteger('port', port, 1, 65535);
+  const packetSize = options.packetSize ?? DEFAULT_LOGIN_PACKET_SIZE;
+  checkInteger('packetSize', packetSize, 512, 65535);
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  checkInteger('connectTimeoutMs', connectTimeoutMs, 0, 2_147_483_647);
+  const textSize = options.textSize ?? MAX_TEXT_SIZE;
+  checkInteger('textSize', textSize, 0, MAX_TEXT_SIZE);
+  if (options.socket !== undefined && typeof options.socket !== 'function') {
+    throw new TypeError('socket must be a function returning a promise of a stream');
+  }
+  return {
+    host,
+    port,
+    user,
+    password: options.password ?? '',
+    // An empty name, as a form might send, means none.
+    database: options.database || undefined,
+    appName: options.appName ?? DEFAULT_APP_NAME,
+    hostName: options.clientHostName ?? hostname(),
+    hostProcess: String(process.pid),
+    language: options.language ?? '',
+    packetSize,
+    textSize,
+    quotedIdentifier: session.quotedIdentifier ?? true,
+    chained: session.chained ?? false,
+    ansiNull: session.ansiNull ?? false,
+    init: session.init?.trim() ? session.init : undefined,
+    connectTimeoutMs,
+    signal: options.signal,
+    socket: options.socket,
+    byteOrder: 'le',
+  };
+}
+
+function checkInteger(name: string, value: number, min: number, max: number): void {
+  if (!(Number.isInteger(value) && value >= min && value <= max)) {
+    throw new RangeError(`${name} must be an integer from ${min} to ${max}, not ${value}`);
+  }
+}

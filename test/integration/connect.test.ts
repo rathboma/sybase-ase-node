@@ -1,0 +1,168 @@
+// connect() against the live server (docs/protocol/01 §6-9): login,
+// session setup, refusals, and the logout ending the server's session.
+// Rows can't be read until M3, so the checks read `print` output.
+
+import { createServer } from 'node:net';
+import { afterEach, expect, it } from 'vitest';
+import { type ConnectOptions, resolveConfig } from '../../src/config.ts';
+import { type Connection, connect } from '../../src/connection.ts';
+import { AseError, ServerError } from '../../src/errors.ts';
+import { openSession, type Session } from '../../src/session/session.ts';
+import { describeIntegration, serverConfig } from '../helpers/server.ts';
+
+const { host, port, user, password, database, saPassword } = serverConfig;
+const AS_TEST_USER: ConnectOptions = { host, port, user, password };
+const AS_SA: ConnectOptions = { host, port, user: 'sa', password: saPassword };
+
+const open: (Connection | Session)[] = [];
+
+afterEach(async () => {
+  await Promise.all(open.splice(0).map((c) => c.close()));
+});
+
+async function connected(options: ConnectOptions): Promise<Connection> {
+  const conn = await connect(options);
+  open.push(conn);
+  return conn;
+}
+
+/** A session for running SQL, which the public API can't do yet. */
+async function session(options: ConnectOptions): Promise<Session> {
+  const s = await openSession(resolveConfig(options));
+  open.push(s);
+  return s;
+}
+
+/** What `sql` prints, one string per message. */
+async function printed(s: Session, sql: string): Promise<string[]> {
+  return (await s.runSql(sql)).messages.map((m) => m.message);
+}
+
+/** `@@<name>` as `print` shows it. */
+async function global(s: Session, name: string): Promise<string> {
+  const [value] = await printed(s, `declare @v int select @v = @@${name} print '%1!', @v`);
+  return value ?? '';
+}
+
+async function rejection(promise: Promise<unknown>): Promise<AseError> {
+  const error = await promise.then(
+    () => undefined,
+    (thrown: unknown) => thrown,
+  );
+  expect(error).toBeInstanceOf(AseError);
+  return error as AseError;
+}
+
+describeIntegration('connect(), live', () => {
+  it('logs in as sa', async () => {
+    const conn = await connected(AS_SA);
+    expect(conn.state).toBe('ready');
+    expect(conn.database).toBe('master');
+    expect(conn.serverInfo.name).toBe('ASE');
+    expect(conn.serverInfo.version).toMatch(/^1[56]\.\d+\.\d+\.\d+$/);
+    expect(conn.serverInfo.tdsVersion).toBe('5.0.0.0');
+    expect(conn.spid).toBeGreaterThan(0);
+    // The default network packet size of both test servers.
+    expect(conn.packetSize).toBe(2048);
+    expect(conn.charset).toBe('utf8');
+    expect(conn.serverCapabilities.request.size).toBeGreaterThan(0);
+  });
+
+  it('logs in as the test user, into its database', async () => {
+    const conn = await connected({ ...AS_TEST_USER, database });
+    expect(conn.database).toBe(database);
+  });
+
+  it('the spid is @@spid', async () => {
+    const s = await session(AS_TEST_USER);
+    expect(await global(s, 'spid')).toBe(String(s.spid));
+  });
+
+  it('sets the session up: textsize, quoted_identifier on, chained and ansinull off', async () => {
+    const s = await session(AS_TEST_USER);
+    expect(await global(s, 'textsize')).toBe('2147483647');
+    expect(await global(s, 'tranchained')).toBe('0');
+    // Double quotes delimit an identifier.
+    await s.runSql('create table #q ("a b" int)');
+    // Transact-SQL NULL comparison: NULL = NULL holds.
+    expect(await printed(s, "declare @n int if @n = null print 'equal' else print 'not'")).toEqual([
+      'equal',
+    ]);
+  });
+
+  it('applies the session options it is given, then runs init', async () => {
+    const s = await session({
+      ...AS_TEST_USER,
+      session: {
+        quotedIdentifier: false,
+        chained: true,
+        ansiNull: true,
+        init: 'set textsize 1000',
+      },
+    });
+    expect(await global(s, 'textsize')).toBe('1000');
+    expect(await global(s, 'tranchained')).toBe('1');
+    expect((await rejection(s.runSql('create table #q ("a b" int)'))).code).toBe('ESERVER');
+    expect(await printed(s, "declare @n int if @n = null print 'equal' else print 'not'")).toEqual([
+      'not',
+    ]);
+  });
+
+  it('runs a request longer than a packet', async () => {
+    const s = await session(AS_TEST_USER);
+    const long = `-- ${'x'.repeat(10_000)}\nprint 'made it'`;
+    expect(await printed(s, long)).toEqual(['made it']);
+  });
+
+  it('a wrong password: ELOGIN with server message 4002', async () => {
+    const error = await rejection(connect({ ...AS_TEST_USER, password: `${password}-wrong` }));
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 4002, message: 'Login failed.' });
+  });
+
+  it('a database that does not exist: the server error 911', async () => {
+    const error = await rejection(connect({ ...AS_TEST_USER, database: 'no_such_db' }));
+    expect(error).toMatchObject({ code: 'ESERVER', number: 911 });
+  });
+
+  it('a closed port: ECONNECT within the connect timeout', async () => {
+    const listener = createServer();
+    await new Promise<void>((resolve) => listener.listen(0, host, resolve));
+    const { port: closed } = listener.address() as { port: number };
+    await new Promise((resolve) => listener.close(resolve));
+    const started = Date.now();
+    const error = await rejection(
+      connect({ ...AS_TEST_USER, port: closed, connectTimeoutMs: 5000 }),
+    );
+    expect(error.code).toBe('ECONNECT');
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  it('close() makes the server end the session', async () => {
+    const watcher = await session(AS_TEST_USER);
+    const conn = await connect(AS_TEST_USER);
+    const listed = async (): Promise<boolean> => {
+      const sql = `if exists (select 1 from master..sysprocesses where spid = ${conn.spid}) print 'listed' else print 'gone'`;
+      return (await printed(watcher, sql))[0] === 'listed';
+    };
+    expect(await listed()).toBe(true);
+    await conn.close();
+    expect(conn.state).toBe('closed');
+    let gone = false;
+    for (let tries = 0; tries < 20 && !gone; tries++) {
+      gone = !(await listed());
+      if (!gone) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(gone).toBe(true);
+  });
+
+  it("a killed session emits 'close' with ECLOSED", async () => {
+    const victim = await connect(AS_TEST_USER);
+    const closed = new Promise((resolve) => victim.once('close', resolve));
+    const sa = await session(AS_SA);
+    await sa.runSql(`kill ${victim.spid}`);
+    // The server just closes the connection: no message comes first.
+    expect(await closed).toMatchObject({ code: 'ECLOSED' });
+    expect(victim.state).toBe('closed');
+  });
+});

@@ -1,0 +1,422 @@
+// The session layer (ARCHITECTURE "Session layer"): logs in, keeps the
+// state the server reports (database, charset, packet size, spid), runs one
+// request at a time, and logs out. It works on tokens; the transport moves
+// the bytes.
+
+import type { Duplex } from 'node:stream';
+import { type Charset, charsetFor, DEFAULT_CHARSET } from '../charset/index.ts';
+import { AseError, type ServerMessage } from '../errors.ts';
+import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
+import type { Capabilities } from '../protocol/capabilities.ts';
+import { encodeLoginMessage } from '../protocol/login/login-record.ts';
+import {
+  DEFAULT_PACKET_SIZE,
+  HEADER_LENGTH,
+  MAX_PACKET_LENGTH,
+  PacketType,
+} from '../protocol/packet.ts';
+import type { Packet } from '../protocol/packet-reader.ts';
+import { encodeLanguage } from '../protocol/requests/language.ts';
+import { encodeLogout } from '../protocol/requests/logout.ts';
+import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
+import { hasMore } from '../protocol/tokens/done.ts';
+import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
+import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
+import { quoteIdentifier } from '../sql/identifier.ts';
+import { openStream, type SocketFactory } from '../transport/socket.ts';
+import { Transport } from '../transport/transport.ts';
+import { interpretLoginResponse } from './login.ts';
+import { responseError, serverMessages } from './messages.ts';
+
+/** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
+export interface SessionConfig {
+  readonly host: string;
+  readonly port: number;
+  readonly user: string;
+  readonly password: string;
+  readonly database: string | undefined;
+  readonly appName: string;
+  readonly hostName: string;
+  readonly hostProcess: string;
+  readonly language: string;
+  readonly packetSize: number;
+  readonly textSize: number;
+  readonly quotedIdentifier: boolean;
+  readonly chained: boolean;
+  readonly ansiNull: boolean;
+  readonly init: string | undefined;
+  /** 0 for none. */
+  readonly connectTimeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+  readonly socket: SocketFactory | undefined;
+  /** Little-endian outside tests (D2); big-endian replays jConnect's captures. */
+  readonly byteOrder: ByteOrder;
+}
+
+export interface ServerInfo {
+  /** The server program, from LOGINACK: `ASE`. */
+  readonly name: string;
+  /** Its version, dotted: `16.0.3.2` for ASE 16.0 SP03 PL02. */
+  readonly version: string;
+  /** The TDS version the server speaks: `5.0.0.0`. */
+  readonly tdsVersion: string;
+}
+
+export type SessionState = 'loggingIn' | 'ready' | 'busy' | 'closing' | 'closed';
+
+/** What a SQL request produced, for the requests the driver makes itself. */
+export interface SqlResponse {
+  readonly tokens: readonly Token[];
+  readonly messages: readonly ServerMessage[];
+}
+
+/** How long `close()` waits for the server to close the connection after the logout's DONE. */
+const LOGOUT_GRACE_MS = 1000;
+
+/**
+ * Opens a session: the stream, the login, then the setup batch (`set
+ * textsize` and the session options, `use` for `config.database`) and
+ * `config.init`. The connect timeout and `config.signal` cover all of it;
+ * they reject with `ETIMEOUT` and `ECANCEL`. A refused login rejects with
+ * `ELOGIN`, a failed setup with the server's error. Whatever fails, the
+ * stream is closed.
+ */
+export async function openSession(config: SessionConfig): Promise<Session> {
+  const { host, port, connectTimeoutMs, signal } = config;
+  // First, so a user name that can't be sent fails before any traffic.
+  const login = encodeLoginMessage({
+    user: config.user,
+    password: config.password,
+    appName: config.appName,
+    hostName: config.hostName,
+    hostProcess: config.hostProcess,
+    language: config.language,
+    charset: DEFAULT_CHARSET.name,
+    packetSize: config.packetSize,
+    byteOrder: config.byteOrder,
+  });
+
+  const controller = new AbortController();
+  const aborted = controller.signal;
+  let session: Session | undefined;
+  const onSignal = (): void =>
+    controller.abort(new AseError('ECANCEL', 'the connect was aborted', { cause: signal?.reason }));
+  const onAbort = (): void => session?.destroy(aborted.reason as AseError);
+  aborted.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onSignal();
+  else signal?.addEventListener('abort', onSignal, { once: true });
+  const timer =
+    connectTimeoutMs > 0
+      ? setTimeout(() => {
+          const took = `connecting to ${host}:${port} took over ${connectTimeoutMs} ms`;
+          controller.abort(new AseError('ETIMEOUT', took));
+        }, connectTimeoutMs)
+      : undefined;
+
+  try {
+    const stream = await openStream({ host, port, signal: aborted }, config.socket);
+    session = new Session(stream, config);
+    aborted.throwIfAborted();
+    await session.login(login);
+    await session.setup();
+    return session;
+  } catch (error) {
+    session?.destroy();
+    throw aborted.aborted ? aborted.reason : error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onSignal);
+    aborted.removeEventListener('abort', onAbort);
+  }
+}
+
+interface PendingResponse {
+  readonly tokens: Token[];
+  readonly resolve: (tokens: Token[]) => void;
+  readonly reject: (error: AseError) => void;
+}
+
+export class Session {
+  /**
+   * Hears once that the session closed: `error` says why when something
+   * failed, and is `undefined` after `close()` or a `destroy()` without
+   * reason.
+   */
+  onClose: ((error: AseError | undefined) => void) | undefined;
+
+  private readonly config: SessionConfig;
+  private readonly transport: Transport;
+  private readonly parser: TokenStreamParser<Token>;
+  private currentState: SessionState = 'loggingIn';
+  private pending: PendingResponse | undefined;
+  /** Requests run one after another (Rule 2): each waits for this. */
+  private tail: Promise<unknown> = Promise.resolve();
+  private closing: Promise<void> | undefined;
+  private readonly closed = Promise.withResolvers<void>();
+
+  private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
+  private sessionSpid = 0;
+  private currentDatabase = '';
+  private currentCharset: Charset = DEFAULT_CHARSET;
+  private currentPacketSize = DEFAULT_PACKET_SIZE;
+  /** From an ENVCHANGE, to apply once its message has been read (01 §3). */
+  private newPacketSize: number | undefined;
+  private granted: Capabilities = { request: new Set(), response: new Set() };
+
+  /** Takes over `stream`. Use {@link openSession}, which also logs in. */
+  constructor(stream: Duplex, config: SessionConfig) {
+    this.config = config;
+    this.parser = new TokenStreamParser({
+      decoders: TOKEN_DECODERS,
+      context: createParseContext(config.byteOrder),
+    });
+    this.transport = new Transport(stream, {
+      packet: (packet) => this.onPacket(packet),
+      closed: (error) => this.onTransportClosed(error),
+    });
+  }
+
+  get state(): SessionState {
+    return this.currentState;
+  }
+
+  get serverInfo(): ServerInfo {
+    return this.info;
+  }
+
+  /** The server process id of this session. */
+  get spid(): number {
+    return this.sessionSpid;
+  }
+
+  /** The current database, as the server last reported it (ENVCHANGE). */
+  get database(): string {
+    return this.currentDatabase;
+  }
+
+  /** The session charset's ASE name: `utf8` unless the server refused it. */
+  get charset(): string {
+    return this.currentCharset.name;
+  }
+
+  /** The packet size the server confirmed: what we send and receive. */
+  get packetSize(): number {
+    return this.currentPacketSize;
+  }
+
+  /** What the server granted of the capabilities we asked for. */
+  get serverCapabilities(): Capabilities {
+    return this.granted;
+  }
+
+  /**
+   * Sends the login message and reads the answer (01 §6). On success
+   * adopts the server's packet size and records what LOGINACK, CAPABILITY
+   * and DONE say; otherwise throws the refusal.
+   */
+  async login(message: Buffer): Promise<void> {
+    const tokens = await this.exchange(PacketType.LOGIN, message);
+    const outcome = interpretLoginResponse(tokens);
+    if (outcome.kind === 'failure') throw outcome.error;
+    if (outcome.kind === 'negotiate') {
+      const msg = outcome.msgId === undefined ? 'no MSG' : `MSG ${outcome.msgId}`;
+      throw new AseError(
+        'ELOGIN',
+        `the server wants to negotiate the login (${msg}: password encryption), which this driver can't do yet`,
+      );
+    }
+    const { ack, capabilities, spid } = outcome;
+    this.info = { name: ack.programName, version: ack.programVersion, tdsVersion: ack.tdsVersion };
+    this.sessionSpid = spid;
+    this.granted = capabilities;
+    this.adoptPacketSize();
+  }
+
+  /**
+   * The setup batch (03 §11.5-11.6, D22): `set textsize`, the session
+   * options, and `use` for the configured database; then the caller's
+   * `init` SQL, as a request of its own. Leaves the session ready.
+   */
+  async setup(): Promise<void> {
+    const { textSize, quotedIdentifier, chained, ansiNull, database, init } = this.config;
+    const statements = [
+      `set textsize ${textSize}`,
+      `set quoted_identifier ${onOff(quotedIdentifier)}`,
+      `set chained ${onOff(chained)}`,
+      `set ansinull ${onOff(ansiNull)}`,
+    ];
+    if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
+    await this.runSql(statements.join('\n'));
+    if (init !== undefined) await this.runSql(init);
+    if (this.currentState === 'loggingIn') this.currentState = 'ready';
+  }
+
+  /**
+   * Runs `sql` as one LANGUAGE request, after any request before it.
+   * Resolves with the whole response, or rejects with the error it stands
+   * for (a `ServerError` for an error-severity message) once all of it has
+   * been read, so the session stays usable.
+   */
+  runSql(sql: string): Promise<SqlResponse> {
+    return this.serialize(async () => {
+      const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+      const busy = this.currentState === 'ready';
+      if (busy) this.currentState = 'busy';
+      try {
+        const tokens = await this.exchange(PacketType.NORMAL, payload);
+        const error = responseError(tokens);
+        if (error !== undefined) throw error;
+        return { tokens, messages: serverMessages(tokens) };
+      } finally {
+        if (busy && this.currentState === 'busy') this.currentState = 'ready';
+      }
+    });
+  }
+
+  /**
+   * Logs out once the requests before have finished (01 §9): LOGOUT, the
+   * server's DONE, then the server closes the connection. Never rejects:
+   * if the logout fails the connection is destroyed instead.
+   */
+  close(): Promise<void> {
+    this.closing ??= this.serialize(() => this.logout());
+    return this.closing;
+  }
+
+  /**
+   * Closes the connection now. A request in flight rejects with `error`,
+   * or with `ECLOSED`.
+   */
+  destroy(error?: AseError): void {
+    if (this.currentState === 'closed') return;
+    this.transport.destroy();
+    this.finish(error);
+  }
+
+  private async logout(): Promise<void> {
+    if (this.currentState === 'closed') return;
+    this.currentState = 'closing';
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await this.exchange(PacketType.NORMAL, encodeLogout());
+      this.transport.end();
+      const grace = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, LOGOUT_GRACE_MS);
+      });
+      await Promise.race([this.closed.promise, grace]);
+    } catch {
+      // The connection is going away whatever went wrong.
+    } finally {
+      clearTimeout(timer);
+    }
+    this.destroy();
+  }
+
+  /** Sends one message and resolves with the tokens of the response, up to EOM. */
+  private exchange(type: number, payload: Uint8Array): Promise<Token[]> {
+    if (this.currentState === 'closed') {
+      return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
+    }
+    return new Promise((resolve, reject) => {
+      this.pending = { tokens: [], resolve, reject };
+      this.transport.send(type, payload);
+    });
+  }
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(task, task);
+    this.tail = result.then(noop, noop);
+    return result;
+  }
+
+  private onPacket(packet: Packet): void {
+    const pending = this.pending;
+    if (pending === undefined) {
+      const type = packet.type.toString(16).padStart(2, '0');
+      throw new AseError(
+        'EPROTOCOL',
+        `the server sent a packet (type 0x${type}) with no request in flight`,
+      );
+    }
+    const parser = this.parser;
+    parser.push(packet.payload);
+    for (let token = parser.next(); token !== undefined; token = parser.next()) {
+      if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
+      pending.tokens.push(token);
+    }
+    if (!packet.eom) return;
+
+    parser.endMessage();
+    // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
+    const last = pending.tokens.at(-1);
+    if (
+      !(last !== undefined && (last.type === 'DONE' || last.type === 'DONEPROC') && !hasMore(last))
+    ) {
+      const what = last === undefined ? 'no token' : last.type;
+      throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
+    }
+    this.pending = undefined;
+    // During login the size changes only once the whole login response is in.
+    if (this.currentState !== 'loggingIn') this.adoptPacketSize();
+    pending.resolve(pending.tokens);
+  }
+
+  /** Database, charset and packet size changes (03 §7.1); other kinds are ignored. */
+  private applyEnvChange(token: EnvChangeToken): void {
+    for (const { kind, newValue, oldValue } of token.changes) {
+      if (kind === EnvChangeType.DATABASE) {
+        this.currentDatabase = newValue;
+      } else if (kind === EnvChangeType.CHARSET) {
+        // No new value: the server refused the charset asked for and doesn't
+        // convert, so text is in its own, the old value (01 §6.3).
+        const name = newValue || oldValue;
+        const charset = charsetFor(name);
+        if (charset === undefined) {
+          throw new AseError(
+            'ECHARSET',
+            `the session charset is ${name}, which the driver can't convert yet`,
+          );
+        }
+        this.currentCharset = charset;
+        this.parser.context.decodeText = charset.decode;
+      } else if (kind === EnvChangeType.PACKET_SIZE) {
+        const size = Number(newValue);
+        if (!(/^\d+$/.test(newValue) && size > HEADER_LENGTH && size <= MAX_PACKET_LENGTH)) {
+          throw new AseError('EPROTOCOL', `the server set the packet size to "${newValue}"`);
+        }
+        this.newPacketSize = size;
+      }
+    }
+  }
+
+  /** From here on, send and accept packets of the size the server last set (01 §3). */
+  private adoptPacketSize(): void {
+    if (this.newPacketSize !== undefined) {
+      this.currentPacketSize = this.newPacketSize;
+      this.newPacketSize = undefined;
+    }
+    this.transport.packetSize = this.currentPacketSize;
+  }
+
+  private onTransportClosed(error: AseError | undefined): void {
+    // After LOGOUT the server is expected to close.
+    if (this.currentState === 'closing') this.finish(undefined);
+    else this.finish(error ?? new AseError('ECLOSED', 'the server closed the connection'));
+  }
+
+  private finish(error: AseError | undefined): void {
+    if (this.currentState === 'closed') return;
+    this.currentState = 'closed';
+    const pending = this.pending;
+    this.pending = undefined;
+    pending?.reject(error ?? new AseError('ECLOSED', 'the connection was closed'));
+    this.closed.resolve();
+    this.onClose?.(error);
+  }
+}
+
+function onOff(value: boolean): string {
+  return value ? 'on' : 'off';
+}
+
+function noop(): void {}

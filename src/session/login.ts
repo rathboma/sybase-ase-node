@@ -1,0 +1,112 @@
+// The server's answer to a login message → what it means
+// (docs/protocol/01 §6-7). Pure: the session sends and receives, this only
+// reads the tokens of one response message.
+
+import { AseError, ServerError, type ServerMessage } from '../errors.ts';
+import { type Capabilities, capabilitiesFromToken } from '../protocol/capabilities.ts';
+import type { Token } from '../protocol/tokens/decoders.ts';
+import { type LoginAckToken, LoginStatus, loginStatus } from '../protocol/tokens/loginack.ts';
+import type { Value } from '../types/values.ts';
+import { isDone, isErrorMessage, serverMessages } from './messages.ts';
+
+export type LoginOutcome = LoginSuccess | LoginNegotiation | LoginFailure;
+
+export interface LoginSuccess {
+  readonly kind: 'success';
+  readonly ack: LoginAckToken;
+  /** What the server granted of what we asked: its CAPABILITY echo, or nothing if it sent none. */
+  readonly capabilities: Capabilities;
+  /**
+   * The final DONE's count. It isn't flagged as a count, but it is the
+   * session's spid on ASE 16.0 and 15.7, plaintext or encrypted (01 §6.2,
+   * LIVE; the integration tests check it against `@@spid`).
+   */
+  readonly spid: number;
+  /** Information and warnings, errors included: they don't fail a login by themselves. */
+  readonly messages: readonly ServerMessage[];
+}
+
+/** The server wants to negotiate before it decides: password encryption (01 §7.2). */
+export interface LoginNegotiation {
+  readonly kind: 'negotiate';
+  readonly ack: LoginAckToken;
+  /** The MSG id saying what to negotiate (`MsgId.SEC_ENCRYPT3`...), if a MSG came. */
+  readonly msgId: number | undefined;
+  /** The values of the PARAMS after the MSG: for ENCRYPT3, cipher suite, public key and nonce. */
+  readonly params: readonly Value[];
+  readonly messages: readonly ServerMessage[];
+}
+
+export interface LoginFailure {
+  readonly kind: 'failure';
+  /**
+   * A `ServerError` with code `ELOGIN` standing for the first error the
+   * server gave, all its messages attached; an `AseError` with code
+   * `ELOGIN` when it gave none; `EPROTOCOL` for an answer that is no login
+   * response.
+   */
+  readonly error: AseError;
+  readonly messages: readonly ServerMessage[];
+}
+
+/**
+ * Reads one login response message. Success is `LOGINACK.status & 0x7F ==
+ * 5`, whatever else came: an error-severity EED or `DONE_ERROR` beside a
+ * successful LOGINACK (an unknown language, say) leaves a working session
+ * (01 §6.2). Status 6 is a refusal, 7 a negotiation. The tokens' order
+ * doesn't matter: ASE sends ENVCHANGE and EED before LOGINACK, and with
+ * request capability 106 even a key exchange (01 §6.1).
+ */
+export function interpretLoginResponse(tokens: readonly Token[]): LoginOutcome {
+  const messages = serverMessages(tokens);
+  const acks = tokens.filter((t) => t.type === 'LOGINACK');
+  const ack = acks.at(-1);
+  if (ack === undefined) {
+    const error = refusal(messages);
+    return {
+      kind: 'failure',
+      error: error ?? new AseError('EPROTOCOL', 'the server answered the login without a LOGINACK'),
+      messages,
+    };
+  }
+
+  const status = loginStatus(ack);
+  switch (status) {
+    case LoginStatus.SUCCEED: {
+      const capability = tokens.find((t) => t.type === 'CAPABILITY');
+      const capabilities =
+        capability === undefined
+          ? { request: new Set<number>(), response: new Set<number>() }
+          : capabilitiesFromToken(capability);
+      const spid = tokens.filter(isDone).at(-1)?.count ?? 0;
+      return { kind: 'success', ack, capabilities, spid, messages };
+    }
+    case LoginStatus.FAIL:
+      return {
+        kind: 'failure',
+        error: refusal(messages) ?? new AseError('ELOGIN', 'the server refused the login'),
+        messages,
+      };
+    case LoginStatus.NEGOTIATE: {
+      const msgId = tokens.find((t) => t.type === 'MSG')?.id;
+      const params = tokens.find((t) => t.type === 'PARAMS')?.values ?? [];
+      return { kind: 'negotiate', ack, msgId, params, messages };
+    }
+    default:
+      return {
+        kind: 'failure',
+        error: new AseError('EPROTOCOL', `LOGINACK status 0x${ack.status.toString(16)} is unknown`),
+        messages,
+      };
+  }
+}
+
+/**
+ * The error a refused login stands for: the first error-severity message,
+ * which says why (4002 "Login failed.", or a more specific one before it:
+ * 1640 password encryption required, 4024 bad packet size).
+ */
+function refusal(messages: readonly ServerMessage[]): ServerError | undefined {
+  const error = messages.find(isErrorMessage);
+  return error === undefined ? undefined : new ServerError(error, { code: 'ELOGIN', messages });
+}

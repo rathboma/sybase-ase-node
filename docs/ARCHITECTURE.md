@@ -253,11 +253,16 @@ are UTF-16 on the wire regardless of charset.
 
 ## Transport
 
-`src/transport/` wraps `net.Socket` / `tls.TLSSocket`. ASE TLS is TLS from the
-first byte (no in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect` is
-used directly when `encrypt: true`. Responsibilities: connect timeout,
-keepalive, write coalescing, and `pause()`/`resume()` for row-stream
-backpressure.
+`src/transport/` opens the byte stream and moves packets over it. The stream
+is a `net.Socket`, a `tls.TLSSocket` from M7, or any `Duplex` the caller's
+`socket` hook returns (an SSH tunnel, say). ASE TLS is TLS from the first
+byte (no in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect` is used
+directly when `encrypt: true`. Each message goes out in one corked write;
+incoming bytes go through `PacketReader`; the end of the stream is reported
+once, with its reason (`ESOCKET`, `EPROTOCOL`, or none for a plain close).
+The connect timeout covers the socket, the login and the setup batch (D23).
+Still to come: keepalive, and `pause()`/`resume()` for row-stream
+backpressure (M6).
 
 ## Public API
 
