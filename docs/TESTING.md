@@ -135,7 +135,7 @@ Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
 | ASE 16.0 SP03, iso_1 | `docker/docker-compose.yml` (blieusong image) | every PR (CI) |
 | ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
 | ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
-| ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR (CI) |
+| ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot; `docker/ase157-entrypoint.sh` reruns the image's init when it ran before ASE accepted logins) | every PR (CI) |
 | TLS-enabled ASE | derived image (M8) | every PR once built |
 | `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
 
