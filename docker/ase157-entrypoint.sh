@@ -25,8 +25,13 @@ for i in $(seq 300); do
     # Still no login after 2 minutes: show why, in the container's log.
     echo "=============== ASE NOT ACCEPTING LOGINS AFTER 120 s ==============="
     cat /etc/hosts
+    echo "open files: soft $(ulimit -Sn), hard $(ulimit -Hn)"
     ps -ef | grep -v grep | grep -i dataserver
-    tail -n 60 /opt/sybase/ASE-15_0/install/DKSYBASE.log
+    echo "listening (/proc/net/tcp, port 5000 = :1388):"
+    grep -i ':1388 ' /proc/net/tcp /proc/net/tcp6
+    if (exec 3<>/dev/tcp/dksybase/5000) 2>/dev/null; then echo "TCP connect to dksybase:5000: ok"; else echo "TCP connect to dksybase:5000: failed"; fi
+    sql 'select 1'
+    tail -n 25 /opt/sybase/ASE-15_0/install/DKSYBASE.log
   fi
   sleep 1
 done
