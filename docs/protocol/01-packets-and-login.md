@@ -561,7 +561,7 @@ Surface these EEDs as warnings. If there is no LOGINACK, or its status is 6, the
 - **Recommendation:**
   - Request `utf8`.
   - Track the CHARSET ENVCHANGE and decode with the effective charset.
-  - Encode the login strings (user, host, app) in ASCII or Latin-1. Login strings go out before any conversion is agreed. **VERIFY LIVE** how non-ASCII login names behave.
+  - Encode the login strings (user, host, app) in ASCII or Latin-1. Login strings go out before any conversion is agreed. The password is the exception: it goes in the client charset (§7.1). **VERIFY LIVE** how non-ASCII login names behave.
 
 ---
 
@@ -576,6 +576,10 @@ The password goes in `lpw`, which holds at most **30 bytes**, and is repeated as
 - For the 42-byte login: the first 30 bytes in `lpw` log in, whatever `lrempw` holds (the same 30 bytes, the full 42, or nothing). `lpw` empty with the full 42 bytes in `lrempw` fails (4002): `lrempw` plays no part in authentication.
 - Encrypted (ENCRYPT3), the first 30 bytes log in and the full 42 fail with 4002. So the driver sends the first 30 bytes of a longer password either way (`passwordBytes()` in `src/protocol/login/login-record.ts`).
 - ASE 15.7 ESD#1 behaves the same: `create login` with 42 bytes succeeds, the first 30 log in (plaintext and encrypted), the first 29 fail.
+- **Non-ASCII passwords** (LIVE, 2026-10-26). ASE stores a password in the server charset (the SQL text of `sp_addlogin` is converted to it) and logs it in only when the client charset needs no conversion:
+  - ASE 15.7, server charset utf8: with `lcharset = utf8`, the password's UTF-8 bytes log in, plaintext and ENCRYPT3; its Latin-1 bytes don't.
+  - ASE 16.0, server charset iso_1: with `lcharset = utf8` **no** byte form logs in (UTF-8, Latin-1, cp850, roman8, `?` substitutes), plaintext or encrypted. SAP's isql behaves the same: `-Jutf8` fails with every form, `-Jiso_1` with the Latin-1 bytes works, plaintext and `-X`.
+  - So send the password in the client charset, as SAP's clients do (`passwordBytes()` in `src/protocol/login/login-record.ts`). A non-ASCII password on a non-utf8 server needs a client charset equal to the server's (M4.3).
 - Login names are capped at 30 bytes as well: `sp_addlogin` refuses a 32-byte name (Msg 17240 "… is not a valid name"), and `syslogins.name` is 30 long. The driver refuses a longer user name rather than truncating it.
 
 ### 7.2 Encrypted password (ENCRYPT3 / ENCRYPT4) — implemented in the spike and verified live
@@ -635,14 +639,14 @@ S→C  ENVCHANGE…/EED…  LOGINACK(5)  CAPABILITY  DONE(FINAL)      (same as p
 **Crypto details**, identical across `SAP_go-dblib/tds/crypto.go:20-32`, `AdoNetCore/Internal/Encryption.cs:85-107`, `thda_tds/session.go:218-281` and FreeTDS (`FreeTDS/src/tds/sec_negotiate_openssl.h:79-95`, facts):
 
 - **The key** is PEM text `-----BEGIN RSA PUBLIC KEY-----`, i.e. PKCS#1 `RSAPublicKey`, not SPKI. The live key is 2048-bit on ASE 16.0, but **1024-bit on ASE 15.7 ESD#1** (a 252-byte PEM, so PARAMFMT announces LONGBINARY 252 rather than 426; `test/fixtures/captures/ase157/jconnect-encrypted-password.jsonl`). Strip any trailing NULs before parsing (`AdoNetCore/Internal/Encryption.cs:114-118`). In Node, `crypto.createPublicKey(pem)` accepts it directly.
-- **Plaintext:** `nonce ‖ password` (nonce first). The password is in bytes. go-dblib uses the Go string's UTF-8 bytes, AdoNetCore uses ASCII, and the spike uses Latin-1. **VERIFY LIVE** for non-ASCII passwords; the client charset is the likely right answer.
+- **Plaintext:** `nonce ‖ password` (nonce first). The password is in bytes. go-dblib uses the Go string's UTF-8 bytes, AdoNetCore uses ASCII, and the spike uses Latin-1. **LIVE:** the right bytes are the password in the **client charset**, the same as for a plaintext `lpw` (§7.1, "Non-ASCII passwords").
 - **Cipher:** RSA-OAEP with **SHA-1** for both the OAEP digest and MGF1, and an empty label. In Node:
   ```js
   crypto.publicEncrypt({ key: pem, padding: RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, data)
   ```
   The output is the modulus size: 256 bytes for the live key.
 - **Size limit:** OAEP-SHA1 with a 2048-bit key fits 256 − 42 = 214 bytes. After the 32-byte nonce, the password can be at most 182 bytes. With ASE 15.7's 1024-bit key it is 128 − 42 − 32 = **54 bytes**, and the ciphertext is 128 bytes (jConnect's LOGPWD3 in the same capture). Neither limit bites: ASE keeps only 30 bytes of a password, and only those 30 log in (§7.1).
-- **Remote passwords:** the REMPWD3 message is sent by every reference client: CT-Lib, FreeTDS (`FreeTDS/src/tds/sec_negotiate.c:141-146`), go-dblib (`SAP_go-dblib/tds/login.go:238-281`) and AdoNetCore (`AdoNetCore/Internal/Encryption.cs:53-80`, which sends a NULL varchar instead of an empty one). It carries a "universal" entry with an empty name and the *same* ciphertext. Send it.
+- **Remote passwords:** the REMPWD3 message is sent by every reference client: CT-Lib, FreeTDS (`FreeTDS/src/tds/sec_negotiate.c:141-146`), go-dblib (`SAP_go-dblib/tds/login.go:238-281`) and AdoNetCore (`AdoNetCore/Internal/Encryption.cs:53-80`, which sends a NULL varchar instead of an empty one). It carries a "universal" entry with an empty name and the password encrypted again. jConnect sends the *same* ciphertext as LOGPWD3 and marks the server-name parameter NULL_ALLOWED (status 0x20); CT-Lib encrypts a second time, so its ciphertext differs (OAEP is randomised), with status 0 (`test/fixtures/captures/{isql,jconnect}/encrypted-password.jsonl`). The driver sends jConnect's same ciphertext with CT-Lib's status 0, which ASE 16.0 and 15.7 accept (LIVE). Send it.
 - **`PARAMFMT` maximum length for LONGBINARY:** CT-Lib and FreeTDS use 0x7FFFFFFF; AdoNetCore uses 512. Both work. Use 0x7FFFFFFF.
 - **Do not use `PARAMFMT2`** for the negotiation (`SAP_go-dblib/tds/login.go:228`; spec p.259).
 - **ENCRYPT4 vs ENCRYPT3:** the server sends MSG 35 *instead of* 30 exactly when the client requested capability bit **106** (`TDS_REQ_COMMAND_ENCRYPTION`). LIVE: with lseclogin 0x80 or 0xA1, bit 106 off gave 30 and bit 106 on gave 35. ENCRYPT4 expects the extra SYMKEY message. That key is for on-demand command encryption (packets flagged `TDS_BUFSTAT_SYMENCRYPT`, AES-256-CBC: `SAP_go-dblib/tds/crypto.go:59-142`). go-dblib generates and sends the key but never uses `cipherChannel` anywhere, so ODCE is effectively unimplemented in every open implementation. **Use ENCRYPT3.**
@@ -672,8 +676,8 @@ The error tells the client unambiguously what went wrong, so a driver could offe
 
 **Recommendation:**
 - Default to an encrypted password: `lseclogin = 0xA1`, ENCRYPT3 (bit 106 off). It works on every ASE ≥ 15.0.2 whatever the server setting is.
-- Offer `encryptPassword: false` for plaintext. That is reasonable over TLS, or for ancient servers.
-- If the server answers MSG 1 or 14, fail with a clear message rather than falling back silently.
+- Offer `passwordEncryption: 'disable'` for plaintext. That is reasonable over TLS, or for ancient servers.
+- If the server answers MSG 1 or 14, don't answer it: `'require'` fails with a clear message, and `'auto'` (the default) logs in again on a new connection with the password in clear, since the server can't do better (D15).
 
 ### 7.4 Out of scope
 

@@ -2,6 +2,7 @@
 // isql, jTDS and jConnect captures, then the setup batch and the logout
 // (docs/protocol/01 §6-9), and how failures surface.
 
+import { constants, generateKeyPairSync, privateDecrypt } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { resolveConfig } from '../../../src/config.ts';
@@ -14,6 +15,7 @@ import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
 import { EnvChangeType } from '../../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../../src/protocol/tokens/loginack.ts';
+import { MsgId } from '../../../src/protocol/tokens/msg.ts';
 import { openSession, type Session, type SessionConfig } from '../../../src/session/session.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import {
@@ -28,6 +30,7 @@ import {
   doneBytes,
   eedBytes,
   envChangeBytes,
+  keyOfferBytes,
   loginAckBytes,
   parseMessage,
 } from '../../helpers/tokens.ts';
@@ -166,21 +169,214 @@ describe.each<Chunking>(['packets', 'bytes'])('a login replayed from a capture, 
   });
 });
 
-describe('login', () => {
+describe('password encryption (01 §7.2)', () => {
+  const RSA = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const NONCE = Buffer.alloc(32, 0x5a);
+
+  /** LOGINACK(NEGOTIATE) with a key offer, as ASE sends it. */
+  const offer = (order: ByteOrder, msgId: number = MsgId.SEC_ENCRYPT3): Buffer[] =>
+    serverMessage([
+      loginAckBytes(order, LoginStatus.NEGOTIATE),
+      keyOfferBytes(order, msgId, RSA.publicKey, NONCE),
+      doneBytes(order),
+    ]);
+
+  /** The MSG ids in a reply, and its LONGBINARY values: what follows each `d7 … <u32 length>`. */
+  function readReply(payload: Buffer): { ids: number[]; ciphertexts: Buffer[] } {
+    const ids: number[] = [];
+    const ciphertexts: Buffer[] = [];
+    for (let at = 0; at < payload.length; ) {
+      expect(payload[at]).toBe(TokenCode.MSG);
+      ids.push(payload.readUInt16LE(at + 3));
+      at += 5;
+      expect(payload[at]).toBe(TokenCode.PARAMFMT);
+      const count = payload.readUInt16LE(at + 3);
+      at += 3 + payload.readUInt16LE(at + 1);
+      expect(payload[at]).toBe(TokenCode.PARAMS);
+      at += count === 2 ? 2 : 1; // the remote server name, empty
+      const length = payload.readUInt32LE(at);
+      ciphertexts.push(payload.subarray(at + 4, at + 4 + length));
+      at += 4 + length;
+    }
+    return { ids, ciphertexts };
+  }
+
+  function decrypt(ciphertext: Buffer | undefined): Buffer {
+    return privateDecrypt(
+      { key: RSA.privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+      ciphertext ?? Buffer.alloc(0),
+    );
+  }
+
   it.each([
-    { file: 'isql/encrypted-password', msg: 35 },
-    { file: 'jconnect/encrypted-password', msg: 30 },
-    { file: 'ase157/jconnect-encrypted-password', msg: 30 },
-  ])('$file: a negotiation is refused until password encryption lands', async ({ file, msg }) => {
+    // CT-Lib asked for command encryption: ENCRYPT4, which also wants a session key.
+    { file: 'isql/encrypted-password', ids: [31, 32, 34] },
+    { file: 'jconnect/encrypted-password', ids: [31, 32] },
+    { file: 'ase157/jconnect-encrypted-password', ids: [31, 32] },
+  ])('$file: replayed, the password encrypted with the server key', async ({ file, ids }) => {
     const capture = loadCapture(file);
-    const packets = capture.messages.s2c[0]?.packets.map((p) => p.bytes);
-    const server = new FakeServer(script(capture.byteOrder, packets));
-    const error = await rejection(openSession(config(server, { byteOrder: capture.byteOrder })));
-    expect(error.code).toBe('ELOGIN');
-    expect(error.message).toContain(`MSG ${msg}`);
+    const order = capture.byteOrder;
+    const [negotiation, success] = capture.messages.s2c;
+    const server = new FakeServer(
+      script(
+        order,
+        (negotiation?.packets ?? []).map((p) => p.bytes),
+        (message) =>
+          message.payload[0] === TokenCode.MSG
+            ? { packets: (success?.packets ?? []).map((p) => p.bytes) }
+            : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { byteOrder: order }));
+    expect(session.state).toBe('ready');
+    expect(session.serverInfo.name).toBe('ASE');
+    const done = parseMessage([success?.payload ?? Buffer.alloc(0)], order).at(-1);
+    expect(session.spid).toBe(done?.type === 'DONE' ? done.count : -1);
+
+    const [login, reply] = server.received;
+    // Asked to encrypt, so no password in the login record.
+    expect(login?.payload[514]).toBe(0xa1);
+    expect(login?.payload[92]).toBe(0);
+    // One NORMAL message, in the login's 512-byte packets.
+    expect(reply?.type).toBe(PacketType.NORMAL);
+    const length = (reply?.payload.length ?? 0) + 8;
+    expect(reply?.packetLengths[0]).toBe(Math.min(length, 512));
+    expect(reply?.packetLengths.every((l) => l <= 512)).toBe(true);
+    const msgIds = [...(reply?.payload ?? Buffer.alloc(0))]
+      .map((byte, at, all) => (byte === TokenCode.MSG && all[at + 1] === 3 ? at : -1))
+      .filter((at) => at >= 0 && reply?.payload[at + 2] === 1)
+      .map((at) => {
+        const id = reply?.payload.subarray(at + 3, at + 5) ?? Buffer.alloc(2);
+        return order === 'le' ? id.readUInt16LE() : id.readUInt16BE();
+      });
+    expect(msgIds).toEqual(ids);
+    await session.close();
+  });
+
+  it('sends nonce ‖ password, its first 30 bytes in utf8, under RSA-OAEP', async () => {
+    const password = 'pässwörd€ with more than 30 bytes';
+    const server = new FakeServer(
+      script('le', offer('le'), (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: LOGIN_OK('le') } : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { password }));
+    expect(session.spid).toBe(42);
+    expect(session.packetSize).toBe(2048);
+    const { ids, ciphertexts } = readReply(server.received[1]?.payload ?? Buffer.alloc(0));
+    expect(ids).toEqual([MsgId.SEC_LOGPWD3, MsgId.SEC_REMPWD3]);
+    const expected = Buffer.concat([NONCE, Buffer.from(password, 'utf8').subarray(0, 30)]);
+    expect(decrypt(ciphertexts[0])).toEqual(expected);
+    // The remote password: the same ciphertext.
+    expect(ciphertexts[1]).toEqual(ciphertexts[0]);
+    await session.close();
+  });
+
+  it('ENCRYPT4: also a random 32-byte session key, encrypted with the nonce', async () => {
+    const server = new FakeServer(
+      script('le', offer('le', MsgId.SEC_ENCRYPT4), (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: LOGIN_OK('le') } : undefined,
+      ),
+    );
+    const session = await openSession(config(server));
+    const { ids, ciphertexts } = readReply(server.received[1]?.payload ?? Buffer.alloc(0));
+    expect(ids).toEqual([MsgId.SEC_LOGPWD3, MsgId.SEC_REMPWD3, MsgId.SEC_SYMKEY]);
+    const key = decrypt(ciphertexts[2]);
+    expect(key).toHaveLength(32 + 32);
+    expect(key.subarray(0, 32)).toEqual(NONCE);
+    await session.close();
+  });
+
+  it('a wrong password: ELOGIN with the server message', async () => {
+    const refused = serverMessage([
+      loginAckBytes('le', LoginStatus.FAIL),
+      eedBytes('le', { number: 4002, severity: 14, message: 'Login failed.' }),
+      doneBytes('le', DoneStatus.ERROR),
+    ]);
+    const server = new FakeServer(
+      script('le', offer('le'), (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: refused, close: true } : undefined,
+      ),
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 4002 });
     expect(server.stream.destroyed).toBe(true);
   });
 
+  it('a second negotiation: EPROTOCOL', async () => {
+    const server = new FakeServer(
+      script('le', offer('le'), (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: offer('le') } : undefined,
+      ),
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('EPROTOCOL');
+    expect(error.message).toContain('second time');
+  });
+
+  it.each([
+    [MsgId.SEC_ENCRYPT, 'require'],
+    [MsgId.SEC_ENCRYPT2, 'require'],
+    [99, 'auto'],
+  ] as const)('MSG %i with passwordEncryption %s: ELOGIN', async (msgId, passwordEncryption) => {
+    const server = new FakeServer(script('le', offer('le', msgId)));
+    const error = await rejection(openSession(config(server, { passwordEncryption })));
+    expect(error.code).toBe('ELOGIN');
+    expect(error.message).toContain(`MSG ${msgId}`);
+    expect(server.received).toHaveLength(1);
+    expect(server.stream.destroyed).toBe(true);
+  });
+
+  it.each([MsgId.SEC_ENCRYPT, MsgId.SEC_ENCRYPT2])(
+    'MSG %i with passwordEncryption auto: a second connection, the password in clear',
+    async (msgId) => {
+      const servers = [
+        new FakeServer(script('le', offer('le', msgId))),
+        new FakeServer(script('le')),
+      ];
+      let opened = 0;
+      const socket = (): Promise<Duplex> => {
+        const server = servers[opened++];
+        return server === undefined
+          ? Promise.reject(new Error('a third connection'))
+          : server.socket();
+      };
+      const session = await openSession(config(servers[0] as FakeServer, { socket }));
+      expect(session.state).toBe('ready');
+      expect(opened).toBe(2);
+      expect(servers[0]?.stream.destroyed).toBe(true);
+      expect(servers[0]?.received).toHaveLength(1);
+      const login = servers[1]?.received[0]?.payload ?? Buffer.alloc(0);
+      expect(login[514]).toBe(0);
+      expect(login.subarray(62, 62 + (login[92] ?? 0)).toString()).toBe('pw');
+      await session.close();
+    },
+  );
+
+  it('disable: the password in clear in the login record', async () => {
+    const server = new FakeServer(script('le'));
+    const session = await openSession(config(server, { passwordEncryption: 'disable' }));
+    const login = server.received[0]?.payload ?? Buffer.alloc(0);
+    expect(login[514]).toBe(0);
+    expect(login[92]).toBe(2);
+    expect(login.subarray(62, 64).toString()).toBe('pw');
+    await session.close();
+  });
+
+  it('disable: a server that negotiates anyway fails the login with ELOGIN', async () => {
+    const server = new FakeServer(script('le', offer('le')));
+    const error = await rejection(openSession(config(server, { passwordEncryption: 'disable' })));
+    expect(error.code).toBe('ELOGIN');
+    expect(error.message).toContain('sent in clear');
+  });
+});
+
+describe('login', () => {
   it('refused: ELOGIN with the server message (4002 for a wrong password)', async () => {
     const order = 'le';
     const refused = serverMessage([

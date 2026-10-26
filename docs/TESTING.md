@@ -108,7 +108,12 @@ Rules:
   in `ase_node_test` dropped in `afterAll`), and never depend on order.
 - Anything touching server configuration (`sp_configure`) runs as `sa`,
   restores the original value in `finally`, and lives in
-  `test/integration/serial/` (run with concurrency 1).
+  `test/integration/serial/`: the `integration-serial` Vitest project, which
+  runs one file at a time and only after the `integration` project is done
+  (`sequence.groupOrder`), so no other test sees the change.
+  `npm run test:integration` runs both. Until result sets can be read (M3),
+  wrap `sp_configure` in `set nodata on` / `set nodata off` so it returns no
+  rows.
 - Each feature gets at least one test that round-trips values through the
   server (insert with params → select → compare), not just reads literals.
 

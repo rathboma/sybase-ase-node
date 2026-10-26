@@ -153,3 +153,34 @@ export function envChangeBytes(
     text8(text8(w.u8(kind), newValue), oldValue),
   );
 }
+
+/**
+ * The tokens of a key offer (01 §7.2): MSG `msgId`, PARAMFMT with INT4 and
+ * two LONGBINARYs, PARAMS with cipher suite 1, the PEM key and the nonce.
+ * Goes between LOGINACK(NEGOTIATE) and the DONE.
+ */
+export function keyOfferBytes(
+  order: ByteOrder,
+  msgId: number,
+  publicKey: string,
+  nonce: Buffer,
+): Buffer {
+  const key = Buffer.from(publicKey, 'latin1');
+  const param = (w: ByteWriter, dataType: number, maxLength?: number): void => {
+    w.u8(0).u8(0).u32(0).u8(dataType);
+    if (maxLength !== undefined) w.u32(maxLength);
+    w.u8(0);
+  };
+  return Buffer.concat([
+    tokenBytes(order, TokenCode.MSG, (w) => w.u8(1).u16(msgId)),
+    tokenBytes(order, TokenCode.PARAMFMT, (w) => {
+      w.u16(3);
+      param(w, 0x38);
+      param(w, 0xe1, key.length);
+      param(w, 0xe1, nonce.length);
+    }),
+    tokenBytes(order, TokenCode.PARAMS, (w) => {
+      w.i32(1).u32(key.length).bytes(key).u32(nonce.length).bytes(nonce);
+    }),
+  ]);
+}
