@@ -19,8 +19,15 @@ login_exists() {
 }
 
 # Until ASE accepts logins and the image has tried its init (init3.sql is its last step).
-for _ in $(seq 300); do
+for i in $(seq 300); do
   if [ -f /sybase/init3.sql ] && sql 'select 1' | grep -q '1 row'; then break; fi
+  if [ "$i" = 120 ]; then
+    # Still no login after 2 minutes: show why, in the container's log.
+    echo "=============== ASE NOT ACCEPTING LOGINS AFTER 120 s ==============="
+    cat /etc/hosts
+    ps -ef | grep -v grep | grep -i dataserver
+    tail -n 60 /opt/sybase/ASE-15_0/install/DKSYBASE.log
+  fi
   sleep 1
 done
 # Its init may still be running: give it a moment before running it again.
