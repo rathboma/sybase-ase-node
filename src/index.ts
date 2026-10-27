@@ -13,6 +13,6 @@ export {
   type ServerMessage,
 } from './errors.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
-export type { ServerInfo } from './session/session.ts';
+export type { PasswordEncryption, ServerInfo } from './session/session.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
 export { version } from './version.ts';

@@ -46,7 +46,7 @@
     "lint": "biome ci .",
     "format": "biome check --write .",
     "test": "vitest run --project unit",
-    "test:integration": "vitest run --project integration --passWithNoTests",
+    "test:integration": "vitest run --project integration --project integration-serial --passWithNoTests",
     "test:watch": "vitest --project unit",
     "check:package": "npm run build && publint && attw --pack ."
   },

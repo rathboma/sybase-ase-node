@@ -6,8 +6,8 @@ A pure TypeScript driver for **SAP (Sybase) Adaptive Server Enterprise**. It
 speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
 bridge and no ODBC/FreeTDS.
 
-> **Status: pre-alpha.** `connect()` logs in (plaintext password so far),
-> sets the session up and `close()` logs out; queries arrive in M3. Nothing
+> **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
+> by default), sets the session up and `close()` logs out; queries arrive in M3. Nothing
 > is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why

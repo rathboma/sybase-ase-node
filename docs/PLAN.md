@@ -13,7 +13,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
 | M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
 | M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
-| M2 | Token parser core and login (plaintext + encrypted password) | 🟨 in progress | #9 (#10-#14) |
+| M2 | Token parser core and login (plaintext + encrypted password) | ✅ done | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ⬜ todo | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
 | M5 | Parameters and stored procedures | ⬜ todo | #25 (#26-#29) |
@@ -215,14 +215,16 @@ Tasks:
       `LOGINACK status & 0x7F == 5`. An error-severity EED during login does
       not by itself mean failure. On status 6 → `ELOGIN` with the server
       message fields. On status 7 (negotiate) hand over to the
-      password-encryption exchange (next task; until then status 7 is
-      `ELOGIN`) (`src/session/login.ts`, `src/session/session.ts`)
-- [ ] **Encrypted password (ENCRYPT3)** per 01 §7.2: RSA-OAEP(SHA-1) of
+      password-encryption exchange (`src/session/login.ts`,
+      `src/session/session.ts`)
+- [x] **Encrypted password (ENCRYPT3)** per 01 §7.2: RSA-OAEP(SHA-1) of
       `nonce ‖ password` with the server's PKCS#1 key via `node:crypto`, plus
       the remote-password message. Do not request bit 106 (that selects
-      ENCRYPT4/ODCE). Option `passwordEncryption: 'auto' | 'require' |
-      'disable'` (default `'auto'`, which encrypts whenever the server allows
-      it).
+      ENCRYPT4/ODCE); a server that offers ENCRYPT4 anyway gets the random
+      session key it wants too. Option `passwordEncryption: 'auto' |
+      'require' | 'disable'` (default `'auto'`, which encrypts whenever the
+      server allows it) (`src/protocol/login/password-encryption.ts`,
+      `Session.login`, D15). The password is sent in the client charset (D24)
 - [x] Adopt the negotiated packet size (ENVCHANGE 4) and charset (ENVCHANGE 3)
       (utf8 and iso_1 for now, `src/charset/`; the rest is M4.3)
 - [x] Post-login setup batch: `set textsize 2147483647` plus configurable
@@ -618,7 +620,7 @@ Record answers in the decision log when resolved.
 | D12 | `query()` rejects with `ServerError` (partial results + messages attached) after draining to the final DONE | the connection stays usable; matches mssql | ecosystem.md §4.3 |
 | D13 | Legacy charsets beyond utf8/iso_1/ascii go through a `codec` hook, with `iconv-lite` as an optional peer | zero deps for the common case | ecosystem.md §5.7 |
 | D14 | One canonical capability set (01 §5.4): WIDETABLE, INT8, unsigned, DATE/TIME, BIGDATETIME+USECS, UNITEXT...; response NO_TDSCONTROL + NOTDSDEBUG; never SINT1/106/NOEED | native types, ROWFMT2 metadata, no silent downgrades | 01 §5.4, 02 §6, 03 §0 |
-| D15 | Encrypt passwords by default (ENCRYPT3, RSA-OAEP SHA-1 via node:crypto); plaintext only when the server doesn't offer it or the user disables it | works on every tested server, required where `net password encryption reqd` is set | 01 §7 |
+| D15 | Encrypt passwords by default (ENCRYPT3, RSA-OAEP SHA-1 via node:crypto); plaintext only when the server doesn't offer it or the user disables it. `passwordEncryption`: `auto` (default) asks with `lseclogin = 0xA1` and, if the server offers only MSG 1 or 14 (pre-15.0.2 schemes), logs in again on a new connection with the password in clear; `require` fails there with `ELOGIN`; `disable` sends it in clear. An ENCRYPT4 offer (MSG 35) is answered with a random session key that is never used. The remote password (REMPWD3) reuses the login password's ciphertext, as jConnect does | works on every tested server (16.0 and 15.7, LIVE), required where `net password encryption reqd` is set (1640 otherwise, LIVE); the retry in clear only happens where encryption can't, which is what `auto` promises | 01 §7 |
 | D16 | End of request = EOM consumed; never key on a specific DONE flavour; message boundaries from EOM only, never packet type | observed DONE vs DONEPROC endings, and a packet-type switch mid-login | 01 §2.1, 03 §5.6 |
 | D17 | Cancel = in-band ATTN packet, then drain to `DONE_ATTN`, always consuming the ack | ASE 16 never sets ATTNACK and acks even when idle | 01 §10, 03 §8 |
 | D18 | `PacketReader` yields packets, not whole messages; each carries its message's first type and EOM. The receive limit is 65535 until the login response is read, then the negotiated size | large results stream into the token parser; the server switches to the negotiated size inside the login response | 01 §2.3, §3 |
@@ -627,3 +629,4 @@ Record answers in the decision log when resolved.
 | D21 | Login record defaults: `llanguage` empty (the login's default language, as CT-Lib and jTDS send it), app name `sybase-ase-node`, program `ase-node` with the package version, `lhalogin = 0`, `ldmpld = 1`, every notify flag on. User name, language and charset must fit and be Latin-1 (else `RangeError`); the password is cut to its first 30 bytes; descriptive names are cut to fit | ASE (16.0 and 15.7) stores only 30 bytes of a password and only those log in, plaintext or encrypted; truncating a user name would log in as someone else; the LANG ENVCHANGE still reports the language | 01 §4.1, §7.1 |
 | D22 | Setup batch after login, one LANGUAGE request: `set textsize 2147483647`, `set quoted_identifier on`, `set chained off`, `set ansinull off`, then `use [<database>]` when one is configured; `session.init` SQL follows as its own request. All three options are sent explicitly and are configurable (`session.quotedIdentifier/chained/ansiNull`). The database name is bracket-quoted with `]` doubled | `quoted_identifier` on is what jConnect and jTDS do and what Beekeeper wants; chained and ansinull off are ASE's defaults, sent so the session state never depends on the server's or a login trigger's; brackets delimit whatever `quoted_identifier` is (LIVE 16.0 and 15.7: `use "db"` is a syntax error with it off); one round trip | 03 §11.5-11.6, reference-clients.md |
 | D23 | `connect()`: `connectTimeoutMs` (default 15 s) covers the socket, login and setup, and runs out with `ETIMEOUT`; `signal` aborts with `ECANCEL`; the `socket` hook gets `{ host, port, signal }`, and its non-`AseError` rejections become `ECONNECT`. The spid is the login DONE's count. `close()` sends LOGOUT, waits for the DONE and up to 1 s for the server to close, then destroys, and never rejects. The `'close'` event carries an error only when the connection failed (`ECLOSED` when the server dropped it, `ESOCKET`, `EPROTOCOL`) | a server that accepts TCP but never answers must not hang the caller; the login DONE's count equals `@@spid` on 16.0 and 15.7, plaintext and encrypted (LIVE), so no extra query; a killed session gets a bare TCP close (LIVE), which only the event can report | 01 §6.2, §9 |
+| D24 | The password goes out in the client charset (utf8), plaintext or encrypted, cut to 30 bytes; Latin-1 only for a charset the driver has no codec for | ASE stores a password in the server charset and doesn't convert it at login (LIVE): a non-ASCII password logs in from a utf8 client to the utf8 15.7 server, and from no utf8 client to the iso_1 16.0 server, SAP's isql `-Jutf8` included; isql `-Jiso_1` gets in there. So sending the client charset's bytes is what SAP's clients do, and an iso_1 server needs the client charset option of M4.3 | 01 §7.1 |

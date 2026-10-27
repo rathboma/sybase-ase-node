@@ -3,12 +3,19 @@
 // request at a time, and logs out. It works on tokens; the transport moves
 // the bytes.
 
+import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { type Charset, charsetFor, DEFAULT_CHARSET } from '../charset/index.ts';
 import { AseError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import type { Capabilities } from '../protocol/capabilities.ts';
-import { encodeLoginMessage } from '../protocol/login/login-record.ts';
+import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
+import {
+  encodePasswordReply,
+  encryptWithNonce,
+  readKeyOffer,
+  SYMMETRIC_KEY_LENGTH,
+} from '../protocol/login/password-encryption.ts';
 import {
   DEFAULT_PACKET_SIZE,
   HEADER_LENGTH,
@@ -21,11 +28,12 @@ import { encodeLogout } from '../protocol/requests/logout.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import { hasMore } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
+import { MsgId } from '../protocol/tokens/msg.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
-import { interpretLoginResponse } from './login.ts';
+import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
@@ -34,6 +42,7 @@ export interface SessionConfig {
   readonly port: number;
   readonly user: string;
   readonly password: string;
+  readonly passwordEncryption: PasswordEncryption;
   readonly database: string | undefined;
   readonly appName: string;
   readonly hostName: string;
@@ -52,6 +61,13 @@ export interface SessionConfig {
   /** Little-endian outside tests (D2); big-endian replays jConnect's captures. */
   readonly byteOrder: ByteOrder;
 }
+
+/**
+ * `auto`: encrypt the password, or send it in clear on a second connection
+ * when the server offers only a scheme older than ENCRYPT3; `require`:
+ * encrypt or fail; `disable`: send it in clear (01 §7, D15).
+ */
+export type PasswordEncryption = 'auto' | 'require' | 'disable';
 
 export interface ServerInfo {
   /** The server program, from LOGINACK: `ASE`. */
@@ -74,27 +90,33 @@ export interface SqlResponse {
 const LOGOUT_GRACE_MS = 1000;
 
 /**
- * Opens a session: the stream, the login, then the setup batch (`set
- * textsize` and the session options, `use` for `config.database`) and
- * `config.init`. The connect timeout and `config.signal` cover all of it;
+ * Opens a session: the stream, the login with the password encrypted
+ * unless `passwordEncryption` is `disable` (and a second stream and login,
+ * the password in clear, for a server too old to encrypt it under `auto`),
+ * then the setup batch (`set textsize` and the session options, `use` for
+ * `config.database`) and `config.init`. The connect timeout and `config.signal` cover all of it;
  * they reject with `ETIMEOUT` and `ECANCEL`. A refused login rejects with
  * `ELOGIN`, a failed setup with the server's error. Whatever fails, the
  * stream is closed.
  */
 export async function openSession(config: SessionConfig): Promise<Session> {
-  const { host, port, connectTimeoutMs, signal } = config;
+  const { host, port, connectTimeoutMs, signal, passwordEncryption } = config;
+  const loginMessage = (encryptPassword: boolean): Buffer =>
+    encodeLoginMessage({
+      user: config.user,
+      password: config.password,
+      encryptPassword,
+      appName: config.appName,
+      hostName: config.hostName,
+      hostProcess: config.hostProcess,
+      language: config.language,
+      charset: DEFAULT_CHARSET.name,
+      packetSize: config.packetSize,
+      byteOrder: config.byteOrder,
+    });
   // First, so a user name that can't be sent fails before any traffic.
-  const login = encodeLoginMessage({
-    user: config.user,
-    password: config.password,
-    appName: config.appName,
-    hostName: config.hostName,
-    hostProcess: config.hostProcess,
-    language: config.language,
-    charset: DEFAULT_CHARSET.name,
-    packetSize: config.packetSize,
-    byteOrder: config.byteOrder,
-  });
+  const encrypt = passwordEncryption !== 'disable';
+  const login = loginMessage(encrypt);
 
   const controller = new AbortController();
   const aborted = controller.signal;
@@ -113,13 +135,23 @@ export async function openSession(config: SessionConfig): Promise<Session> {
         }, connectTimeoutMs)
       : undefined;
 
-  try {
+  const start = async (message: Buffer, encrypted: boolean): Promise<[Session, LoginResult]> => {
     const stream = await openStream({ host, port, signal: aborted }, config.socket);
-    session = new Session(stream, config);
+    const started = new Session(stream, config);
+    session = started;
     aborted.throwIfAborted();
-    await session.login(login);
-    await session.setup();
-    return session;
+    return [started, await started.login(message, encrypted)];
+  };
+
+  try {
+    let [opened, result] = await start(login, encrypt);
+    if (result === 'retryInClear') {
+      // An old server: start again, the password in clear (`auto` only).
+      opened.destroy();
+      [opened] = await start(loginMessage(false), false);
+    }
+    await opened.setup();
+    return opened;
   } catch (error) {
     session?.destroy();
     throw aborted.aborted ? aborted.reason : error;
@@ -129,6 +161,13 @@ export async function openSession(config: SessionConfig): Promise<Session> {
     aborted.removeEventListener('abort', onAbort);
   }
 }
+
+/**
+ * How a login went, when it didn't throw: `done`, or `retryInClear` when
+ * the server offers only an old encryption scheme and `passwordEncryption`
+ * is `auto`, so a new connection should send the password in clear.
+ */
+export type LoginResult = 'done' | 'retryInClear';
 
 interface PendingResponse {
   readonly tokens: Token[];
@@ -210,26 +249,56 @@ export class Session {
   }
 
   /**
-   * Sends the login message and reads the answer (01 §6). On success
-   * adopts the server's packet size and records what LOGINACK, CAPABILITY
-   * and DONE say; otherwise throws the refusal.
+   * Sends the login message and reads the answer (01 §6). When the server
+   * negotiates, answers its key offer with the encrypted password and reads
+   * the answer to that (01 §7.2). On success adopts the server's packet
+   * size and records what LOGINACK, CAPABILITY and DONE say; otherwise
+   * throws the refusal. `encrypted` says the message asked to encrypt the
+   * password.
    */
-  async login(message: Buffer): Promise<void> {
-    const tokens = await this.exchange(PacketType.LOGIN, message);
-    const outcome = interpretLoginResponse(tokens);
-    if (outcome.kind === 'failure') throw outcome.error;
+  async login(message: Buffer, encrypted: boolean): Promise<LoginResult> {
+    let outcome = interpretLoginResponse(await this.exchange(PacketType.LOGIN, message));
     if (outcome.kind === 'negotiate') {
-      const msg = outcome.msgId === undefined ? 'no MSG' : `MSG ${outcome.msgId}`;
-      throw new AseError(
-        'ELOGIN',
-        `the server wants to negotiate the login (${msg}: password encryption), which this driver can't do yet`,
-      );
+      const { msgId } = outcome;
+      if (!encrypted) {
+        throw new AseError(
+          'ELOGIN',
+          `the server wants to negotiate the login (MSG ${msgId ?? 'missing'}) though the password was sent in clear`,
+        );
+      }
+      const old = msgId === MsgId.SEC_ENCRYPT || msgId === MsgId.SEC_ENCRYPT2;
+      if (old && this.config.passwordEncryption === 'auto') return 'retryInClear';
+      const reply = this.passwordReply(outcome);
+      outcome = interpretLoginResponse(await this.exchange(PacketType.NORMAL, reply));
+      if (outcome.kind === 'negotiate') {
+        throw new AseError('EPROTOCOL', 'the server negotiated the login a second time');
+      }
     }
+    if (outcome.kind === 'failure') throw outcome.error;
     const { ack, capabilities, spid } = outcome;
     this.info = { name: ack.programName, version: ack.programVersion, tdsVersion: ack.tdsVersion };
     this.sessionSpid = spid;
     this.granted = capabilities;
     this.adoptPacketSize();
+    return 'done';
+  }
+
+  /**
+   * The answer to the server's key offer (01 §7.2): the password's first 30
+   * bytes, and for ENCRYPT4 a random session key, each encrypted with the
+   * nonce. Sent like the login, in 512-byte packets.
+   */
+  private passwordReply(negotiation: LoginNegotiation): Buffer {
+    const offer = readKeyOffer(negotiation.msgId, negotiation.params);
+    const password = encryptWithNonce(
+      offer,
+      passwordBytes(this.config.password, DEFAULT_CHARSET.name),
+    );
+    const symmetricKey =
+      offer.msgId === MsgId.SEC_ENCRYPT4
+        ? encryptWithNonce(offer, randomBytes(SYMMETRIC_KEY_LENGTH))
+        : undefined;
+    return encodePasswordReply({ password, symmetricKey }, this.config.byteOrder);
   }
 
   /**

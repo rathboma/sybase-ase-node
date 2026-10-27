@@ -13,6 +13,18 @@ const config: ViteUserConfig = defineConfig({
         test: {
           name: 'integration',
           include: ['test/integration/**/*.test.ts'],
+          exclude: ['test/integration/serial/**'],
+          testTimeout: 30_000,
+        },
+      },
+      {
+        // Tests that change server configuration (sp_configure): one file at
+        // a time, after the integration project, so nothing else sees it.
+        test: {
+          name: 'integration-serial',
+          include: ['test/integration/serial/**/*.test.ts'],
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
           testTimeout: 30_000,
         },
       },

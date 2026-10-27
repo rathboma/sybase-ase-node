@@ -246,12 +246,24 @@ describe('encodeLoginRecord', () => {
     expect(passwordBytes(password).toString('latin1')).toBe(password.slice(0, 30));
   });
 
-  it('writes the strings as Latin-1', () => {
-    const record = encodeLoginRecord({ ...minimal, password: 'pässwörd', appName: 'Café' });
-    expect(record.subarray(62, 70).toString('hex')).toBe(
-      Buffer.from('pässwörd', 'latin1').toString('hex'),
-    );
+  it('writes the strings as Latin-1, the password in the client charset (01 §7.1)', () => {
+    const record = encodeLoginRecord({ ...minimal, password: 'pässwörd€', appName: 'Café' });
+    const utf8 = Buffer.from('pässwörd€', 'utf8');
+    expect(record[92]).toBe(utf8.length);
+    expect(record.subarray(62, 62 + utf8.length)).toEqual(utf8);
     expect(text(record, 'lappname')).toBe('Café');
+
+    const iso1 = encodeLoginRecord({ ...minimal, password: 'pässwörd', charset: 'iso_1' });
+    expect(iso1.subarray(62, 70)).toEqual(Buffer.from('pässwörd', 'latin1'));
+    // No codec for the charset: Latin-1.
+    const roman8 = encodeLoginRecord({ ...minimal, password: 'pässwörd', charset: 'roman8' });
+    expect(roman8.subarray(62, 70)).toEqual(Buffer.from('pässwörd', 'latin1'));
+  });
+
+  it('cuts a password to its first 30 bytes, in the client charset', () => {
+    const password = `${'a'.repeat(28)}äö`;
+    expect(passwordBytes(password)).toEqual(Buffer.from(password, 'utf8').subarray(0, 30));
+    expect(passwordBytes(password, 'iso_1')).toEqual(Buffer.from(password, 'latin1'));
   });
 
   it.each([
@@ -259,7 +271,12 @@ describe('encodeLoginRecord', () => {
     ['language', { language: 'l'.repeat(31) }, /language is 31 bytes/],
     ['charset', { charset: 'c'.repeat(31) }, /charset is 31 bytes/],
     ['user', { user: 'Łukasz' }, /user name has characters outside Latin-1/],
-    ['password', { password: 'pass€' }, /password has characters outside Latin-1/],
+    ['password', { password: 'pass€', charset: 'iso_1' }, /password has characters outside iso_1/],
+    [
+      'password',
+      { password: 'pass€', charset: 'cp850' },
+      /password has characters outside Latin-1/,
+    ],
   ] as const)('refuses a %s that would change the login', (_, options, message) => {
     expect(() => encodeLoginRecord({ ...minimal, ...options })).toThrow(message);
     expect(() => encodeLoginRecord({ ...minimal, ...options })).toThrow(RangeError);

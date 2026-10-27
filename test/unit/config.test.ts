@@ -14,6 +14,7 @@ describe('resolveConfig', () => {
       port: 5000,
       user: 'u',
       password: '',
+      passwordEncryption: 'auto',
       database: undefined,
       appName: 'sybase-ase-node',
       hostName: hostname(),
@@ -39,6 +40,7 @@ describe('resolveConfig', () => {
       ...BASE,
       port: 4100,
       password: 'pw',
+      passwordEncryption: 'disable',
       database: 'db1',
       appName: 'app',
       clientHostName: 'me',
@@ -52,6 +54,7 @@ describe('resolveConfig', () => {
     expect(config).toMatchObject({
       port: 4100,
       password: 'pw',
+      passwordEncryption: 'disable',
       database: 'db1',
       appName: 'app',
       hostName: 'me',
@@ -80,6 +83,11 @@ describe('resolveConfig', () => {
     ['a packet size under 512', { packetSize: 256 }, /packetSize must be an integer from 512/],
     ['a negative timeout', { connectTimeoutMs: -1 }, /connectTimeoutMs/],
     ['a text size over 2^31 - 1', { textSize: 2 ** 31 }, /textSize/],
+    [
+      'an unknown password encryption',
+      { passwordEncryption: 'yes' as never },
+      /passwordEncryption must be one of auto, require, disable, not yes/,
+    ],
     ['a socket hook that is no function', { socket: 'tunnel' as never }, /socket must be/],
   ])('refuses %s', (_, options, message) => {
     expect(() => resolveConfig({ ...BASE, ...options })).toThrow(message);

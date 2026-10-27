@@ -4,7 +4,7 @@
 
 import { hostname } from 'node:os';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
-import type { SessionConfig } from './session/session.ts';
+import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import type { SocketFactory } from './transport/socket.ts';
 
 /** `set` options for the session, sent in the setup batch after login (D22). */
@@ -32,6 +32,15 @@ export interface ConnectOptions {
   readonly user: string;
   /** Only its first 30 bytes count: ASE keeps no more. Default empty. */
   readonly password?: string;
+  /**
+   * How the password crosses the network. `auto` (the default) encrypts it
+   * (RSA-OAEP with a key and nonce from the server, ENCRYPT3), unless the
+   * server offers only a scheme from before ASE 15.0.2: then the login
+   * starts again with the password in clear. `require` fails with `ELOGIN`
+   * there instead. `disable` sends it in clear, which servers with `net
+   * password encryption reqd` refuse (error 1640).
+   */
+  readonly passwordEncryption?: PasswordEncryption;
   /** The database to `use` after login. Default: the login's default database. */
   readonly database?: string;
   /** Shown in `sysprocesses.program_name`. Default `sybase-ase-node`. */
@@ -73,6 +82,7 @@ export const DEFAULT_PORT = 5000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 /** The largest `set textsize`: 2^31 - 1. */
 export const MAX_TEXT_SIZE = 2_147_483_647;
+const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['auto', 'require', 'disable'];
 
 /**
  * Checks `options` and fills in the defaults. Throws a `TypeError` or
@@ -92,6 +102,12 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkInteger('connectTimeoutMs', connectTimeoutMs, 0, 2_147_483_647);
   const textSize = options.textSize ?? MAX_TEXT_SIZE;
   checkInteger('textSize', textSize, 0, MAX_TEXT_SIZE);
+  const passwordEncryption = options.passwordEncryption ?? 'auto';
+  if (!PASSWORD_ENCRYPTION.includes(passwordEncryption)) {
+    throw new RangeError(
+      `passwordEncryption must be one of ${PASSWORD_ENCRYPTION.join(', ')}, not ${String(passwordEncryption)}`,
+    );
+  }
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
@@ -100,6 +116,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     port,
     user,
     password: options.password ?? '',
+    passwordEncryption,
     // An empty name, as a form might send, means none.
     database: options.database || undefined,
     appName: options.appName ?? DEFAULT_APP_NAME,

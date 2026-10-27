@@ -2,6 +2,7 @@
 // (docs/protocol/01 §4, §5): what the client sends first, as packet type
 // 0x02 in 512-byte packets.
 
+import { charsetFor } from '../../charset/index.ts';
 import { version } from '../../version.ts';
 import type { ByteOrder } from '../bytes/byte-reader.ts';
 import {
@@ -48,8 +49,8 @@ export interface LoginRecordOptions {
   /** Login name, at most 30 bytes. */
   readonly user: string;
   /**
-   * Plaintext password; only its first 30 bytes are sent, the most ASE
-   * keeps. Not sent here when `encryptPassword` is on.
+   * Plaintext password, in `charset`; only its first 30 bytes are sent, the
+   * most ASE keeps. Not sent here when `encryptPassword` is on.
    */
   readonly password?: string;
   /**
@@ -117,11 +118,12 @@ export function encodeLoginMessage(
 
 /**
  * The 568-byte login record (01 §4.1). Each string field is a zero-padded
- * array followed by a u8 "used length", written as Latin-1 (01 §6.3).
+ * array followed by a u8 "used length", written as Latin-1 (01 §6.3),
+ * except the password, which is in the client charset (01 §7.1).
  *
  * Fields that change what the login means (user, language, charset) must
- * fit and be Latin-1, or this throws a `RangeError`; so must the password,
- * except that it is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields
+ * fit and be Latin-1, or this throws a `RangeError`; the password must fit
+ * the client charset, and is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields
  * (host, process, app, server and program names) are cut to fit, with `?`
  * for characters outside Latin-1.
  */
@@ -149,7 +151,7 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
     throw new RangeError(`program version ${programVersion.join('.')} is not 4 bytes`);
   }
   const order = ORDER_FIELDS[byteOrder];
-  const pw = encryptPassword ? EMPTY : passwordBytes(password);
+  const pw = encryptPassword ? EMPTY : passwordBytes(password, charset);
 
   const record = Buffer.alloc(LOGIN_RECORD_LENGTH);
   let at = 0;
@@ -207,9 +209,25 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
 
 const EMPTY = Buffer.alloc(0);
 
-/** What the server checks of `password`: its first {@link MAX_PASSWORD_LENGTH} bytes, as Latin-1. */
-export function passwordBytes(password: string): Buffer {
-  return latin1('password', password).subarray(0, MAX_PASSWORD_LENGTH);
+/**
+ * What the server checks of `password`: its first
+ * {@link MAX_PASSWORD_LENGTH} bytes in the client charset (Latin-1 for a
+ * charset the driver has no codec for), plaintext or encrypted. ASE
+ * stores a password in its own charset and logs it in only when the
+ * client's needs no conversion: a non-ASCII password works with a utf8
+ * client on a utf8 server, and needs an iso_1 client on an iso_1 server, as
+ * SAP's isql does (01 §7.1, LIVE). Throws a `RangeError` for a password
+ * the charset can't hold.
+ */
+export function passwordBytes(password: string, charset: string = DEFAULT_CHARSET): Buffer {
+  const codec = charsetFor(charset);
+  let bytes: Buffer;
+  try {
+    bytes = codec === undefined ? latin1('password', password) : codec.encode(password);
+  } catch {
+    throw new RangeError(`password has characters outside ${codec?.name ?? 'Latin-1'}`);
+  }
+  return bytes.subarray(0, MAX_PASSWORD_LENGTH);
 }
 
 /** A field that must arrive as given. */
