@@ -2,10 +2,12 @@
 # Entrypoint for the ASE 15.7 container (datagrip/sybase:15.7): the image's
 # own /entrypoint.sh, with each of its isql calls (the init that creates the
 # test login and database) made with isql64 and retried while it can't
-# connect. The image's isql is a 32-bit binary that can't connect to the
-# server on Ubuntu 26.04 hosts (kernel 7.0, Docker 29.4), so the init failed
-# once and the healthcheck never passed; the 64-bit build of the same Open
-# Client can.
+# connect. The image's isql is a 32-bit binary, and on Ubuntu 26.04 hosts
+# (Docker 29.4) it can't connect under Docker's container confinement
+# (seccomp/AppArmor): every ct_connect fails with "connect two endpoints
+# failed", so the init ran once, failed, and the healthcheck never passed.
+# The same isql run in the container's namespaces without that confinement
+# connects, and so does the 64-bit isql64 of the same Open Client under it.
 
 cat > /tmp/entrypoint.sh <<'PRELUDE'
 isql_retry() {

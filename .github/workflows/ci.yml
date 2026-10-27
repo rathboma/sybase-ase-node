@@ -56,6 +56,7 @@ jobs:
 
   integration:
     name: Integration (${{ matrix.server }}, Node ${{ matrix.node }})
+    # ASE 15.7 needs docker/ase157-entrypoint.sh on 26.04 (see there).
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
@@ -99,21 +100,6 @@ jobs:
           $COMPOSE pull "$SERVICE" || { echo "pull failed, retrying in 15 s"; sleep 15; $COMPOSE pull "$SERVICE"; }
           $COMPOSE up -d "$SERVICE"
       - run: npm ci
-      - name: Diagnose ASE 15.7 client connects (temporary)
-        if: matrix.service == 'ase157'
-        continue-on-error: true
-        run: |
-          uname -a; docker version --format 'docker {{.Server.Version}}'; docker info --format '{{.SecurityOptions}}'
-          sudo apt-get install -y -qq strace >/dev/null 2>&1 || true
-          sleep 40
-          C=sybase-ase-node-ase157
-          PID=$(docker inspect -f '{{.State.Pid}}' $C)
-          for bin in isql isql64; do
-            echo "== docker exec $bin"
-            printf 'select 1\ngo\n' | docker exec -i -e SYBASE=/opt/sybase $C /opt/sybase/OCS-15_0/bin/$bin -Usa -Ppassword -SDKSYBASE 2>&1 | tail -3
-            echo "== nsenter + strace $bin"
-            printf 'select 1\ngo\n' | sudo strace -f -qq -e trace=socket,connect,bind,getsockopt,setsockopt,poll,select,_newselect,socketcall,fcntl,fcntl64 nsenter -t $PID -a env -i SYBASE=/opt/sybase LANG=C PATH=/usr/bin:/bin /opt/sybase/OCS-15_0/bin/$bin -Usa -Ppassword -SDKSYBASE 2>&1 | grep -v nscd | tail -25
-          done
       - name: Wait for ${{ matrix.server }}
         run: $COMPOSE up -d --wait --wait-timeout 300 "$SERVICE"
       - run: npm run test:integration
