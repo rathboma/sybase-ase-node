@@ -34,11 +34,6 @@ services:
     image: ${ASE157_IMAGE:-datagrip/sybase:15.7}
     container_name: sybase-ase-node-ase157
     hostname: dksybase
-    # Wraps the image's entrypoint, whose one-shot init can run before ASE
-    # accepts logins on a slow host (see the script).
-    entrypoint: ["/bin/bash", "/docker-init/ase157-entrypoint.sh"]
-    volumes:
-      - ./:/docker-init:ro
     environment:
       SYBASE_USER: ase_test
       SYBASE_PASSWORD: ase_test_pw1

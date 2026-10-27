@@ -56,7 +56,10 @@ jobs:
 
   integration:
     name: Integration (${{ matrix.server }}, Node ${{ matrix.node }})
-    runs-on: ubuntu-latest
+    # Pinned: on ubuntu-26.04 (ubuntu-latest since late Oct 2026) the ASE 15.7
+    # image's 2016 Open Client can't connect to its own server, so its init
+    # and healthcheck fail. ASE 16.0 is fine there.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
