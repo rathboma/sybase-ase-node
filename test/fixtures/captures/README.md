@@ -26,6 +26,16 @@ param + return status), `tx` (autocommit off → chained mode), `cancel`
 select), `meta` (DatabaseMetaData calls), `encrypted-password` (RSA password
 encryption login).
 
+One-off captures, made with `tools/capture-sql.sh` against ASE 16.0 SP03
+(regenerate with the same command, adding `-o <file>`):
+
+| File | Command (SQL abridged) | What it shows |
+|---|---|---|
+| `jconnect/columns.jsonl` | `tools/capture-sql.sh -j "create table #n (...27 column types...) insert ... select * from #n select name, dbid from master..sysdatabases where dbid = 1"` | ROWFMT2 for every column type, aliases (sysname, timestamp, nchar...), identity, real-table names. The `-j` output (jConnect's metadata) is in `test/unit/protocol/tokens/result-captures.test.ts` |
+| `jconnect/browse-compute.jsonl` | `tools/capture-sql.sh "create table #b (id int primary key, v varchar(10) null, ts timestamp) insert ... select v, v as alias, id+1 from #b for browse select name, dbid from master..sysdatabases where dbid < 5 order by dbid compute sum(dbid), max(dbid) compute count(dbid) by dbid"` | TABNAME, COLINFO, hidden columns; ALTNAME, ALTFMT, ORDERBY, ALTROW (wide session) |
+| `isql/browse.jsonl` | `tools/capture-sql.sh -c isql` with the same table and `select v, v as alias, id+1 from #b for browse` | the same in a narrow (ROWFMT) session |
+| `isql/compute.jsonl` | `tools/capture-sql.sh -c isql` with the same `compute` select | the same in a narrow session |
+
 Notes:
 - Each file holds one connection (`conn: 1`) from login to logout. jConnect
   runs `sp_mda` and other bootstrap RPCs after login, so its files are
