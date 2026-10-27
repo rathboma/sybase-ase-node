@@ -1,0 +1,28 @@
+// TDS_ROW (0xD1) and TDS_KEY (0xCA): one value per column of the last
+// ROWFMT or ROWFMT2 (docs/protocol/03 §1.4, §5.2, §11.3). Neither has a
+// length, so they can only be read value by value. Hidden columns are in
+// the values too: the session drops them.
+
+import { AseError } from '../../errors.ts';
+import { readValue, type Value } from '../../types/values.ts';
+import type { ByteReader } from '../bytes/byte-reader.ts';
+import type { ParseContext, TokenDecoder } from './token-stream-parser.ts';
+
+export interface RowToken {
+  readonly type: 'ROW' | 'KEY';
+  /** One per column of the row format, hidden ones included, in its order. */
+  readonly values: readonly Value[];
+}
+
+function decoder(type: RowToken['type']): TokenDecoder<RowToken> {
+  return (reader: ByteReader, ctx: ParseContext): RowToken => {
+    const columns = ctx.rowFormat;
+    if (columns === undefined) {
+      throw new AseError('EPROTOCOL', 'no ROWFMT or ROWFMT2 came before it to describe it');
+    }
+    return { type, values: columns.map((column) => readValue(reader, column, ctx)) };
+  };
+}
+
+export const decodeRow: TokenDecoder<RowToken> = decoder('ROW');
+export const decodeKey: TokenDecoder<RowToken> = decoder('KEY');
