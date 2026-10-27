@@ -112,7 +112,7 @@ jobs:
             echo "== docker exec $bin"
             printf 'select 1\ngo\n' | docker exec -i -e SYBASE=/opt/sybase $C /opt/sybase/OCS-15_0/bin/$bin -Usa -Ppassword -SDKSYBASE 2>&1 | tail -3
             echo "== nsenter + strace $bin"
-            printf 'select 1\ngo\n' | sudo strace -f -qq -e trace=socket,connect,bind,getsockopt,setsockopt,poll,select,_newselect,socketcall,fcntl,fcntl64 nsenter -t $PID -a env SYBASE=/opt/sybase /opt/sybase/OCS-15_0/bin/$bin -Usa -Ppassword -SDKSYBASE 2>&1 | grep -v nscd | tail -25
+            printf 'select 1\ngo\n' | sudo strace -f -qq -e trace=socket,connect,bind,getsockopt,setsockopt,poll,select,_newselect,socketcall,fcntl,fcntl64 nsenter -t $PID -a env -i SYBASE=/opt/sybase LANG=C PATH=/usr/bin:/bin /opt/sybase/OCS-15_0/bin/$bin -Usa -Ppassword -SDKSYBASE 2>&1 | grep -v nscd | tail -25
           done
       - name: Wait for ${{ matrix.server }}
         run: $COMPOSE up -d --wait --wait-timeout 300 "$SERVICE"

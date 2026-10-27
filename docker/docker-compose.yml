@@ -34,6 +34,11 @@ services:
     image: ${ASE157_IMAGE:-datagrip/sybase:15.7}
     container_name: sybase-ase-node-ase157
     hostname: dksybase
+    # The image's entrypoint and healthcheck with the 64-bit isql: its 32-bit
+    # isql can't connect on Ubuntu 26.04 hosts (see the script).
+    entrypoint: ["/bin/bash", "/docker-init/ase157-entrypoint.sh"]
+    volumes:
+      - ./:/docker-init:ro
     environment:
       SYBASE_USER: ase_test
       SYBASE_PASSWORD: ase_test_pw1
@@ -43,7 +48,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - . /opt/sybase/SYBASE.sh >/dev/null 2>&1; printf 'select db_name()\ngo\n' | isql -Uase_test -Pase_test_pw1 -SDKSYBASE -Dase_node_test | grep -q ase_node_test
+        - . /opt/sybase/SYBASE.sh >/dev/null 2>&1; printf 'select db_name()\ngo\n' | isql64 -Uase_test -Pase_test_pw1 -SDKSYBASE -Dase_node_test | grep -q ase_node_test
       interval: 5s
       timeout: 5s
       retries: 60
