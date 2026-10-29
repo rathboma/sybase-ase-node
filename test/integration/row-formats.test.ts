@@ -1,7 +1,7 @@
 // Row formats and ROW framing against the live server (docs/protocol/03
 // §5): column metadata from ROWFMT2, and responses with ORDERBY, COMPUTE
 // and browse-mode tokens read to their end, with the session still in step
-// afterwards. Values without a decoder yet (M3.2) arrive as raw bytes.
+// afterwards. values.test.ts checks the decoded values.
 
 import { afterEach, expect, it } from 'vitest';
 import { resolveConfig } from '../../src/config.ts';
@@ -120,7 +120,8 @@ describeIntegration('row formats', () => {
     const rows = response.flatMap((t) => (t.type === 'ROW' ? [t.values] : []));
     expect(rows).toHaveLength(2);
     // The client charset is utf8, so a varchar comes as LONGCHAR (02 §0.10).
-    expect(rows[0]?.[11]).toEqual(Buffer.from('x'.repeat(300)));
+    expect(rows[0]?.[11]).toBe('x'.repeat(300));
+    // TEXT and IMAGE values are their data until M4.1 decodes them.
     expect(rows[0]?.slice(14, 16)).toEqual([Buffer.from('a'), Buffer.from([1])]);
     expect(rows[1]?.slice(1, 17).every((v) => v === null)).toBe(true);
     await expectInStep(s);
@@ -165,7 +166,7 @@ describeIntegration('row formats', () => {
     const rows = response.flatMap((t) => (t.type === 'ROW' ? [t.values] : []));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toHaveLength(columns.length);
-    expect(rows[0]?.[0]).toEqual(Buffer.from('x'));
+    expect(rows[0]?.[0]).toBe('x');
     await expectInStep(s);
   });
 });

@@ -1,18 +1,30 @@
 // Values in ROW, ALTROW and PARAMS tokens (docs/protocol/02-datatypes.md
 // §2.2, §3). Framing and decoding are separate steps: the framing knows
 // where every datatype's value starts and ends, so a token never desyncs,
-// and a per-datatype decoder turns the data into a JS value. Only what the
-// login's password-encryption exchange needs is decoded so far (INT4, INTN
-// and LONGBINARY, 01 §7.2); the decoders for the other types follow in M3.2
-// and M4.1, and until then their values come back as the raw data bytes.
+// and a per-datatype decoder turns the data into a JS value (02 §4). The
+// decoders are keyed on the datatype, never the usertype (02 §0.2). The
+// core types have one (M3.2); the rest (unsigned integers, DATE/TIME,
+// BIGDATETIME/BIGTIME, unichar, the LOB types) follow in M4.1, and until
+// then their values come back as the raw data bytes.
 
 import { AseError } from '../errors.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
 import { DataType, dataTypeName, FIXED_LENGTHS, layoutOf, type TypeInfo } from './datatypes.ts';
+import { readDateTime, readDateTimeN, readShortDate } from './datetime.ts';
+import { readFlt4, readFlt8, readFltN } from './float.ts';
+import { readBit, readInt1, readInt2, readInt4, readInt8, readIntN } from './integer.ts';
+import { readMoney, readMoneyN, readShortMoney } from './money.ts';
+import { readNumeric } from './numeric.ts';
 
-/** A decoded value. More JS types join as the codecs for more datatypes arrive. */
-export type Value = null | number | bigint | Buffer;
+/**
+ * A decoded value: `number` for the integers up to 32 bits and the floats,
+ * `bigint` for 64-bit integers, an exact decimal `string` for numeric,
+ * decimal and money, `string` for character data, `boolean` for bit,
+ * `Date` (the wall-clock time as UTC) for datetime and smalldatetime, and
+ * `Buffer` for binary data and the types without a decoder yet.
+ */
+export type Value = null | boolean | number | bigint | string | Date | Buffer;
 
 /** What a value decoder needs from its column's or parameter's format. */
 export interface ValueFormat extends TypeInfo {
@@ -43,10 +55,40 @@ type ValueDecoder = (
   ctx: ParseContext,
 ) => Value;
 
+/** Character data, in the session charset (02 §3.9). */
+const text: ValueDecoder = (reader, length, _format, ctx) => ctx.decodeText(reader.view(length));
+
+/**
+ * Binary data (02 §3.10). LONGBINARY with usertype 34 or 35 is UTF-16
+ * unichar/univarchar (02 §3.11), which M4.1 decodes; until then it stays
+ * bytes too.
+ */
+const binary: ValueDecoder = (reader, length) => reader.bytes(length);
+
 const DECODERS: ReadonlyMap<number, ValueDecoder> = new Map<number, ValueDecoder>([
-  [DataType.INT4, (reader) => reader.i32()],
+  [DataType.INT1, readInt1],
+  [DataType.INT2, readInt2],
+  [DataType.INT4, readInt4],
+  [DataType.INT8, readInt8],
   [DataType.INTN, readIntN],
-  [DataType.LONGBINARY, (reader, length) => reader.bytes(length)],
+  [DataType.FLT4, readFlt4],
+  [DataType.FLT8, readFlt8],
+  [DataType.FLTN, readFltN],
+  [DataType.BIT, readBit],
+  [DataType.MONEY, readMoney],
+  [DataType.SHORTMONEY, readShortMoney],
+  [DataType.MONEYN, readMoneyN],
+  [DataType.DATETIME, readDateTime],
+  [DataType.SHORTDATE, readShortDate],
+  [DataType.DATETIMN, readDateTimeN],
+  [DataType.NUMN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
+  [DataType.DECN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
+  [DataType.CHAR, text],
+  [DataType.VARCHAR, text],
+  [DataType.LONGCHAR, text],
+  [DataType.BINARY, binary],
+  [DataType.VARBINARY, binary],
+  [DataType.LONGBINARY, binary],
 ]);
 
 /** The data as it was sent, for a datatype without a decoder yet. */
@@ -138,20 +180,4 @@ function noFraming(format: ValueFormat): AseError {
     'EPROTOCOL',
     `no known value layout for datatype ${dataTypeName(format.dataType)} (usertype ${format.userType})`,
   );
-}
-
-/** INTN: 1 (unsigned, 02 §3.2), 2, 4 or 8 bytes, whatever the format's length says. */
-function readIntN(reader: ByteReader, length: number): Value {
-  switch (length) {
-    case 1:
-      return reader.u8();
-    case 2:
-      return reader.i16();
-    case 4:
-      return reader.i32();
-    case 8:
-      return reader.i64();
-    default:
-      throw new AseError('EPROTOCOL', `an INTN value can't be ${length} bytes long`);
-  }
 }

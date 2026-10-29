@@ -184,13 +184,27 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
       [DataType.DATETIME, 8],
       [DataType.INTERVAL, 8],
     ];
-    const fmt = rowFmt(...fixed.map(([dataType]) => ({ dataType })));
+    // A trailing INT4 checks that every value before it took its size.
+    const fmt = rowFmt(...fixed.map(([dataType]) => ({ dataType })), { dataType: DataType.INT4 });
     const data = fixed.map(([, size], i) => Buffer.alloc(size, i + 1));
-    // The datatypes without a decoder yet give their bytes as sent.
     const values = row((w) => {
       for (const d of data) w.bytes(d);
+      w.i32(-7);
     });
-    expect(parse(fmt, values)[1]).toEqual({ type: 'ROW', values: data });
+    // The datatypes without a decoder yet (M4.1) give their bytes as sent.
+    const undecoded = new Set<number>([
+      DataType.SINT1,
+      DataType.UINT2,
+      DataType.UINT4,
+      DataType.DATE,
+      DataType.TIME,
+      DataType.UINT8,
+      DataType.INTERVAL,
+    ]);
+    const expected = fixed.map(([dataType], i) =>
+      undecoded.has(dataType) ? data[i] : expect.anything(),
+    );
+    expect(parse(fmt, values)[1]).toEqual({ type: 'ROW', values: [...expected, -7] });
   });
 
   it('frames the u8-length layouts, with length 0 as NULL', () => {
@@ -215,7 +229,8 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     );
     expect(rows[1]).toEqual({
       type: 'ROW',
-      values: [Buffer.from('abc'), null, Buffer.from([0, 1, 0]), Buffer.alloc(8, 7), -3, null],
+      // numeric(4,1): sign 0, big-endian magnitude 256 at scale 1.
+      values: ['abc', null, '25.6', Buffer.alloc(8, 7), -3, null],
     });
   });
 
@@ -235,7 +250,7 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     // The format length of a unichar is no limit on its value's (02 §0.9).
     expect(rows[1]).toEqual({
       type: 'ROW',
-      values: [long, null, Buffer.from('3dd8a9dc', 'hex')],
+      values: ['a'.repeat(300), null, Buffer.from('3dd8a9dc', 'hex')],
     });
   });
 
@@ -462,7 +477,7 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
         },
       ]);
       expect(tokens.slice(5)).toEqual([
-        { type: 'ROW', values: [Buffer.from(order === 'le' ? '0100' : '0001', 'hex')] },
+        { type: 'ROW', values: [1] },
         { type: 'ALTROW', id: 1, values: [1] },
         { type: 'ALTROW', id: 2, values: [10, 4] },
       ]);
