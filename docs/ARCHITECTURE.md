@@ -147,10 +147,12 @@ messages). Rules:
   from the stream and re-attempted from the token byte when more data
   arrives. Rows are small relative to packets except for LOBs, which is
   acceptable in v1, and the cost is bounded by row size.
-- Parse context (`ctx`) carries the byte order, the charset decoder and the
-  current param format (set by `PARAMFMT`/`PARAMFMT2`, needed for `PARAMS`).
-  It will carry the current row format (needed to decode `ROW`) and the
-  negotiated capabilities as the decoders that need them arrive.
+- Parse context (`ctx`) carries the byte order, the charset decoder, the
+  current param format (set by `PARAMFMT`/`PARAMFMT2`, needed for `PARAMS`),
+  the current row format (set by `ROWFMT`/`ROWFMT2`, needed for `ROW` and
+  `KEY`) and the COMPUTE formats by id (set by `ALTFMT`, needed for
+  `ALTROW`; a row format clears them). The negotiated capabilities join it
+  when a decoder needs them.
 - `decoders.ts` registers every decoder by code (`TOKEN_DECODERS`) and
   exports the `Token` union. Decoders return what was sent: status bits stay
   raw, with helpers such as `hasMore(done)` and `rowCount(done)` (D20).

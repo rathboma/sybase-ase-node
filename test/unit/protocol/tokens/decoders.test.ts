@@ -359,14 +359,22 @@ describe.each(ORDERS)('token decoders (%s)', (order) => {
     );
   });
 
-  it('rejects values of a datatype it has no decoder for yet', () => {
+  it('gives the data of a datatype it has no decoder for yet as raw bytes', () => {
     const format = token(TokenCode.PARAMFMT, (w) =>
       param(w.u16(1), false, '@v', 0, 2, DataType.VARCHAR, (i) => i.u8(20)),
     );
     const params = token(TokenCode.PARAMS, (w) => text8(w, 'abc'));
+    expect(parse(format, params)[1]).toEqual({ type: 'PARAMS', values: [Buffer.from('abc')] });
+  });
+
+  it('rejects a value of a datatype with no known value layout', () => {
+    const format = token(TokenCode.PARAMFMT, (w) =>
+      param(w.u16(1), false, '', 0, 0, DataType.VOID),
+    );
+    const params = token(TokenCode.PARAMS, (w) => w.u8(0));
     expectProtocolError(
       () => parse(format, params),
-      /^PARAMS at byte \d+: can't decode VARCHAR values yet \(usertype 2\)$/,
+      /^PARAMS at byte \d+: no known value layout for datatype VOID \(usertype 0\)$/,
     );
   });
 

@@ -94,8 +94,21 @@ export interface TypeInfo {
   readonly classId?: string;
 }
 
-// The length-information classes of 02 §2.1.
-type Layout = 'fixed' | 'length1' | 'numeric' | 'bigdatetime' | 'length4' | 'textptr' | 'blob';
+/**
+ * The length-information classes of 02 §2.1. Each also says how a value of
+ * the type is framed in ROW and PARAMS (§2.2): `fixed` types have no length
+ * before their data; `length1`, `numeric` and `bigdatetime` a `u8` length;
+ * `length4` a `u32` length; `textptr` and `blob` their own layouts (§3.12,
+ * §3.13).
+ */
+export type Layout =
+  | 'fixed'
+  | 'length1'
+  | 'numeric'
+  | 'bigdatetime'
+  | 'length4'
+  | 'textptr'
+  | 'blob';
 
 const LAYOUTS: ReadonlyMap<number, Layout> = new Map<number, Layout>([
   ...(
@@ -149,6 +162,36 @@ const LAYOUTS: ReadonlyMap<number, Layout> = new Map<number, Layout>([
   [DataType.UNITEXT, 'textptr'],
   [DataType.XML, 'textptr'],
   [DataType.BLOB, 'blob'],
+]);
+
+/** The type's layout class, or `undefined` for a datatype outside the master table. */
+export function layoutOf(dataType: number): Layout | undefined {
+  return LAYOUTS.get(dataType);
+}
+
+/**
+ * The size of a value of each `fixed` datatype (02 §2.2). VOID has none:
+ * it never carries a value, so it isn't here.
+ */
+export const FIXED_LENGTHS: ReadonlyMap<number, number> = new Map([
+  [DataType.INT1, 1],
+  [DataType.SINT1, 1],
+  [DataType.BIT, 1],
+  [DataType.INT2, 2],
+  [DataType.UINT2, 2],
+  [DataType.INT4, 4],
+  [DataType.UINT4, 4],
+  [DataType.FLT4, 4],
+  [DataType.SHORTMONEY, 4],
+  [DataType.SHORTDATE, 4],
+  [DataType.DATE, 4],
+  [DataType.TIME, 4],
+  [DataType.INT8, 8],
+  [DataType.UINT8, 8],
+  [DataType.FLT8, 8],
+  [DataType.MONEY, 8],
+  [DataType.DATETIME, 8],
+  [DataType.INTERVAL, 8],
 ]);
 
 /**

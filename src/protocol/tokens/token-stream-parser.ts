@@ -5,15 +5,16 @@
 
 import { AseError, type AseErrorCode } from '../../errors.ts';
 import { type ByteOrder, ByteReader, isNeedMoreData } from '../bytes/byte-reader.ts';
+import type { AltFormat } from './altfmt.ts';
 import { type TokenLength, tokenLength, tokenName } from './index.ts';
 import type { ParamFormat } from './paramfmt.ts';
+import type { ColumnFormat } from './rowfmt.ts';
 
 /**
  * Session state the decoders need, shared by all of them and owned by the
  * session. Decoders may update it: format tokens set the format that
- * describes the rows or parameters after them (03 §1.4). The row format
- * and the negotiated capabilities join it with the decoders that need them
- * (M2.3, M3.1).
+ * describes the rows or parameters after them (03 §1.4). The negotiated
+ * capabilities join it when a decoder needs them.
  */
 export interface ParseContext {
   /** The session byte order from the login record. Every length and number in a token uses it. */
@@ -25,11 +26,28 @@ export interface ParseContext {
    * by those decoders. `undefined` before the first one.
    */
   paramFormat: readonly ParamFormat[] | undefined;
+  /**
+   * What the ROW (and KEY) tokens after the last ROWFMT or ROWFMT2 hold,
+   * set by those decoders. `undefined` before the first one.
+   */
+  rowFormat: readonly ColumnFormat[] | undefined;
+  /**
+   * The COMPUTE formats of the current result set by compute id, set by
+   * ALTFMT for the ALTROW tokens after it. A row format starts a new
+   * result set and clears them.
+   */
+  altFormats: Map<number, AltFormat>;
 }
 
 /** A context for a session in `byteOrder` with the utf8 charset we ask for at login. */
 export function createParseContext(byteOrder: ByteOrder = 'le'): ParseContext {
-  return { byteOrder, decodeText: (bytes) => bytes.toString('utf8'), paramFormat: undefined };
+  return {
+    byteOrder,
+    decodeText: (bytes) => bytes.toString('utf8'),
+    paramFormat: undefined,
+    rowFormat: undefined,
+    altFormats: new Map(),
+  };
 }
 
 /**

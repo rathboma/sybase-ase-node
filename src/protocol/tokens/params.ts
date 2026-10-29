@@ -18,5 +18,5 @@ export function decodeParams(reader: ByteReader, ctx: ParseContext): ParamsToken
   if (formats === undefined) {
     throw new AseError('EPROTOCOL', 'no PARAMFMT or PARAMFMT2 came before it to describe it');
   }
-  return { type: 'PARAMS', values: formats.map((format) => readValue(reader, format)) };
+  return { type: 'PARAMS', values: formats.map((format) => readValue(reader, format, ctx)) };
 }

@@ -15,4 +15,5 @@ export {
 export type { Capabilities } from './protocol/capabilities.ts';
 export type { PasswordEncryption, ServerInfo } from './session/session.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
+export type { AseTypeName, ColumnMetadata } from './types/column-metadata.ts';
 export { version } from './version.ts';
