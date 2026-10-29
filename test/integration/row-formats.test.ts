@@ -146,7 +146,7 @@ describeIntegration('row formats', () => {
     await expectInStep(s);
   });
 
-  it('read browse mode: TABNAME, COLINFO and hidden key columns', async () => {
+  it('read browse mode: TABNAME, COLINFO and the hidden columns the server adds', async () => {
     const s = await session();
     const response = await tokens(
       s,
@@ -155,16 +155,17 @@ describeIntegration('row formats', () => {
        select v from #b for browse`,
     );
     expect(count(response, 'TABNAME')).toBe(1);
-    expect(count(response, 'COLINFO')).toBe(1);
-    const [columns] = resultSets(response);
-    expect(columns?.map((c) => [c.name, c.hidden])).toEqual([
-      ['v', false],
-      ['id', true],
-      ['ts', true],
-    ]);
-    const rows = response.filter((t) => t.type === 'ROW');
+    const [columns = []] = resultSets(response);
+    // ASE 16 adds the key `id` and the timestamp, ASE 15.7 the timestamp only (LIVE).
+    expect(columns[0]).toMatchObject({ name: 'v', hidden: false });
+    expect(columns.slice(1).every((c) => c.hidden)).toBe(true);
+    expect(columns.at(-1)).toMatchObject({ name: 'ts', type: 'varbinary', hidden: true });
+    const colInfo = response.find((t) => t.type === 'COLINFO');
+    expect(colInfo?.type === 'COLINFO' && colInfo.columns.length).toBe(columns.length);
+    const rows = response.flatMap((t) => (t.type === 'ROW' ? [t.values] : []));
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.type === 'ROW' && rows[0].values.slice(0, 2)).toEqual([Buffer.from('x'), 1]);
+    expect(rows[0]).toHaveLength(columns.length);
+    expect(rows[0]?.[0]).toEqual(Buffer.from('x'));
     await expectInStep(s);
   });
 });
