@@ -408,6 +408,7 @@ These mirror the character types:
 
 - A `binary(n) NOT NULL` column is 0x00-padded (`04 01000000` for `0x01` in binary(4)).
 - A **nullable** binary arrives as VARBINARY with trailing zeros stripped (`01 01`).
+- A NULL **expression** of a binary type keeps the fixed type: `convert(binary(4), null)` arrives as BINARY with length 0 (LIVE), while `convert(int, null)` arrives as INTN.
 - Length 0 means NULL. An "empty" binary is impossible, because ASE rejects the literal `0x` and stores `0x00` (LIVE).
 - Values over 255 bytes use LONGBINARY (usertypes 3/4); parameters are truncated to 16 384 bytes (LIVE).
 - `timestamp` is VARBINARY usertype 80, maxlen 8, carrying an opaque 8-byte row version (LIVE). **Return it as a Buffer, never as a date.** Spec p.175 lists timestamp under TDS_BINARY; ASE 16 actually sends VARBINARY.

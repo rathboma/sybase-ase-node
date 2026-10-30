@@ -74,7 +74,8 @@ describe('select1', () => {
       });
       const [row, ...more] = rows(tokens);
       expect(more).toEqual([]);
-      expect(row?.slice(0, 2)).toEqual([1, Buffer.from('abc')]);
+      expect(row?.slice(0, 2)).toEqual([1, 'abc']);
+      expect(row?.[2]).toBeInstanceOf(Date);
     },
   );
 
@@ -102,12 +103,7 @@ describe('multi', () => {
       table: 'sysdatabases',
       baseColumn: 'name',
     });
-    expect(rows(tokens)).toEqual([
-      [1],
-      [Buffer.from('two'), 3],
-      [Buffer.from('master')],
-      [Buffer.from('tempdb')],
-    ]);
+    expect(rows(tokens)).toEqual([[1], ['two', 3], ['master'], ['tempdb']]);
   });
 });
 
@@ -143,6 +139,43 @@ describe('alltypes', () => {
     ['nullvc', 'varchar', DataType.VARCHAR, 2, true],
   ];
 
+  // The values of the core-type columns (M3.2), as jConnect printed them;
+  // `undefined` marks the columns M4.1 decodes (unsigned ints, date, time,
+  // bigdatetime, bigtime, unichar, univarchar), which are still bytes.
+  const core = (bigDateTime?: Date, bigTime?: Date): unknown[] => [
+    255,
+    -32768,
+    2147483647,
+    -9223372036854775808n,
+    undefined,
+    undefined,
+    1.5,
+    -2.25e100,
+    '-1234567890123456789012345678.0123456789',
+    '123.45',
+    '-922337203685477.5807',
+    '214748.3647',
+    new Date('2026-01-02T03:04:05.123Z'),
+    new Date('2026-01-02T03:04:00.000Z'),
+    undefined,
+    undefined,
+    bigDateTime,
+    bigTime,
+    true,
+    'ab   ',
+    'xyz',
+    undefined,
+    undefined,
+    Buffer.from('01020304', 'hex'),
+    Buffer.from('deadbeef', 'hex'),
+    null,
+    null,
+  ];
+
+  /** The row with the M4.1 columns blanked out where `expected` has `undefined`. */
+  const coreValues = (row: unknown[] | undefined, expected: unknown[]): unknown[] =>
+    (row ?? []).map((value, i) => (expected[i] === undefined ? undefined : value));
+
   it('jconnect: one column per type, each read to the end of the row', () => {
     const tokens = response('jconnect/alltypes', 'convert(tinyint, 255)');
     const [columns] = resultSets(tokens);
@@ -150,15 +183,19 @@ describe('alltypes', () => {
     expect(columns?.[8]).toMatchObject({ length: 17, precision: 38, scale: 10 });
     expect(columns?.[16]).toMatchObject({ length: 8, scale: 6 });
     const [row] = rows(tokens);
-    expect(row?.slice(2, 3)).toEqual([2147483647]);
-    expect(row?.slice(-2)).toEqual([null, null]);
+    expect(coreValues(row, core())).toEqual(core());
   });
 
   it('jtds: without the BIGDATETIME capability they arrive as DATETIME, usertype kept', () => {
     const tokens = response('jtds/alltypes', 'convert(tinyint, 255)');
     const [columns] = resultSets(tokens);
     expect(summary(columns ?? [])).toEqual(expected(DataType.DATETIME, DataType.DATETIME));
-    expect(rows(tokens)).toHaveLength(1);
+    const [row, ...more] = rows(tokens);
+    expect(more).toEqual([]);
+    // As DATETIME, bigdatetime and bigtime lose their microseconds; bigtime
+    // is a time on 1900-01-01 (02 §3.7).
+    const values = core(new Date('2026-01-02T03:04:05.123Z'), new Date('1900-01-01T03:04:05.123Z'));
+    expect(coreValues(row, values)).toEqual(values);
   });
 });
 
@@ -243,7 +280,7 @@ describe('browse mode', () => {
         { column: 5, table: 1, status: 0x10 },
       ],
     });
-    expect(rows(tokens)[0]?.slice(0, 4)).toEqual([Buffer.from('x'), Buffer.from('x'), 2, 1]);
+    expect(rows(tokens)[0]?.slice(0, 4)).toEqual(['x', 'x', 2, 1]);
   });
 });
 

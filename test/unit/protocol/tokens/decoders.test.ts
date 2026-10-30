@@ -361,10 +361,14 @@ describe.each(ORDERS)('token decoders (%s)', (order) => {
 
   it('gives the data of a datatype it has no decoder for yet as raw bytes', () => {
     const format = token(TokenCode.PARAMFMT, (w) =>
-      param(w.u16(1), false, '@v', 0, 2, DataType.VARCHAR, (i) => i.u8(20)),
+      param(w.u16(1), false, '@v', 0, 38, DataType.TIMEN, (i) => i.u8(4)),
     );
-    const params = token(TokenCode.PARAMS, (w) => text8(w, 'abc'));
-    expect(parse(format, params)[1]).toEqual({ type: 'PARAMS', values: [Buffer.from('abc')] });
+    const params = token(TokenCode.PARAMS, (w) => w.u8(4).u32(0x0102_0304));
+    const data = order === 'le' ? '04030201' : '01020304';
+    expect(parse(format, params)[1]).toEqual({
+      type: 'PARAMS',
+      values: [Buffer.from(data, 'hex')],
+    });
   });
 
   it('rejects a value of a datatype with no known value layout', () => {

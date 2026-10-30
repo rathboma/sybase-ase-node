@@ -276,13 +276,16 @@ Tasks:
       COMPUTE's ALTNAME/ALTFMT/ALTROW too; value framing for every datatype
       in `src/types/values.ts`; `columnMetadata()` in
       `src/types/column-metadata.ts`, D25)
-- [ ] Core value codecs (decode), keyed on the **type token** with usertype
+- [x] Core value codecs (decode), keyed on the **type token** with usertype
       only as a hint (02 §0.2): INT1/2/4/8, INTN, FLT4/8, FLTN, BIT,
       CHAR/VARCHAR and **LONGCHAR** (with client charset utf8 every
       char/varchar column arrives as LONGCHAR, 02 §0.10),
       BINARY/VARBINARY/LONGBINARY, DATETIME/SHORTDATE/DATETIMEN (ms =
       floor(ticks·10/3)), NUMN/DECN (big-endian magnitude), MONEY/SHORTMONEY/
-      MONEYN (high half first). A zero length means NULL.
+      MONEYN (high half first). A zero length means NULL. (M3.2: one
+      module per family in `src/types/{integer,float,money,datetime,numeric,decimal}.ts`,
+      wired into `readValue` in `src/types/values.ts`; defaults per 02 §4,
+      type options are M4.2)
 - [ ] Session response assembly: result sets; row counts **only** from DONE
       tokens with `DONE_COUNT` (the count is garbage otherwise); messages
       (info vs error by severity, 03 §6.3); `RETURNSTATUS`; end of request =
