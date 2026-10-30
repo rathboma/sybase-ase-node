@@ -45,6 +45,13 @@ async function select(s: Session, sql: string): Promise<Result> {
   };
 }
 
+const CHARACTER: ReadonlySet<number> = new Set([DataType.CHAR, DataType.VARCHAR]);
+
+async function clientCharsetExpands(s: Session): Promise<boolean> {
+  const { rows } = await select(s, 'select @@client_csexpansion');
+  return Number(rows[0]?.[0]) > 1;
+}
+
 /** A literal of a type, its value, and the datatypes ASE sends it and a NULL of it as. */
 const CASES: [type: string, literal: string, value: Value, dataTypes: [number, number]][] = [
   ['tinyint', '255', 255, [DataType.INT1, DataType.INTN]],
@@ -82,9 +89,8 @@ const CASES: [type: string, literal: string, value: Value, dataTypes: [number, n
   ],
   ['numeric(38,38)', '1e-38', `0.${'0'.repeat(37)}1`, [DataType.NUMN, DataType.NUMN]],
   ['decimal(5,2)', '-0.01', '-0.01', [DataType.DECN, DataType.DECN]],
-  // With client charset utf8, char and varchar come as LONGCHAR (02 §0.10).
-  ['char(5)', "'ab'", 'ab   ', [DataType.LONGCHAR, DataType.LONGCHAR]],
-  ['varchar(10)', "'café'", 'café', [DataType.LONGCHAR, DataType.LONGCHAR]],
+  ['char(5)', "'ab'", 'ab   ', [DataType.CHAR, DataType.CHAR]],
+  ['varchar(10)', "'café'", 'café', [DataType.VARCHAR, DataType.VARCHAR]],
   ['binary(4)', '0x01', Buffer.from('01000000', 'hex'), [DataType.BINARY, DataType.BINARY]],
   [
     'varbinary(8)',
@@ -102,7 +108,13 @@ describeIntegration('core values', () => {
       `select convert(${type}, ${literal}) as v, convert(${type}, null) as n`,
     );
     expect(rows).toEqual([[value, null]]);
-    expect(sent).toEqual(dataTypes);
+    // When the client charset can take more bytes per character than the
+    // server's (utf8 on an iso_1 server, not on a utf8 one), char and
+    // varchar come as LONGCHAR (02 §0.10, §5.2).
+    const expands = await clientCharsetExpands(s);
+    expect(sent).toEqual(
+      dataTypes.map((d) => (expands && CHARACTER.has(d) ? DataType.LONGCHAR : d)),
+    );
   });
 
   it('decodes bit 0 and 1', async () => {
