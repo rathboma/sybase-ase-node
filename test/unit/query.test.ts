@@ -1,0 +1,405 @@
+// `conn.query()` (docs/research/ecosystem.md §4.3, docs/protocol/03 §2, §5,
+// §6): against a scripted server, and against responses replayed from the
+// isql, jConnect and jTDS captures (big-endian for jConnect).
+
+import { describe, expect, it } from 'vitest';
+import { resolveConfig } from '../../src/config.ts';
+import { Connection, connect } from '../../src/connection.ts';
+import { ServerError, type ServerMessage } from '../../src/errors.ts';
+import type { ByteOrder } from '../../src/protocol/bytes/byte-reader.ts';
+import { PacketType } from '../../src/protocol/packet.ts';
+import { DoneStatus, TranState } from '../../src/protocol/tokens/done.ts';
+import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
+import { TokenCode } from '../../src/protocol/tokens/index.ts';
+import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
+import { openSession } from '../../src/session/session.ts';
+import { type Capture, loadCapture } from '../helpers/captures.ts';
+import { type ClientMessage, FakeServer, serverMessage } from '../helpers/fake-server.ts';
+import {
+  doneBytes,
+  eedBytes,
+  envChangeBytes,
+  loginAckBytes,
+  type ResultColumn,
+  rowBytes,
+  rowFmt2Bytes,
+} from '../helpers/tokens.ts';
+
+const { MORE, COUNT, ERROR, INXACT } = DoneStatus;
+
+/** The SQL of a plain LANGUAGE request (status 0), or `undefined` for any other message. */
+function sqlOf(
+  { payload }: ClientMessage | { payload: Buffer },
+  order: ByteOrder = 'le',
+): string | undefined {
+  if (payload[0] !== TokenCode.LANGUAGE || payload[5] !== 0) return undefined;
+  const length = order === 'le' ? payload.readUInt32LE(1) : payload.readUInt32BE(1);
+  return payload.subarray(6, 5 + length).toString('utf8');
+}
+
+/**
+ * A server that logs in, answers the setup batch with a DONE and the
+ * logout with a DONE and a close, and every other request as `answer`
+ * says: tokens for one response, or `null` to keep quiet.
+ */
+function scripted(answer: (sql: string) => Buffer[] | null): FakeServer {
+  return new FakeServer((message, index) => {
+    if (message.type === PacketType.LOGIN) {
+      return {
+        packets: serverMessage([
+          envChangeBytes('le', EnvChangeType.CHARSET, 'utf8', 'iso_1'),
+          envChangeBytes('le', EnvChangeType.DATABASE, 'master', 'master'),
+          envChangeBytes('le', EnvChangeType.PACKET_SIZE, '2048'),
+          loginAckBytes('le', LoginStatus.SUCCEED),
+          doneBytes('le', 0, 17),
+        ]),
+      };
+    }
+    if (message.payload[0] === TokenCode.LOGOUT) {
+      return {
+        packets: serverMessage([
+          eedBytes('le', { number: 1, severity: 10, message: 'bye' }),
+          doneBytes('le'),
+        ]),
+        close: true,
+      };
+    }
+    if (index === 1) return { packets: serverMessage([doneBytes('le')]) };
+    const tokens = answer(sqlOf(message) ?? '');
+    return tokens === null ? undefined : { packets: serverMessage(tokens, 2048) };
+  });
+}
+
+function open(server: FakeServer, rowMode?: 'object' | 'array'): Promise<Connection> {
+  return connect({ host: 'fake', user: 'u', socket: server.socket, ...(rowMode && { rowMode }) });
+}
+
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+  const error = await promise.then(
+    () => undefined,
+    (thrown: unknown) => thrown,
+  );
+  expect(error).toBeInstanceOf(Error);
+  return error as Error;
+}
+
+const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
+const S: ResultColumn[] = [{ name: 's', type: 'varchar' }];
+
+function selectA(value: number, status = 0): Buffer[] {
+  return [rowFmt2Bytes('le', A), rowBytes('le', A, [value]), doneBytes('le', status | COUNT, 1)];
+}
+
+describe('query()', () => {
+  it('sends one LANGUAGE request and resolves with its results', async () => {
+    const server = scripted(() => [
+      ...selectA(1, MORE),
+      eedBytes('le', { number: 0, severity: 10, message: 'hi', sqlState: '', line: 1 }),
+      doneBytes('le', MORE),
+      rowFmt2Bytes('le', S),
+      rowBytes('le', S, ['x']),
+      rowBytes('le', S, ['y']),
+      doneBytes('le', COUNT, 2),
+    ]);
+    const conn = await open(server);
+    const result = await conn.query("select 1 as a print 'hi' select s from t");
+    expect(sqlOf(server.received[2] as ClientMessage)).toBe(
+      "select 1 as a print 'hi' select s from t",
+    );
+    expect(result.resultSets.map((s) => s.rows)).toEqual([[{ a: 1 }], [{ s: 'x' }, { s: 'y' }]]);
+    expect(result.rows).toEqual([{ a: 1 }]);
+    expect(result.resultSets[1]?.columns[0]).toMatchObject({ name: 's', type: 'varchar' });
+    expect(result.rowCounts).toEqual([1, 2]);
+    expect(result.messages).toEqual([
+      { number: 0, severity: 10, state: 1, message: 'hi', server: 'DB_TEST', line: 1 },
+    ]);
+    expect(conn.state).toBe('ready');
+    await conn.close();
+  });
+
+  it('sends the SQL in the session charset (utf8)', async () => {
+    const server = scripted(() => [doneBytes('le')]);
+    const conn = await open(server);
+    await conn.query("print 'é中'");
+    expect(server.received[2]?.payload.subarray(6).toString('utf8')).toBe("print 'é中'");
+    await conn.close();
+  });
+
+  it('a statement without rows: no result set, maybe a count', async () => {
+    const conn = await open(scripted(() => [doneBytes('le', COUNT, 3)]));
+    expect(await conn.query('update t set a = 1')).toEqual({
+      resultSets: [],
+      rows: [],
+      rowCounts: [3],
+      messages: [],
+    });
+    await conn.close();
+  });
+
+  it('rowMode from the connection, overridden per query', async () => {
+    const conn = await open(
+      scripted(() => selectA(1)),
+      'array',
+    );
+    expect((await conn.query('select 1 as a')).rows).toEqual([[1]]);
+    expect((await conn.query('select 1 as a', undefined, { rowMode: 'object' })).rows).toEqual([
+      { a: 1 },
+    ]);
+    await conn.close();
+  });
+
+  it('runs queries one at a time, in order', async () => {
+    let held: string | undefined;
+    const server = scripted((sql) => {
+      if (held === undefined) {
+        held = sql;
+        return null;
+      }
+      return selectA(Number(sql.slice(-1)));
+    });
+    const conn = await open(server);
+    const first = conn.query('select 1');
+    const second = conn.query('select 2');
+    const third = conn.query('select 3');
+    while (held === undefined) await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(conn.state).toBe('busy');
+    // Only the first has gone out.
+    expect(server.received).toHaveLength(3);
+    server.send(serverMessage(selectA(1)));
+    expect((await first).rows).toEqual([{ a: 1 }]);
+    expect((await second).rows).toEqual([{ a: 2 }]);
+    expect((await third).rows).toEqual([{ a: 3 }]);
+    expect(server.received.slice(2).map((m) => sqlOf(m))).toEqual([
+      'select 1',
+      'select 2',
+      'select 3',
+    ]);
+    expect(conn.state).toBe('ready');
+    await conn.close();
+  });
+
+  it('a server error rejects once the response is in, with partial results; the next query works', async () => {
+    const server = scripted((sql) =>
+      sql === 'bad'
+        ? [
+            ...selectA(1, MORE),
+            eedBytes('le', { number: 50000, severity: 16, message: 'boom', sqlState: '' }),
+            doneBytes('le', MORE | ERROR),
+            ...selectA(2),
+          ]
+        : selectA(3),
+    );
+    const conn = await open(server);
+    const error = await rejection(conn.query('bad'));
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ESERVER', number: 50000, message: 'boom' });
+    const { partial, messages } = error as ServerError;
+    expect(partial?.resultSets.map((s) => s.rows)).toEqual([[{ a: 1 }], [{ a: 2 }]]);
+    expect(partial?.rowCounts).toEqual([1, 1]);
+    expect(messages.map((m) => m.number)).toEqual([50000]);
+    expect(conn.state).toBe('ready');
+    expect((await conn.query('good')).rows).toEqual([{ a: 3 }]);
+    await conn.close();
+  });
+
+  it('tracks the database (ENVCHANGE) and the transaction (DONE_INXACT)', async () => {
+    const conn = await open(
+      scripted((sql) => {
+        if (sql === 'use tempdb') {
+          return [
+            envChangeBytes('le', EnvChangeType.DATABASE, 'tempdb', 'master'),
+            eedBytes('le', {
+              number: 5701,
+              severity: 10,
+              message: "Changed database context to 'tempdb'.",
+            }),
+            doneBytes('le'),
+          ];
+        }
+        if (sql === 'begin tran') {
+          return [doneBytes('le', INXACT, 0, { tranState: TranState.IN_PROGRESS })];
+        }
+        return [doneBytes('le')];
+      }),
+    );
+    expect(conn.database).toBe('master');
+    const result = await conn.query('use tempdb');
+    expect(conn.database).toBe('tempdb');
+    expect(result.messages.map((m) => m.number)).toEqual([5701]);
+    expect(conn.inTransaction).toBe(false);
+    await conn.query('begin tran');
+    expect(conn.inTransaction).toBe(true);
+    await conn.query('commit');
+    expect(conn.inTransaction).toBe(false);
+    await conn.close();
+  });
+
+  it("emits 'message' for the messages of requests it makes itself (the logout)", async () => {
+    const conn = await open(scripted(() => [doneBytes('le')]));
+    const heard: ServerMessage[] = [];
+    conn.on('message', (message) => heard.push(message));
+    await conn.query('print "x"');
+    expect(heard).toEqual([]);
+    await conn.close();
+    expect(heard.map((m) => m.message)).toEqual(['bye']);
+  });
+
+  it('rejects with ECLOSED when the connection closes during or before the query', async () => {
+    const server = scripted(() => null);
+    const conn = await open(server);
+    const pending = conn.query('waitfor delay "01:00:00"');
+    while (server.received.length < 3) await new Promise((resolve) => setImmediate(resolve));
+    server.send([], true);
+    expect(await rejection(pending)).toMatchObject({ code: 'ECLOSED' });
+    expect(await rejection(conn.query('select 1'))).toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('refuses parameters, a non-string SQL and an unknown row mode', async () => {
+    const server = scripted(() => [doneBytes('le')]);
+    const conn = await open(server);
+    expect(await rejection(conn.query('select ?', [1] as never))).toBeInstanceOf(TypeError);
+    expect(await rejection(conn.query(1 as never))).toBeInstanceOf(TypeError);
+    expect(
+      await rejection(conn.query('select 1', undefined, { rowMode: 'map' as never })),
+    ).toBeInstanceOf(RangeError);
+    // Nothing went out.
+    expect(server.received).toHaveLength(2);
+    await conn.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Capture replay: the client's requests were the same SQL, so the server's
+// answers to them are the answers to ours.
+
+/**
+ * A connection over `capture`'s login response, in its byte order. A plain
+ * LANGUAGE request whose text matches one the client sent gets the
+ * captured response to it; the setup batch gets a DONE.
+ */
+async function replay(file: string): Promise<{ conn: Connection; capture: Capture }> {
+  const capture = loadCapture(file);
+  const order = capture.byteOrder;
+  const { c2s, s2c } = capture.messages;
+  const packets = (index: number): Buffer[] => (s2c[index]?.packets ?? []).map((p) => p.bytes);
+  const server = new FakeServer((message, index) => {
+    if (message.type === PacketType.LOGIN) return { packets: packets(0) };
+    if (message.payload[0] === TokenCode.LOGOUT) {
+      return { packets: serverMessage([doneBytes(order)]), close: true };
+    }
+    const sql = sqlOf(message, order);
+    const at = c2s.findIndex((m) => sql !== undefined && sqlOf(m, order) === sql);
+    if (at > 0) return { packets: packets(at) };
+    if (index === 1) return { packets: serverMessage([doneBytes(order)]) };
+    throw new Error(`${file}: no captured response to ${JSON.stringify(sql)}`);
+  });
+  const config = resolveConfig({ host: 'fake', user: 'u', socket: server.socket });
+  const session = await openSession({ ...config, byteOrder: order });
+  return { conn: new Connection(session), capture };
+}
+
+describe('capture replay', () => {
+  it.each([
+    ['isql', "select 1 as one, 'abc' as s, getdate() as d\n"],
+    ['jconnect', "select 1 as one, 'abc' as s, getdate() as d"],
+    ['jtds', "select 1 as one, 'abc' as s, getdate() as d"],
+  ])('%s/select1', async (client, sql) => {
+    const { conn } = await replay(`${client}/select1`);
+    const result = await conn.query(sql);
+    expect(result.resultSets).toHaveLength(1);
+    expect(result.resultSets[0]?.columns.map((c) => [c.name, c.type])).toEqual([
+      ['one', 'int'],
+      ['s', 'varchar'],
+      ['d', 'datetime'],
+    ]);
+    expect(result.rows).toEqual([{ one: 1, s: 'abc', d: expect.any(Date) }]);
+    expect(result.rowCounts).toEqual([1]);
+    expect(result.messages).toEqual([]);
+    await conn.close();
+  });
+
+  it.each(['jconnect', 'jtds'])('%s/multi', async (client) => {
+    const { conn } = await replay(`${client}/multi`);
+    const result = await conn.query(
+      "select 1 as a select 'two' as b, 3 as c print 'hello from print' select name from sysdatabases where dbid < 3",
+    );
+    expect(result.resultSets.map((s) => s.rows)).toEqual([
+      [{ a: 1 }],
+      [{ b: 'two', c: 3 }],
+      [{ name: 'master' }, { name: 'tempdb' }],
+    ]);
+    expect(result.rowCounts).toEqual([1, 1, 2]);
+    // jTDS asks for INFO tokens, where informational messages have class 0 (03 §6.2).
+    expect(result.messages).toEqual([
+      expect.objectContaining({
+        number: 0,
+        severity: client === 'jtds' ? 0 : 10,
+        message: 'hello from print',
+      }),
+    ]);
+    await conn.close();
+  });
+
+  it.each(['jconnect', 'jtds'])('%s/error', async (client) => {
+    const { conn } = await replay(`${client}/error`);
+    const error = await rejection(conn.query('select * from no_such_table'));
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ESERVER', number: 208, severity: 16 });
+    expect(error.message).toMatch(/^no_such_table not found/);
+    expect((error as ServerError).partial).toMatchObject({ resultSets: [], rowCounts: [] });
+    expect(conn.state).toBe('ready');
+    await conn.close();
+  });
+
+  it.each(['jconnect', 'jtds'])('%s/dml', async (client) => {
+    const { conn } = await replay(`${client}/dml`);
+    expect(await conn.query('create table #t (id int primary key, v varchar(20) null)')).toEqual({
+      resultSets: [],
+      rows: [],
+      rowCounts: [],
+      messages: [],
+    });
+    expect((await conn.query("update #t set v = 'x' where id > 0")).rowCounts).toEqual([2]);
+    const select = await conn.query('select * from #t order by id', undefined, {
+      rowMode: 'array',
+    });
+    expect(select.resultSets[0]?.columns.map((c) => [c.name, c.type, c.nullable])).toEqual([
+      ['id', 'int', false],
+      ['v', 'varchar', true],
+    ]);
+    expect(select.rows).toEqual([
+      [0, 'v0'],
+      [1, 'x'],
+      [2, 'x'],
+    ]);
+    expect(select.rowCounts).toEqual([3]);
+    await conn.close();
+  });
+
+  it.each([
+    ['jconnect', 'set CHAINED on', 'rollback'],
+    ['jtds', 'SET CHAINED ON', 'IF @@TRANCOUNT > 0 ROLLBACK TRAN'],
+  ])('%s/tx', async (client, chainedOn, rollback) => {
+    const { conn } = await replay(`${client}/tx`);
+    await conn.query(chainedOn);
+    expect(conn.inTransaction).toBe(false);
+    // A select of global variables alone touches no table, so even in
+    // chained mode it begins no transaction: DONE(COUNT), no INXACT.
+    const result = await conn.query('select @@trancount as tc, @@tranchained as chained');
+    expect(result.rows).toEqual([{ tc: 0, chained: 1 }]);
+    expect(conn.inTransaction).toBe(false);
+    await conn.query(rollback);
+    expect(conn.inTransaction).toBe(false);
+    await conn.close();
+  });
+
+  it('jconnect/proc: use tempdb updates the database', async () => {
+    const { conn } = await replay('jconnect/proc');
+    expect(conn.database).toBe('master');
+    const result = await conn.query('use tempdb');
+    expect(conn.database).toBe('tempdb');
+    expect(result.messages.map((m) => m.number)).toEqual([5701]);
+    await conn.close();
+  });
+});

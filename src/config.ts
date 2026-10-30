@@ -4,6 +4,7 @@
 
 import { hostname } from 'node:os';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
+import type { RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import type { SocketFactory } from './transport/socket.ts';
 
@@ -17,8 +18,7 @@ export interface SessionOptions {
   readonly ansiNull?: boolean;
   /**
    * SQL to run after the setup batch and `use`, as a request of its own. An
-   * error in it fails the connect. It mustn't return rows yet: the driver
-   * reads result sets from M3 on.
+   * error in it fails the connect; what it returns is dropped.
    */
   readonly init?: string;
 }
@@ -69,6 +69,13 @@ export interface ConnectOptions {
   readonly textSize?: number;
   readonly session?: SessionOptions;
   /**
+   * How `query()` returns rows unless told otherwise: `object` (the
+   * default), keyed by column name, or `array`, the values in column
+   * order. Prefer `array` where columns may share a name
+   * (`select a.id, b.id`): in an object the later one wins.
+   */
+  readonly rowMode?: RowMode;
+  /**
    * Opens the stream to the server instead of a TCP connection to
    * `host:port`, for an SSH tunnel say. It gets `host`, `port` and an
    * `AbortSignal` that fires if the connect times out or is aborted.
@@ -83,6 +90,7 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 /** The largest `set textsize`: 2^31 - 1. */
 export const MAX_TEXT_SIZE = 2_147_483_647;
 const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['auto', 'require', 'disable'];
+const ROW_MODES: readonly RowMode[] = ['object', 'array'];
 
 /**
  * Checks `options` and fills in the defaults. Throws a `TypeError` or
@@ -108,6 +116,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
       `passwordEncryption must be one of ${PASSWORD_ENCRYPTION.join(', ')}, not ${String(passwordEncryption)}`,
     );
   }
+  const rowMode = checkRowMode(options.rowMode ?? 'object');
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
@@ -129,11 +138,20 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     chained: session.chained ?? false,
     ansiNull: session.ansiNull ?? false,
     init: session.init?.trim() ? session.init : undefined,
+    rowMode,
     connectTimeoutMs,
     signal: options.signal,
     socket: options.socket,
     byteOrder: 'le',
   };
+}
+
+/** `value` if it is a {@link RowMode}; throws a `RangeError` otherwise. */
+export function checkRowMode(value: RowMode): RowMode {
+  if (!ROW_MODES.includes(value)) {
+    throw new RangeError(`rowMode must be one of ${ROW_MODES.join(', ')}, not ${String(value)}`);
+  }
+  return value;
 }
 
 function checkInteger(name: string, value: number, min: number, max: number): void {

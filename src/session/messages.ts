@@ -6,6 +6,7 @@ import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { type DoneToken, hasError } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
+import type { QueryResult } from '../result.ts';
 
 /** SQLSTATE meaning "none" (03 §6.1). */
 const NO_SQLSTATE = 'ZZZZZ';
@@ -18,25 +19,31 @@ const NO_SQLSTATE = 'ZZZZZ';
 export function serverMessages(tokens: readonly Token[]): ServerMessage[] {
   const messages: ServerMessage[] = [];
   for (const token of tokens) {
-    if (token.type === 'EED') {
-      if ((token.status & EedStatus.INFO) !== 0) continue;
-    } else if (token.type !== 'ERROR' && token.type !== 'INFO') {
-      continue;
-    }
-    const { number, severity, state, message, server, procedure, line } = token;
-    const sqlState = token.type === 'EED' ? token.sqlState : '';
-    messages.push({
-      number,
-      severity,
-      state,
-      message,
-      ...(server !== '' && { server }),
-      ...(procedure !== '' && { procedure }),
-      line,
-      ...(sqlState !== '' && sqlState !== NO_SQLSTATE && { sqlState }),
-    });
+    const message = serverMessage(token);
+    if (message !== undefined) messages.push(message);
   }
   return messages;
+}
+
+/** The message `token` carries, or `undefined` if it isn't one for the application. */
+export function serverMessage(token: Token): ServerMessage | undefined {
+  if (token.type === 'EED') {
+    if ((token.status & EedStatus.INFO) !== 0) return undefined;
+  } else if (token.type !== 'ERROR' && token.type !== 'INFO') {
+    return undefined;
+  }
+  const { number, severity, state, message, server, procedure, line } = token;
+  const sqlState = token.type === 'EED' ? token.sqlState : '';
+  return {
+    number,
+    severity,
+    state,
+    message,
+    ...(server !== '' && { server }),
+    ...(procedure !== '' && { procedure }),
+    line,
+    ...(sqlState !== '' && sqlState !== NO_SQLSTATE && { sqlState }),
+  };
 }
 
 /** Severity above 10 is an error; 10 and below is information (03 §6.3). */
@@ -51,10 +58,22 @@ export function isErrorMessage(message: ServerMessage): boolean {
  * `ESERVER` (03 §6.3).
  */
 export function responseError(tokens: readonly Token[]): AseError | undefined {
-  const messages = serverMessages(tokens);
-  const error = messages.find(isErrorMessage);
-  if (error !== undefined) return new ServerError(error, { messages });
   const failed = tokens.some((t) => isDone(t) && hasError(t));
+  return requestError(serverMessages(tokens), failed);
+}
+
+/**
+ * {@link responseError} from what a response produced: its `messages`,
+ * whether a DONE was flagged ERROR, and the results to attach to a
+ * `ServerError` as `partial`.
+ */
+export function requestError(
+  messages: readonly ServerMessage[],
+  failed: boolean,
+  partial?: QueryResult<unknown>,
+): AseError | undefined {
+  const error = messages.find(isErrorMessage);
+  if (error !== undefined) return new ServerError(error, { messages, partial });
   return failed
     ? new AseError('ESERVER', 'the server reported an error without a message')
     : undefined;

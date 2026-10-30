@@ -26,6 +26,7 @@ describe('resolveConfig', () => {
       chained: false,
       ansiNull: false,
       init: undefined,
+      rowMode: 'object',
       connectTimeoutMs: 15_000,
       signal: undefined,
       socket: undefined,
@@ -49,6 +50,7 @@ describe('resolveConfig', () => {
       connectTimeoutMs: 0,
       textSize: 65536,
       session: { quotedIdentifier: false, chained: true, ansiNull: true, init: 'set rowcount 5' },
+      rowMode: 'array',
       signal,
     });
     expect(config).toMatchObject({
@@ -66,6 +68,7 @@ describe('resolveConfig', () => {
       chained: true,
       ansiNull: true,
       init: 'set rowcount 5',
+      rowMode: 'array',
       signal,
     });
   });
@@ -87,6 +90,11 @@ describe('resolveConfig', () => {
       'an unknown password encryption',
       { passwordEncryption: 'yes' as never },
       /passwordEncryption must be one of auto, require, disable, not yes/,
+    ],
+    [
+      'an unknown row mode',
+      { rowMode: 'map' as never },
+      /rowMode must be one of object, array, not map/,
     ],
     ['a socket hook that is no function', { socket: 'tunnel' as never }, /socket must be/],
   ])('refuses %s', (_, options, message) => {

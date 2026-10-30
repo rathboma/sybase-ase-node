@@ -19,7 +19,7 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((s) => s.close()));
 });
 
-/** A session for running SQL, which the public API can't do yet (M3.3). */
+/** A session, whose `runSql` gives the raw tokens (wire datatypes and all). */
 async function session(): Promise<Session> {
   const s = await openSession(resolveConfig({ host, port, user, password, database }));
   open.push(s);

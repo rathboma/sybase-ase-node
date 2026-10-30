@@ -26,7 +26,7 @@ async function connected(options: ConnectOptions): Promise<Connection> {
   return conn;
 }
 
-/** A session for running SQL, which the public API can't do yet. */
+/** A session, whose `runSql` gives the raw tokens. */
 async function session(options: ConnectOptions): Promise<Session> {
   const s = await openSession(resolveConfig(options));
   open.push(s);

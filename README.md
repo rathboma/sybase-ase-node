@@ -7,7 +7,9 @@ speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
 bridge and no ODBC/FreeTDS.
 
 > **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
-> by default), sets the session up and `close()` logs out; queries arrive in M3. Nothing
+> by default) and sets the session up, `conn.query(sql)` runs a batch and
+> returns its result sets, row counts and messages, and `close()` logs
+> out. Parameters, streaming and cancel come in later milestones. Nothing
 > is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why

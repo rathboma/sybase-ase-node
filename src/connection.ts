@@ -1,11 +1,11 @@
 // The public connection (docs/research/ecosystem.md §4.3): `connect()` and
-// the `Connection` it resolves with. A thin face over the session; queries
-// arrive in M3.
+// the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
-import { type ConnectOptions, resolveConfig } from './config.ts';
-import { AseError, isAseError } from './errors.ts';
+import { type ConnectOptions, checkRowMode, resolveConfig } from './config.ts';
+import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
+import type { QueryOptions, QueryResult, Row } from './result.ts';
 import { openSession, type ServerInfo, type Session } from './session/session.ts';
 
 export interface ConnectionEvents {
@@ -16,6 +16,12 @@ export interface ConnectionEvents {
    * (`EPROTOCOL`).
    */
   close: [error?: AseError];
+  /**
+   * A message from a request the driver made on its own (the logout, say),
+   * which no caller would see otherwise. A query's messages are in its
+   * result instead.
+   */
+  message: [message: ServerMessage];
 }
 
 export type ConnectionState = 'ready' | 'busy' | 'closing' | 'closed';
@@ -41,6 +47,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     super();
     this.session = session;
     session.onClose = (error) => this.emit('close', error);
+    session.onMessage = (message) => this.emit('message', message);
   }
 
   get state(): ConnectionState {
@@ -62,6 +69,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return this.session.database;
   }
 
+  /**
+   * A transaction was open when the last request ended (`begin tran`
+   * without its `commit`, or chained mode after the first statement).
+   */
+  get inTransaction(): boolean {
+    return this.session.inTransaction;
+  }
+
   /** The session charset's ASE name: `utf8` unless the server refused it. */
   get charset(): string {
     return this.session.charset;
@@ -78,6 +93,34 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   get serverCapabilities(): Capabilities {
     return this.session.serverCapabilities;
+  }
+
+  /**
+   * Runs `sql`, any number of statements, once the requests before it have
+   * finished (one at a time per connection), and resolves with every
+   * result set, row count and message.
+   *
+   * When the server reports an error (severity above 10), rejects with a
+   * `ServerError` once the whole response is in, so the connection stays
+   * usable. Its `messages` holds every message, and `partial` what the
+   * batch returned: the result sets before the error, and after it when
+   * the batch went on (`raiserror` doesn't stop it, a missing table does).
+   * Rejects with `ECLOSED` if the connection closes first.
+   *
+   * Parameters arrive in a later version: `params` must be left out.
+   */
+  query<R = Row>(sql: string, params?: undefined, options?: QueryOptions): Promise<QueryResult<R>> {
+    if (typeof sql !== 'string') return Promise.reject(new TypeError('sql must be a string'));
+    if (params !== undefined) {
+      return Promise.reject(new TypeError('query parameters are not supported yet'));
+    }
+    let rowMode: QueryOptions['rowMode'];
+    try {
+      rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.session.query<R>(sql, rowMode);
   }
 
   /**
