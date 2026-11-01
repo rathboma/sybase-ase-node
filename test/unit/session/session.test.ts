@@ -4,7 +4,7 @@
 
 import { constants, generateKeyPairSync, privateDecrypt } from 'node:crypto';
 import type { Duplex } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { resolveConfig } from '../../../src/config.ts';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import type { ByteOrder } from '../../../src/protocol/bytes/byte-reader.ts';
@@ -773,6 +773,27 @@ describe('a logged-in session', () => {
     expect(session.state).toBe('closed');
     expect(server.stream.destroyed).toBe(true);
   });
+
+  it('close() settles when the server never answers the LOGOUT', async () => {
+    // A link that died silently (a VPN that dropped, a laptop that slept):
+    // the LOGOUT goes out and nothing comes back, not even a FIN. close()
+    // promises to destroy the connection when the logout fails, so it must
+    // not wait forever: app shutdown, `await using` and pool drains do.
+    const server = new FakeServer(
+      script('le', undefined, (message) =>
+        message.payload[0] === TokenCode.LOGOUT ? null : undefined,
+      ),
+    );
+    const session = await open(server);
+    onTestFinished(() => session.destroy());
+    const outcome = await Promise.race([
+      session.close().then(() => 'closed'),
+      new Promise((resolve) => setTimeout(resolve, 5000, 'close() still pending after 5 s')),
+    ]);
+    expect(outcome).toBe('closed');
+    expect(session.state).toBe('closed');
+    expect(server.stream.destroyed).toBe(true);
+  }, 10_000);
 
   it('close() resolves when the server hangs up before the DONE', async () => {
     const server = new FakeServer(
