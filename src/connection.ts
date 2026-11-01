@@ -82,8 +82,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
   /**
    * Logs out once the requests in flight have finished, and closes the
-   * connection. Never rejects: if the logout fails the connection is
-   * destroyed instead.
+   * connection. Never rejects: if the logout fails, or the server doesn't
+   * answer it within 2 s, the connection is destroyed instead.
    */
   close(): Promise<void> {
     return this.session.close();

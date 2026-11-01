@@ -86,6 +86,13 @@ export interface SqlResponse {
   readonly messages: readonly ServerMessage[];
 }
 
+/**
+ * How long `close()` waits for the server to answer the logout. A link that
+ * died silently never does; the server ends the session on the disconnect
+ * anyway, rolling back what was open, so nothing is lost by not waiting.
+ */
+const LOGOUT_TIMEOUT_MS = 2000;
+
 /** How long `close()` waits for the server to close the connection after the logout's DONE. */
 const LOGOUT_GRACE_MS = 1000;
 
@@ -345,7 +352,8 @@ export class Session {
   /**
    * Logs out once the requests before have finished (01 §9): LOGOUT, the
    * server's DONE, then the server closes the connection. Never rejects:
-   * if the logout fails the connection is destroyed instead.
+   * if the logout fails, or the server doesn't answer it within 2 s, the
+   * connection is destroyed instead.
    */
   close(): Promise<void> {
     this.closing ??= this.serialize(() => this.logout());
@@ -366,13 +374,19 @@ export class Session {
     if (this.currentState === 'closed') return;
     this.currentState = 'closing';
     let timer: NodeJS.Timeout | undefined;
-    try {
-      await this.exchange(PacketType.NORMAL, encodeLogout());
-      this.transport.end();
-      const grace = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, LOGOUT_GRACE_MS);
+    const after = (ms: number): Promise<'late'> =>
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, ms, 'late');
       });
-      await Promise.race([this.closed.promise, grace]);
+    try {
+      const answer = this.exchange(PacketType.NORMAL, encodeLogout());
+      // Left waiting when the server is silent: the destroy below rejects it.
+      answer.catch(noop);
+      if ((await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)])) !== 'late') {
+        clearTimeout(timer);
+        this.transport.end();
+        await Promise.race([this.closed.promise, after(LOGOUT_GRACE_MS)]);
+      }
     } catch {
       // The connection is going away whatever went wrong.
     } finally {
