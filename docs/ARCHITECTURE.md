@@ -170,7 +170,7 @@ messages). Rules:
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for long names, + `PARAMFMT` + `PARAMS` |
 | `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
 | `cancel()` | attention packet (type 0x06), then drain to `DONE` with `DONE_ATTN` |
-| `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE`, then socket end |
+| `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE` (2 s at most), then socket end |
 
 Why language + params by default: both jConnect and jTDS first try a dynamic
 prepare and fall back to language + params whenever the `?` sits somewhere

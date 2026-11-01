@@ -2,8 +2,10 @@
 // session setup, refusals, and the logout ending the server's session.
 // Rows can't be read until M3, so the checks read `print` output.
 
-import { createServer } from 'node:net';
-import { afterEach, expect, it } from 'vitest';
+import { once } from 'node:events';
+import { createConnection, createServer } from 'node:net';
+import { Duplex } from 'node:stream';
+import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { type ConnectOptions, resolveConfig } from '../../src/config.ts';
 import { type Connection, connect } from '../../src/connection.ts';
 import { AseError, ServerError } from '../../src/errors.ts';
@@ -164,5 +166,45 @@ describeIntegration('connect(), live', () => {
     // The server just closes the connection: no message comes first.
     expect(await closed).toMatchObject({ code: 'ECLOSED' });
     expect(victim.state).toBe('closed');
+  });
+
+  it('close() settles when the network goes silent', async () => {
+    // A TCP connection to the server through the socket hook, which stops
+    // passing bytes either way when `cut`, without closing anything: what a
+    // dropped VPN or a sleeping laptop looks like to the client.
+    let cut = false;
+    const socket = async (): Promise<Duplex> => {
+      const tcp = createConnection({ host, port });
+      await once(tcp, 'connect');
+      const link = new Duplex({
+        read() {},
+        write(chunk, _encoding, callback) {
+          if (!cut) tcp.write(chunk);
+          callback();
+        },
+        final(callback) {
+          if (!cut) tcp.end();
+          callback();
+        },
+        destroy(error, callback) {
+          tcp.destroy();
+          callback(error);
+        },
+      });
+      tcp.on('data', (chunk) => cut || link.push(chunk));
+      tcp.on('end', () => cut || link.push(null));
+      tcp.on('error', (error) => link.destroy(error));
+      return link;
+    };
+    // Not in `open`: afterEach's close() would wait on it too.
+    const conn = await connect({ ...AS_TEST_USER, socket });
+    onTestFinished(() => conn.destroy());
+    cut = true;
+    const outcome = await Promise.race([
+      conn.close().then(() => 'closed'),
+      new Promise((resolve) => setTimeout(resolve, 10_000, 'close() still pending after 10 s')),
+    ]);
+    expect(outcome).toBe('closed');
+    expect(conn.state).toBe('closed');
   });
 });

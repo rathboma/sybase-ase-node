@@ -29,6 +29,7 @@ import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import { hasMore, inTransaction } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
+import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
@@ -89,8 +90,21 @@ export interface SqlResponse {
   readonly messages: readonly ServerMessage[];
 }
 
+/**
+ * How long `close()` waits for the server to answer the logout. A link that
+ * died silently never does; the server ends the session on the disconnect
+ * anyway, rolling back what was open, so nothing is lost by not waiting.
+ */
+const LOGOUT_TIMEOUT_MS = 2000;
+
 /** How long `close()` waits for the server to close the connection after the logout's DONE. */
 const LOGOUT_GRACE_MS = 1000;
+
+/**
+ * SQL that may change the session charset without a correct ENVCHANGE
+ * (02 §5.1): after it, the session asks the server what the charset is.
+ */
+const CHAR_CONVERT = /\bchar_convert\b/i;
 
 /**
  * Opens a session: the stream, the login with the password encrypted
@@ -210,6 +224,17 @@ export class Session {
   private currentDatabase = '';
   private transactionOpen = false;
   private currentCharset: Charset = DEFAULT_CHARSET;
+  /** The login is done: a CHARSET ENVCHANGE from now on is a `set char_convert`. */
+  private loggedIn = false;
+  /**
+   * The server's own charset, which text is in while conversion is off:
+   * the old value of the login's CHARSET ENVCHANGE (02 §5.1).
+   */
+  private serverCharset: string | undefined;
+  /** The charset converted to before `set char_convert off`, which `on` goes back to. */
+  private convertedCharset: string | undefined;
+  /** A CHARSET ENVCHANGE came in the response being read, after login. */
+  private charsetChanged = false;
   private currentPacketSize = DEFAULT_PACKET_SIZE;
   /** From an ENVCHANGE, to apply once its message has been read (01 §3). */
   private newPacketSize: number | undefined;
@@ -298,6 +323,7 @@ export class Session {
     this.sessionSpid = spid;
     this.granted = capabilities;
     this.adoptPacketSize();
+    this.loggedIn = true;
     return 'done';
   }
 
@@ -343,16 +369,22 @@ export class Session {
    * Resolves with the whole response, or rejects with the error it stands
    * for (a `ServerError` for an error-severity message) once all of it has
    * been read, so the session stays usable.
+   *
+   * After SQL that mentions `char_convert`, or a response that changed the
+   * charset, it asks the server which charset the session is in: ASE's
+   * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
    */
   runSql(sql: string): Promise<SqlResponse> {
-    return this.request(async (payload) => {
+    return this.request(sql, async (payload) => {
       const tokens = await this.exchange(PacketType.NORMAL, payload);
-      const messages = serverMessages(tokens);
-      for (const message of messages) this.onMessage?.(message);
-      const error = responseError(tokens);
-      if (error !== undefined) throw error;
-      return { tokens, messages };
-    }, sql);
+      return () => {
+        const messages = serverMessages(tokens);
+        for (const message of messages) this.onMessage?.(message);
+        const error = responseError(tokens);
+        if (error !== undefined) throw error;
+        return { tokens, messages };
+      };
+    });
   }
 
   /**
@@ -360,39 +392,79 @@ export class Session {
    * resolves with its results. Rejects only once the whole response has
    * been read, so the session stays usable: with a `ServerError` carrying
    * the results as `partial` when the server reported an error
-   * (03 §5.7, D12).
+   * (03 §5.7, D12). Follows `set char_convert` as {@link runSql} does.
    */
   query<R>(sql: string, rowMode: RowMode = this.config.rowMode): Promise<QueryResult<R>> {
-    return this.request(async (payload) => {
+    return this.request(sql, async (payload) => {
       const builder = new ResponseBuilder(rowMode);
       await this.send(PacketType.NORMAL, payload, (token) => builder.push(token));
-      const error = builder.error();
-      if (error !== undefined) throw error;
-      return builder.result<R>();
-    }, sql);
+      return () => {
+        const error = builder.error();
+        if (error !== undefined) throw error;
+        return builder.result<R>();
+      };
+    });
   }
 
   /**
-   * Runs `run` with `sql` encoded as a LANGUAGE request once the requests
-   * before have finished (Rule 2), the session busy meanwhile.
+   * Runs `sql` as a LANGUAGE request once the requests before have
+   * finished (Rule 2), the session busy meanwhile. `read` sends the
+   * payload, reads the response, and returns how to settle the request.
+   * Before settling, after SQL that mentions `char_convert` or a response
+   * that changed the charset, asks the server which charset the session is
+   * in (02 §5.1).
    */
-  private request<T>(run: (payload: Uint8Array) => Promise<T>, sql: string): Promise<T> {
+  private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
     return this.serialize(async () => {
-      const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
       const busy = this.currentState === 'ready';
       if (busy) this.currentState = 'busy';
       try {
-        return await run(payload);
+        const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+        const settle = await read(payload);
+        if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
+        return settle();
       } finally {
         if (busy && this.currentState === 'busy') this.currentState = 'ready';
       }
     });
   }
 
+  /** Sends `sql` as a LANGUAGE request, in the session charset, and resolves with the response. */
+  private language(sql: string): Promise<Token[]> {
+    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+    return this.exchange(PacketType.NORMAL, payload);
+  }
+
+  /**
+   * Switches to the charset the server says the session is in,
+   * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). NULL
+   * means no conversion, so the server's own charset. One the driver
+   * can't convert closes the session with `ECHARSET`, as its ENVCHANGE
+   * would: nothing after could be read right.
+   */
+  private async syncCharset(): Promise<void> {
+    this.charsetChanged = false;
+    const tokens = await this.language('select @@client_csname');
+    const row = tokens.find((t): t is RowToken => t.type === 'ROW');
+    if (row === undefined) {
+      throw new AseError('EPROTOCOL', 'the server sent no row for select @@client_csname');
+    }
+    const [value] = row.values;
+    const name = typeof value === 'string' ? value.trim() : this.serverCharset;
+    if (name === undefined || name === this.currentCharset.name) return;
+    try {
+      this.useCharset(name);
+    } catch (error) {
+      this.destroy(error as AseError);
+      throw error;
+    }
+  }
+
   /**
    * Logs out once the requests before have finished (01 §9): LOGOUT, the
    * server's DONE, then the server closes the connection. Never rejects:
-   * if the logout fails the connection is destroyed instead.
+   * if the logout fails, or the server doesn't answer it within 2 s, the
+   * connection is destroyed instead.
    */
   close(): Promise<void> {
     this.closing ??= this.serialize(() => this.logout());
@@ -413,14 +485,21 @@ export class Session {
     if (this.currentState === 'closed') return;
     this.currentState = 'closing';
     let timer: NodeJS.Timeout | undefined;
-    try {
-      const tokens = await this.exchange(PacketType.NORMAL, encodeLogout());
-      for (const message of serverMessages(tokens)) this.onMessage?.(message);
-      this.transport.end();
-      const grace = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, LOGOUT_GRACE_MS);
+    const after = (ms: number): Promise<'late'> =>
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, ms, 'late');
       });
-      await Promise.race([this.closed.promise, grace]);
+    try {
+      const answer = this.exchange(PacketType.NORMAL, encodeLogout());
+      // Left waiting when the server is silent: the destroy below rejects it.
+      answer.catch(noop);
+      const tokens = await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)]);
+      if (tokens !== 'late') {
+        clearTimeout(timer);
+        for (const message of serverMessages(tokens)) this.onMessage?.(message);
+        this.transport.end();
+        await Promise.race([this.closed.promise, after(LOGOUT_GRACE_MS)]);
+      }
     } catch {
       // The connection is going away whatever went wrong.
     } finally {
@@ -496,18 +575,7 @@ export class Session {
       if (kind === EnvChangeType.DATABASE) {
         this.currentDatabase = newValue;
       } else if (kind === EnvChangeType.CHARSET) {
-        // No new value: the server refused the charset asked for and doesn't
-        // convert, so text is in its own, the old value (01 §6.3).
-        const name = newValue || oldValue;
-        const charset = charsetFor(name);
-        if (charset === undefined) {
-          throw new AseError(
-            'ECHARSET',
-            `the session charset is ${name}, which the driver can't convert yet`,
-          );
-        }
-        this.currentCharset = charset;
-        this.parser.context.decodeText = charset.decode;
+        this.useCharset(this.charsetAfter(newValue, oldValue));
       } else if (kind === EnvChangeType.PACKET_SIZE) {
         const size = Number(newValue);
         if (!(/^\d+$/.test(newValue) && size > HEADER_LENGTH && size <= MAX_PACKET_LENGTH)) {
@@ -516,6 +584,44 @@ export class Session {
         this.newPacketSize = size;
       }
     }
+  }
+
+  /**
+   * The charset text is in after a CHARSET ENVCHANGE (02 §5.1). An empty
+   * new value means no conversion: text is in the server's own charset.
+   * At login that is the old value: `iso_1 → utf8`, or `iso_1 → ""` when
+   * the server refuses utf8 (01 §6.3). After login, `set char_convert`
+   * sends them, and the old value is the previous client charset; ASE also
+   * names the server charset when `on` turns conversion back on, though it
+   * converts to the charset before `off` again (LIVE). So a change after
+   * login is a best guess for the rest of its response, and the request
+   * then asks the server ({@link syncCharset}).
+   */
+  private charsetAfter(newValue: string, oldValue: string): string {
+    if (!this.loggedIn) {
+      this.serverCharset = oldValue || newValue || undefined;
+      return newValue || oldValue;
+    }
+    this.charsetChanged = true;
+    if (newValue === '') {
+      this.convertedCharset = this.currentCharset.name;
+      return this.serverCharset ?? oldValue;
+    }
+    if (oldValue === '' && this.convertedCharset !== undefined) return this.convertedCharset;
+    return newValue;
+  }
+
+  /** Reads and writes text in the charset with this ASE name from now on. */
+  private useCharset(name: string): void {
+    const charset = charsetFor(name);
+    if (charset === undefined) {
+      throw new AseError(
+        'ECHARSET',
+        `the session charset is ${name}, which the driver can't convert yet`,
+      );
+    }
+    this.currentCharset = charset;
+    this.parser.context.decodeText = charset.decode;
   }
 
   /** From here on, send and accept packets of the size the server last set (01 §3). */
