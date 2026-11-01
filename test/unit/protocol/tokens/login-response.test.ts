@@ -106,8 +106,12 @@ describe('login responses in the captures', () => {
       'ase157/jconnect-encrypted-password.jsonl',
       'isql/browse.jsonl',
       'isql/compute.jsonl',
+      'isql/dml.jsonl',
       'isql/encrypted-password.jsonl',
+      'isql/error.jsonl',
+      'isql/multi.jsonl',
       'isql/select1.jsonl',
+      'isql/tx.jsonl',
       'jconnect/encrypted-password.jsonl',
     ]);
     for (const { file, values } of keys) {

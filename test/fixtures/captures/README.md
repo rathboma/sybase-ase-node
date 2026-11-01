@@ -26,6 +26,13 @@ param + return status), `tx` (autocommit off → chained mode), `cancel`
 select), `meta` (DatabaseMetaData calls), `encrypted-password` (RSA password
 encryption login).
 
+isql has `select1`, `multi`, `error`, `dml`, `tx` and `encrypted-password`,
+the same SQL as isql batches (each ends in the newline before its `go`;
+`dml` inserts literals, as isql can't prepare; `tx` is `set chained on`,
+the select, `rollback`, `set chained off`). Its sessions are narrow
+(ROWFMT). Regenerate some with `tools/capture-reference.sh isql multi error
+dml tx`; with no scenarios the script re-records every one, `select1` too.
+
 One-off captures, made with `tools/capture-sql.sh` against ASE 16.0 SP03
 (regenerate with the same command, adding `-o <file>`):
 

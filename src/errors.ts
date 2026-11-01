@@ -2,6 +2,8 @@
 // flat: a `code` to switch on, the server's fields on `ServerError`, and the
 // underlying error, if any, as `cause`.
 
+import type { QueryResult } from './result.ts';
+
 /**
  * What went wrong, as a stable string to switch on:
  *
@@ -78,7 +80,9 @@ export class AseError extends Error {
 /**
  * An error reported by the server (severity above 10), with its fields.
  * `messages` holds everything the request produced, warnings and prints
- * included, not just this error.
+ * included, not just this error. A query that fails this way rejects only
+ * once the server has sent all of its response, so the connection stays
+ * usable; what it returned is in `partial`.
  */
 export class ServerError extends AseError {
   readonly number: number;
@@ -89,6 +93,12 @@ export class ServerError extends AseError {
   readonly server: string | undefined;
   readonly sqlState: string | undefined;
   readonly messages: readonly ServerMessage[];
+  /**
+   * For a query: the results it returned all the same, from the
+   * statements before the error and, when the batch went on after it,
+   * those after. `messages` and `partial.messages` are the same.
+   */
+  readonly partial: QueryResult<unknown> | undefined;
 
   /**
    * `error` is the message this error stands for. `code` is `ESERVER`,
@@ -96,7 +106,11 @@ export class ServerError extends AseError {
    */
   constructor(
     error: ServerMessage,
-    options?: ErrorOptions & { code?: AseErrorCode; messages?: readonly ServerMessage[] },
+    options?: ErrorOptions & {
+      code?: AseErrorCode;
+      messages?: readonly ServerMessage[];
+      partial?: QueryResult<unknown> | undefined;
+    },
   ) {
     super(options?.code ?? 'ESERVER', error.message, options);
     this.number = error.number;
@@ -107,6 +121,7 @@ export class ServerError extends AseError {
     this.server = error.server;
     this.sqlState = error.sqlState;
     this.messages = options?.messages ?? [error];
+    this.partial = options?.partial;
   }
 }
 

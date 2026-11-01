@@ -2,10 +2,11 @@
 // ServerMessage, and the rules for telling errors from information
 // (docs/protocol/03 §6).
 
-import { AseError, ServerError, type ServerMessage } from '../errors.ts';
+import { ServerError, type ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { type DoneToken, hasError } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
+import type { QueryResult } from '../result.ts';
 
 /** SQLSTATE meaning "none" (03 §6.1). */
 const NO_SQLSTATE = 'ZZZZZ';
@@ -18,25 +19,31 @@ const NO_SQLSTATE = 'ZZZZZ';
 export function serverMessages(tokens: readonly Token[]): ServerMessage[] {
   const messages: ServerMessage[] = [];
   for (const token of tokens) {
-    if (token.type === 'EED') {
-      if ((token.status & EedStatus.INFO) !== 0) continue;
-    } else if (token.type !== 'ERROR' && token.type !== 'INFO') {
-      continue;
-    }
-    const { number, severity, state, message, server, procedure, line } = token;
-    const sqlState = token.type === 'EED' ? token.sqlState : '';
-    messages.push({
-      number,
-      severity,
-      state,
-      message,
-      ...(server !== '' && { server }),
-      ...(procedure !== '' && { procedure }),
-      line,
-      ...(sqlState !== '' && sqlState !== NO_SQLSTATE && { sqlState }),
-    });
+    const message = serverMessage(token);
+    if (message !== undefined) messages.push(message);
   }
   return messages;
+}
+
+/** The message `token` carries, or `undefined` if it isn't one for the application. */
+export function serverMessage(token: Token): ServerMessage | undefined {
+  if (token.type === 'EED') {
+    if ((token.status & EedStatus.INFO) !== 0) return undefined;
+  } else if (token.type !== 'ERROR' && token.type !== 'INFO') {
+    return undefined;
+  }
+  const { number, severity, state, message, server, procedure, line } = token;
+  const sqlState = token.type === 'EED' ? token.sqlState : '';
+  return {
+    number,
+    severity,
+    state,
+    message,
+    ...(server !== '' && { server }),
+    ...(procedure !== '' && { procedure }),
+    line,
+    ...(sqlState !== '' && sqlState !== NO_SQLSTATE && { sqlState }),
+  };
 }
 
 /** Severity above 10 is an error; 10 and below is information (03 §6.3). */
@@ -45,19 +52,39 @@ export function isErrorMessage(message: ServerMessage): boolean {
 }
 
 /**
- * The error a response stands for, or `undefined` if it succeeded: the
- * first error-severity message, with every message of the response
- * attached; or, for a DONE flagged ERROR with no such message, a bare
- * `ESERVER` (03 §6.3).
+ * The error a response stands for, or `undefined` if it succeeded (03
+ * §6.3): see {@link requestError}.
  */
-export function responseError(tokens: readonly Token[]): AseError | undefined {
-  const messages = serverMessages(tokens);
-  const error = messages.find(isErrorMessage);
-  if (error !== undefined) return new ServerError(error, { messages });
+export function responseError(tokens: readonly Token[]): ServerError | undefined {
   const failed = tokens.some((t) => isDone(t) && hasError(t));
-  return failed
-    ? new AseError('ESERVER', 'the server reported an error without a message')
-    : undefined;
+  return requestError(serverMessages(tokens), failed);
+}
+
+/** Stands in for the message of a failed statement the server said nothing about. */
+const NO_MESSAGE: ServerMessage = {
+  number: 0,
+  severity: 0,
+  state: 0,
+  message: 'the server reported an error without a message',
+  line: 0,
+};
+
+/**
+ * The error a response stands for, from what it produced: its `messages`,
+ * whether a DONE was flagged ERROR, and the results to attach as
+ * `partial`. `undefined` if it succeeded. The error stands for the first
+ * error-severity message; when a statement failed with informational
+ * messages only (3621 "Command has been aborted" is class 10), for the
+ * last of them, or for none. Every message is attached either way.
+ */
+export function requestError(
+  messages: readonly ServerMessage[],
+  failed: boolean,
+  partial?: QueryResult<unknown>,
+): ServerError | undefined {
+  const error =
+    messages.find(isErrorMessage) ?? (failed ? (messages.at(-1) ?? NO_MESSAGE) : undefined);
+  return error === undefined ? undefined : new ServerError(error, { messages, partial });
 }
 
 /** DONE, DONEPROC or DONEINPROC. */

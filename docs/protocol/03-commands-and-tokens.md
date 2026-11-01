@@ -935,7 +935,9 @@ without cursors.
   `begin tran` … `commit tran` / `rollback tran` for explicit transactions. Chained mode
   (`set chained on`, or OPTIONCMD 25): the first DML **or select** implicitly begins a
   transaction (LIVE L15: `select` returned `DONE(INXACT|COUNT)`, `@@trancount = 1`); it lasts
-  until `commit`/`rollback`.
+  until `commit`/`rollback`. A select that reads no table begins none: `select @@trancount,
+  @@tranchained` right after `set chained on` returns `0, 1` with `DONE(COUNT)`, no INXACT
+  (fixtures `jconnect/tx`, `jtds/tx`).
 * `set chained` is refused inside a transaction (226, LIVE L15). DDL inside a transaction is
   restricted per database option (`create table` in tempdb inside `begin tran` → 2762, LIVE L2).
   Batch-aborting errors roll the transaction back (LIVE L2).

@@ -286,20 +286,27 @@ Tasks:
       module per family in `src/types/{integer,float,money,datetime,numeric,decimal}.ts`,
       wired into `readValue` in `src/types/values.ts`; defaults per 02 §4,
       type options are M4.2)
-- [ ] Session response assembly: result sets; row counts **only** from DONE
+- [x] Session response assembly: result sets; row counts **only** from DONE
       tokens with `DONE_COUNT` (the count is garbage otherwise); messages
       (info vs error by severity, 03 §6.3); `RETURNSTATUS`; end of request =
       EOM consumed with a final `DONE` **or** `DONEPROC` without `MORE`
       (never assume which, 03 §5.6); `ENVCHANGE` database tracking;
       `inTransaction` from `DONE_INXACT` (TranState values per 03 §5.5)
-- [ ] Request queue: one request at a time, FIFO; requests issued during
-      login wait for it
-- [ ] Public API v0 (shapes from ecosystem.md §4.3): `connect(options)`,
+      (M3.3: `ResponseBuilder` in `src/session/response.ts`, fed token by
+      token as packets arrive; D27)
+- [x] Request queue: one request at a time, FIFO; requests issued during
+      login wait for it (the session's `serialize()`, since M2.4)
+- [x] Public API v0 (shapes from ecosystem.md §4.3): `connect(options)`,
       `conn.query(sql)` → `QueryResult` (`resultSets`, `rows`, `rowCounts`,
       `messages`, `returnStatus`), `rowMode: 'object' | 'array'`,
       `ColumnMetadata`, `conn.on('message')`, `conn.close()`/`destroy()`.
       Server error → reject with `ServerError` (all fields, messages, partial
-      results) only after draining to the final DONE.
+      results) only after draining to the final DONE. (M3.3: types in
+      `src/result.ts`, `ServerError.partial`, `conn.inTransaction`;
+      replay tests in `test/unit/query.test.ts` over every client's
+      `select1`/`multi`/`error`/`dml`/`tx`, isql's recorded for it by
+      `tools/capture-reference.sh isql`; live ones in
+      `test/integration/query.test.ts`)
 - [ ] Debug hook (`config.debug`) emitting packet/token/state events, and a
       helper that writes capture-proxy-compatible JSONL
 - [ ] Delete `spike/` once its scenarios are covered by tests
@@ -312,7 +319,21 @@ Acceptance:
   multi-statement batch with `print` and `raiserror` (severity 10 and 16)
   between selects; `use` updates `conn.database`; a 10k-row select; error in
   the middle of a batch (results before it are kept on the error); `''`
-  comes back as `' '` (documented ASE behaviour).
+  comes back as `' '` (documented ASE behaviour). `raiserror` is always
+  severity 16 in ASE (LIVE, 03 §6.3), so severity 10 comes from `print`.
+
+Known gaps after M3.3, each for a later milestone:
+- A `ServerMessage` leaves out the EED's `tranState`, and its extra data
+  (the index, table and column of a 2601 or 233) is dropped: M5, which
+  decodes PARAMS for output parameters anyway.
+- When the server drops the connection mid-response (a fatal error, severity
+  20 and up), the request rejects with `ECLOSED` and the messages read so
+  far are lost: M6.
+- `'message'` fires only for the driver's own requests after connect (the
+  logout, which ASE answers without one); the setup batch's and `init`'s
+  messages go nowhere: M6 (`execute()` message events) or M8 (session
+  state requests).
+- COMPUTE rows (ALTROW) are decoded but left out of `QueryResult`: M4.
 
 ---
 
@@ -639,3 +660,4 @@ Record answers in the decision log when resolved.
 | D24 | The password goes out in the client charset (utf8), plaintext or encrypted, cut to 30 bytes; Latin-1 only for a charset the driver has no codec for | ASE stores a password in the server charset and doesn't convert it at login (LIVE): a non-ASCII password logs in from a utf8 client to the utf8 15.7 server, and from no utf8 client to the iso_1 16.0 server, SAP's isql `-Jutf8` included; isql `-Jiso_1` gets in there. So sending the client charset's bytes is what SAP's clients do, and an iso_1 server needs the client charset option of M4.3 | 01 §7.1 |
 | D25 | Values are framed and decoded in two steps: `readValue` finds every datatype's value (length classes of 02 §2.1-2.2, text pointers, BLOB chunks and locators), then a per-datatype decoder makes the JS value; a datatype without one gives the raw data bytes. ROWFMT/ROWFMT2 set `ctx.rowFormat` and clear the COMPUTE formats; ALTFMT adds to `ctx.altFormats` by compute id. `ColumnMetadata.type` comes from the usertype when it is a system type, else from the datatype (and its length for the "N" types); like jConnect, alias types name their base type (sysname → varchar, nchar → char, timestamp → varbinary), and `userType` tells them apart. Catalog, schema, table and base column appear only for a column of a table | a ROW can never desync, so the decoders of M3.2/M4.1 plug in one type at a time; the usertype survives capability downgrades (bigint as NUMN, date as DATETIMN), the wire type doesn't; jConnect's `getColumnTypeName` is what JDBC tools show (LIVE) | 02 §2.2-2.4, 03 §1.4, §5.1-5.3 |
 | D26 | The session charset follows `set char_convert`. The login's CHARSET ENVCHANGE gives the server charset (its old value). After login an ENVCHANGE is a best guess for the rest of its response: an empty new value means the server charset, and `"" → x` (conversion back on) means the charset before `off`. After any SQL that mentions `char_convert`, or a response with a CHARSET ENVCHANGE, the session reads `select @@client_csname` and uses that. A charset the driver can't convert closes the session with `ECHARSET` | ASE 16 sends `utf8 → ""` for `off`, `"" → iso_1` for `on` though it converts to utf8 again, and nothing at all for `set char_convert utf8` after `off`; `@@client_csname` matched the bytes on the wire in every case (LIVE). `set char_convert off` is the usual advice for error 2402, so users run it | 02 §5.1 |
+| D27 | `query()` results: a result set per ROWFMT/ROWFMT2, hidden columns dropped from `columns` and rows (`ColumnMetadata.index` keeps the row-format position); `rowCounts` from every DONE, DONEPROC or DONEINPROC with `DONE_COUNT`, so statements inside a procedure count too; `returnStatus` is the last RETURNSTATUS; COMPUTE rows, ORDERBY, CONTROL, browse-mode tokens and an EED's extra-data PARAMFMT/PARAMS stay out of the result for now. Object rows are plain objects, the later of two same-named columns winning (`__proto__` is defined as a property). The request fails on an error-severity message or `DONE_ERROR`, after EOM, as a `ServerError` with every message and `partial` (the whole `QueryResult`); it stands for the first error-severity message, or for a `DONE_ERROR` with informational messages only (3621 "Command has been aborted" is class 10) the last message, or a stand-in when there is none. `inTransaction` is the last DONE's `DONE_INXACT`. `'message'` carries the messages of requests the driver makes on its own after connect (the logout); a query's are in its result | GUIs keep what a failing batch returned (raiserror doesn't stop it, LIVE); a hidden column was never asked for; a DML `exec` reports its counts only through DONEINPROC; `inTransaction` from INXACT, not TranState (03 §5.5) | 03 §5.4-5.7, §6.3, ecosystem.md §4.3 |

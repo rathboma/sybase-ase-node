@@ -26,16 +26,18 @@ import type { Packet } from '../protocol/packet-reader.ts';
 import { encodeLanguage } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
-import { hasMore } from '../protocol/tokens/done.ts';
+import { hasMore, inTransaction } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
+import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
+import { ResponseBuilder } from './response.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
 export interface SessionConfig {
@@ -55,6 +57,7 @@ export interface SessionConfig {
   readonly chained: boolean;
   readonly ansiNull: boolean;
   readonly init: string | undefined;
+  readonly rowMode: RowMode;
   /** 0 for none. */
   readonly connectTimeoutMs: number;
   readonly signal: AbortSignal | undefined;
@@ -183,9 +186,12 @@ export async function openSession(config: SessionConfig): Promise<Session> {
  */
 export type LoginResult = 'done' | 'retryInClear';
 
+/** The request in flight: where its tokens go, and how it ends. */
 interface PendingResponse {
-  readonly tokens: Token[];
-  readonly resolve: (tokens: Token[]) => void;
+  readonly onToken: (token: Token) => void;
+  /** The last token so far, which must end the response (03 §5.6). */
+  last: Token | undefined;
+  readonly resolve: () => void;
   readonly reject: (error: AseError) => void;
 }
 
@@ -196,6 +202,12 @@ export class Session {
    * reason.
    */
   onClose: ((error: AseError | undefined) => void) | undefined;
+  /**
+   * Hears the messages of the requests the driver makes on its own once
+   * connected (the logout, and the session-state requests of later
+   * milestones), which no caller sees otherwise.
+   */
+  onMessage: ((message: ServerMessage) => void) | undefined;
 
   private readonly config: SessionConfig;
   private readonly transport: Transport;
@@ -210,6 +222,7 @@ export class Session {
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
   private currentDatabase = '';
+  private transactionOpen = false;
   private currentCharset: Charset = DEFAULT_CHARSET;
   /** The login is done: a CHARSET ENVCHANGE from now on is a `set char_convert`. */
   private loggedIn = false;
@@ -256,6 +269,11 @@ export class Session {
   /** The current database, as the server last reported it (ENVCHANGE). */
   get database(): string {
     return this.currentDatabase;
+  }
+
+  /** A transaction was open at the end of the last response (`DONE_INXACT`, 03 §5.5). */
+  get inTransaction(): boolean {
+    return this.transactionOpen;
   }
 
   /** The session charset's ASE name: `utf8` unless the server refused it. */
@@ -357,15 +375,54 @@ export class Session {
    * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
    */
   runSql(sql: string): Promise<SqlResponse> {
+    return this.request(sql, async (payload) => {
+      const tokens = await this.exchange(PacketType.NORMAL, payload);
+      return () => {
+        const messages = serverMessages(tokens);
+        for (const message of messages) this.onMessage?.(message);
+        const error = responseError(tokens);
+        if (error !== undefined) throw error;
+        return { tokens, messages };
+      };
+    });
+  }
+
+  /**
+   * Runs `sql` as one LANGUAGE request, after any request before it, and
+   * resolves with its results. Rejects only once the whole response has
+   * been read, so the session stays usable: with a `ServerError` carrying
+   * the results as `partial` when the server reported an error
+   * (03 §5.7, D12). Follows `set char_convert` as {@link runSql} does.
+   */
+  query<R>(sql: string, rowMode: RowMode = this.config.rowMode): Promise<QueryResult<R>> {
+    return this.request(sql, async (payload) => {
+      const builder = new ResponseBuilder(rowMode);
+      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token));
+      return () => {
+        const error = builder.error();
+        if (error !== undefined) throw error;
+        return builder.result<R>();
+      };
+    });
+  }
+
+  /**
+   * Runs `sql` as a LANGUAGE request once the requests before have
+   * finished (Rule 2), the session busy meanwhile. `read` sends the
+   * payload, reads the response, and returns how to settle the request.
+   * Before settling, after SQL that mentions `char_convert` or a response
+   * that changed the charset, asks the server which charset the session is
+   * in (02 §5.1).
+   */
+  private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
       if (busy) this.currentState = 'busy';
       try {
-        const tokens = await this.language(sql);
+        const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+        const settle = await read(payload);
         if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
-        const error = responseError(tokens);
-        if (error !== undefined) throw error;
-        return { tokens, messages: serverMessages(tokens) };
+        return settle();
       } finally {
         if (busy && this.currentState === 'busy') this.currentState = 'ready';
       }
@@ -436,8 +493,10 @@ export class Session {
       const answer = this.exchange(PacketType.NORMAL, encodeLogout());
       // Left waiting when the server is silent: the destroy below rejects it.
       answer.catch(noop);
-      if ((await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)])) !== 'late') {
+      const tokens = await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)]);
+      if (tokens !== 'late') {
         clearTimeout(timer);
+        for (const message of serverMessages(tokens)) this.onMessage?.(message);
         this.transport.end();
         await Promise.race([this.closed.promise, after(LOGOUT_GRACE_MS)]);
       }
@@ -450,12 +509,22 @@ export class Session {
   }
 
   /** Sends one message and resolves with the tokens of the response, up to EOM. */
-  private exchange(type: number, payload: Uint8Array): Promise<Token[]> {
+  private async exchange(type: number, payload: Uint8Array): Promise<Token[]> {
+    const tokens: Token[] = [];
+    await this.send(type, payload, (token) => tokens.push(token));
+    return tokens;
+  }
+
+  /**
+   * Sends one message and hands each token of the response to `onToken`
+   * as it arrives. Resolves once the response has been read, up to EOM.
+   */
+  private send(type: number, payload: Uint8Array, onToken: (token: Token) => void): Promise<void> {
     if (this.currentState === 'closed') {
       return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
     }
     return new Promise((resolve, reject) => {
-      this.pending = { tokens: [], resolve, reject };
+      this.pending = { onToken, last: undefined, resolve, reject };
       this.transport.send(type, payload);
     });
   }
@@ -479,13 +548,14 @@ export class Session {
     parser.push(packet.payload);
     for (let token = parser.next(); token !== undefined; token = parser.next()) {
       if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
-      pending.tokens.push(token);
+      pending.last = token;
+      pending.onToken(token);
     }
     if (!packet.eom) return;
 
     parser.endMessage();
     // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
-    const last = pending.tokens.at(-1);
+    const last = pending.last;
     if (
       !(last !== undefined && (last.type === 'DONE' || last.type === 'DONEPROC') && !hasMore(last))
     ) {
@@ -493,9 +563,10 @@ export class Session {
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
     }
     this.pending = undefined;
+    this.transactionOpen = inTransaction(last);
     // During login the size changes only once the whole login response is in.
     if (this.currentState !== 'loggingIn') this.adoptPacketSize();
-    pending.resolve(pending.tokens);
+    pending.resolve();
   }
 
   /** Database, charset and packet size changes (03 §7.1); other kinds are ignored. */

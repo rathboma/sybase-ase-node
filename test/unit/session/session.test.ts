@@ -922,6 +922,19 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     session.destroy();
   });
 
+  it('query() follows it too, before it resolves', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.query('set char_convert off');
+    expect(session.charset).toBe('iso_1');
+    // No ENVCHANGE for this one: only @@client_csname tells.
+    await session.query('set char_convert utf8');
+    expect(server.requests().at(-1)?.toString()).toBe('select @@client_csname');
+    expect(session.charset).toBe('utf8');
+    expect((await session.query('select name', 'array')).rows).toEqual([['café']]);
+    session.destroy();
+  });
+
   it('asks nothing after SQL that leaves the charset alone', async () => {
     const server = new CharsetServer();
     const session = await openSession(config(server));

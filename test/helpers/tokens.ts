@@ -184,3 +184,57 @@ export function keyOfferBytes(
     }),
   ]);
 }
+
+/** A result column for {@link rowFmt2Bytes}: an `int` or a `varchar`, nullable or not. */
+export interface ResultColumn {
+  name: string;
+  type: 'int' | 'varchar';
+  nullable?: boolean;
+  /** ROWFMT2 status bits besides NULLALLOWED (`ColumnStatus`). */
+  status?: number;
+  table?: string;
+}
+
+/**
+ * ROWFMT2 for `columns`, as ASE 16 describes literals: INT4 (usertype 7)
+ * or INTN when nullable, VARCHAR (usertype 2) of length 255.
+ */
+export function rowFmt2Bytes(order: ByteOrder, columns: readonly ResultColumn[]): Buffer {
+  return tokenBytes(order, TokenCode.ROWFMT2, (w) => {
+    w.u16(columns.length);
+    for (const { name, type, nullable = false, status = 0, table = '' } of columns) {
+      for (const text of [name, '', '', table, '']) text8(w, text);
+      w.u32(status | (nullable ? 0x20 : 0));
+      if (type === 'int') w.i32(7).u8(nullable ? 0x26 : 0x38);
+      else w.i32(2).u8(0x27);
+      if (type === 'varchar' || nullable) w.u8(type === 'int' ? 4 : 255);
+      text8(w, '');
+    }
+  });
+}
+
+/** A ROW for the columns of {@link rowFmt2Bytes}; `null` for NULL. */
+export function rowBytes(
+  order: ByteOrder,
+  columns: readonly ResultColumn[],
+  values: readonly (number | string | null)[],
+): Buffer {
+  return tokenBytes(order, TokenCode.ROW, (w) => {
+    columns.forEach(({ type, nullable = false }, i) => {
+      const value = values[i] ?? null;
+      if (type === 'int') {
+        if (nullable) w.u8(value === null ? 0 : 4);
+        if (value !== null) w.i32(Number(value));
+      } else if (value === null) {
+        w.u8(0);
+      } else {
+        text8(w, String(value));
+      }
+    });
+  });
+}
+
+/** RETURNSTATUS `value`. */
+export function returnStatusBytes(order: ByteOrder, value: number): Buffer {
+  return tokenBytes(order, TokenCode.RETURNSTATUS, (w) => w.i32(value));
+}
