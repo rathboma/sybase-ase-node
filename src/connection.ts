@@ -62,7 +62,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return this.session.database;
   }
 
-  /** The session charset's ASE name: `utf8` unless the server refused it. */
+  /**
+   * The session charset's ASE name: `utf8` unless the server refused it
+   * or `set char_convert` changed it.
+   */
   get charset(): string {
     return this.session.charset;
   }
@@ -82,8 +85,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
   /**
    * Logs out once the requests in flight have finished, and closes the
-   * connection. Never rejects: if the logout fails the connection is
-   * destroyed instead.
+   * connection. Never rejects: if the logout fails, or the server doesn't
+   * answer it within 2 s, the connection is destroyed instead.
    */
   close(): Promise<void> {
     return this.session.close();

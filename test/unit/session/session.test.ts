@@ -4,7 +4,7 @@
 
 import { constants, generateKeyPairSync, privateDecrypt } from 'node:crypto';
 import type { Duplex } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { resolveConfig } from '../../../src/config.ts';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import type { ByteOrder } from '../../../src/protocol/bytes/byte-reader.ts';
@@ -17,6 +17,7 @@ import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../../src/protocol/tokens/loginack.ts';
 import { MsgId } from '../../../src/protocol/tokens/msg.ts';
 import { openSession, type Session, type SessionConfig } from '../../../src/session/session.ts';
+import { DataType } from '../../../src/types/datatypes.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import {
   type Chunking,
@@ -33,6 +34,8 @@ import {
   keyOfferBytes,
   loginAckBytes,
   parseMessage,
+  text8,
+  tokenBytes,
 } from '../../helpers/tokens.ts';
 
 function config(server: FakeServer, overrides: Partial<SessionConfig> = {}): SessionConfig {
@@ -774,6 +777,27 @@ describe('a logged-in session', () => {
     expect(server.stream.destroyed).toBe(true);
   });
 
+  it('close() settles when the server never answers the LOGOUT', async () => {
+    // A link that died silently (a VPN that dropped, a laptop that slept):
+    // the LOGOUT goes out and nothing comes back, not even a FIN. close()
+    // promises to destroy the connection when the logout fails, so it must
+    // not wait forever: app shutdown, `await using` and pool drains do.
+    const server = new FakeServer(
+      script('le', undefined, (message) =>
+        message.payload[0] === TokenCode.LOGOUT ? null : undefined,
+      ),
+    );
+    const session = await open(server);
+    onTestFinished(() => session.destroy());
+    const outcome = await Promise.race([
+      session.close().then(() => 'closed'),
+      new Promise((resolve) => setTimeout(resolve, 5000, 'close() still pending after 5 s')),
+    ]);
+    expect(outcome).toBe('closed');
+    expect(session.state).toBe('closed');
+    expect(server.stream.destroyed).toBe(true);
+  }, 10_000);
+
   it('close() resolves when the server hangs up before the DONE', async () => {
     const server = new FakeServer(
       script('le', undefined, (message) =>
@@ -800,5 +824,116 @@ describe('a logged-in session', () => {
     expect(heard).toBe(reason);
     expect(server.stream.destroyed).toBe(true);
     await session.close();
+  });
+});
+
+describe('the session charset after set char_convert (02 §5.1)', () => {
+  /**
+   * A server on iso_1 that converts to utf8 until `set char_convert`
+   * changes it, sending the ENVCHANGEs ASE 16 sends (LIVE): `utf8 → ""`
+   * for `off`, `"" → iso_1` for `on` (though it converts to utf8 again),
+   * and none for `set char_convert <charset>`. `@@client_csname` tells the
+   * truth.
+   */
+  class CharsetServer extends FakeServer {
+    actual = 'utf8';
+
+    constructor() {
+      super(
+        script('le', undefined, (message) => {
+          if (message.type === PacketType.LOGIN || message.payload[0] !== TokenCode.LANGUAGE) {
+            return undefined;
+          }
+          const sql = message.payload.subarray(6).toString('latin1');
+          const tokens: Buffer[] = [];
+          for (const statement of sql.split('\n')) {
+            if (statement === 'set char_convert off') {
+              this.actual = 'iso_1';
+              tokens.push(envChangeBytes('le', EnvChangeType.CHARSET, '', 'utf8'));
+            } else if (statement === 'set char_convert on') {
+              this.actual = 'utf8';
+              tokens.push(envChangeBytes('le', EnvChangeType.CHARSET, 'iso_1', ''));
+            } else if (statement.startsWith('set char_convert ')) {
+              this.actual = statement.slice('set char_convert '.length);
+            } else if (statement === 'select @@client_csname') {
+              tokens.push(...textResult(Buffer.from(this.actual, 'latin1')));
+            } else if (statement === 'select name') {
+              const encoding = this.actual === 'utf8' ? 'utf8' : 'latin1';
+              tokens.push(...textResult(Buffer.from('café', encoding)));
+            } else {
+              return undefined;
+            }
+            tokens.push(doneBytes('le', DoneStatus.MORE));
+          }
+          return { packets: serverMessage([...tokens, doneBytes('le')]) };
+        }),
+      );
+    }
+
+    /** The SQL of every request after the login and setup, as the server received it. */
+    requests(): Buffer[] {
+      return this.received.slice(2).map((m) => m.payload.subarray(6));
+    }
+  }
+
+  /** ROWFMT with one LONGCHAR column, and a ROW with `value`. */
+  function textResult(value: Buffer): Buffer[] {
+    return [
+      tokenBytes('le', TokenCode.ROWFMT, (w) => {
+        text8(w.u16(1), 'v').u8(0).i32(2).u8(DataType.LONGCHAR).u32(255);
+        text8(w, '');
+      }),
+      tokenBytes('le', TokenCode.ROW, (w) => w.u32(value.length).bytes(value)),
+    ];
+  }
+
+  async function rows(session: Session, sql: string): Promise<unknown[]> {
+    const { tokens } = await session.runSql(sql);
+    return tokens.flatMap((t) => (t.type === 'ROW' ? [t.values] : []));
+  }
+
+  it('off: reads and writes the server charset, from the login ENVCHANGE', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    expect(await rows(session, 'set char_convert off\nselect name')).toEqual([['café']]);
+    expect(session.charset).toBe('iso_1');
+    await session.runSql("select 'é'");
+    expect(server.requests().at(-1)).toEqual(Buffer.from("select 'é'", 'latin1'));
+    session.destroy();
+  });
+
+  it('on again: back to the charset before off, whatever the ENVCHANGE names', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql('set char_convert off');
+    expect(await rows(session, 'set char_convert on\nselect name')).toEqual([['café']]);
+    expect(session.charset).toBe('utf8');
+    session.destroy();
+  });
+
+  it('a change with no ENVCHANGE: asks the server for @@client_csname', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql('set char_convert off');
+    await session.runSql('set char_convert utf8');
+    expect(server.requests().at(-1)?.toString()).toBe('select @@client_csname');
+    expect(session.charset).toBe('utf8');
+    expect(await rows(session, 'select name')).toEqual([['café']]);
+    session.destroy();
+  });
+
+  it('asks nothing after SQL that leaves the charset alone', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql('select name');
+    expect(server.requests().map(String)).toEqual(['select name']);
+    session.destroy();
+  });
+
+  it("a charset the driver can't convert closes the session with ECHARSET", async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    expect((await rejection(session.runSql('set char_convert cp850'))).code).toBe('ECHARSET');
+    expect(session.state).toBe('closed');
   });
 });
