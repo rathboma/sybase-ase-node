@@ -639,7 +639,20 @@ Expose the raw metadata on every column: TDS token, usertype, maxlen, precision,
    - `set char_convert utf8` switched the session to UTF-8 output **without sending any ENVCHANGE**.
    - `set char_convert off` sent ENVCHANGE `utf8 → ""` (raw server bytes follow).
    - `set char_convert on` sent ENVCHANGE `"" → iso_1`, **but the data that followed was still UTF-8** and `@@client_csname` said `utf8`.
-   - So ENVCHANGE can be missing or wrong after `set char_convert`. The driver should either refuse that statement, or re-query `select @@client_csname` after any batch that contains it and after any CHARSET ENVCHANGE. The OPTIONCMD route (`TDS_OPT_CHARSET` = 10, spec Table 54) is untested; **VERIFY LIVE** whether it emits a correct ENVCHANGE.
+   - After login, an ENVCHANGE's old value is the previous client charset, not the server's: `off` says `utf8 → ""`, and the data that follows is in the server charset.
+   - More transitions (LIVE, ASE 16.0 iso_1 server, utf8 login). In every one `@@client_csname` matched what crossed the wire:
+
+     | Statement | ENVCHANGE | Session charset after |
+     |---|---|---|
+     | `set char_convert off` | `utf8 → ""` | iso_1 (none) |
+     | `set char_convert on` after `off` | `"" → iso_1` | **utf8** |
+     | `set char_convert utf8` after `off` | none, no EED | utf8 |
+     | `set char_convert iso_1` | `utf8 → ""` | iso_1 |
+     | `set char_convert on` after `iso_1` | none | iso_1 |
+     | `set char_convert utf8` while on utf8 | `utf8 → utf8` | utf8 |
+     | `set char_convert off` while off | none | iso_1 |
+
+   - So ENVCHANGE can be missing or wrong after `set char_convert`. The driver re-queries `select @@client_csname` after any batch that mentions `char_convert` and after any CHARSET ENVCHANGE, and uses the ENVCHANGE only for the rest of its own response (`Session.runSql`, D26). The OPTIONCMD route (`TDS_OPT_CHARSET` = 10, spec Table 54) is untested; **VERIFY LIVE** whether it emits a correct ENVCHANGE.
 5. **The server's own charset:** read it with:
 
    ```sql
@@ -717,7 +730,7 @@ Facts behind the table:
 4. **Parameters:** encode strings in the session charset. Decide per value whether the **server** charset can represent it; if not, send UTF-16 (§5.3). Learn the server charset once per connection with the catalog query in §5.1, run lazily on the first non-ASCII parameter.
 5. **Keep binary-safe paths raw:** never decode BINARY/VARBINARY/LONGBINARY (non-34/35)/IMAGE/timestamp, and never re-encode SQL text that is already a Buffer.
 6. **Warnings:** surface EED 2403 (lossy output) as a warning event and EED 2402 as an error.
-7. **Refuse or re-sync on `set char_convert`** (§5.1 item 4).
+7. **Re-sync on `set char_convert`** (§5.1 item 4): read `@@client_csname` after it.
 
 ---
 

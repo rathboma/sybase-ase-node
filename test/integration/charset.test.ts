@@ -69,4 +69,21 @@ describeIntegration('set char_convert', () => {
     expect(await rows(s, 'select name from #names')).toEqual([['café']]);
     expect(await rows(s, `select count(*) from #names where name = 'café'`)).toEqual([[1]]);
   });
+
+  it('off, then a charset by name: followed though no ENVCHANGE says so', async () => {
+    const s = await session();
+    await withCafe(s);
+    await s.runSql('set char_convert off');
+    // ASE converts to utf8 again but sends no ENVCHANGE and no message.
+    await s.runSql('set char_convert utf8');
+    expect(s.charset).toBe('utf8');
+    expect(await rows(s, 'select name from #names')).toEqual([['café']]);
+    expect(await rows(s, `select count(*) from #names where name = 'café'`)).toEqual([[1]]);
+  });
+
+  it('off in the same batch as a select: its rows read right too', async () => {
+    const s = await session();
+    await withCafe(s);
+    expect(await rows(s, 'set char_convert off select name from #names')).toEqual([['café']]);
+  });
 });
