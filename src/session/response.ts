@@ -2,9 +2,9 @@
 // (docs/protocol/03 §5.4-5.7, §6.3). Fed token by token as the packets
 // arrive, so a response is never held as tokens and rows at once.
 
-import type { AseError, ServerMessage } from '../errors.ts';
+import type { ServerError, ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
-import { hasError, inTransaction, rowCount } from '../protocol/tokens/done.ts';
+import { hasError, rowCount } from '../protocol/tokens/done.ts';
 import { ColumnStatus } from '../protocol/tokens/rowfmt.ts';
 import type { QueryResult, ResultSet, Row, RowMode } from '../result.ts';
 import { columnMetadata } from '../types/column-metadata.ts';
@@ -27,18 +27,9 @@ export class ResponseBuilder {
   private returnStatus: number | undefined;
   private current: Current | undefined;
   private failed = false;
-  private open = false;
 
   constructor(rowMode: RowMode) {
     this.rowMode = rowMode;
-  }
-
-  /**
-   * Whether a transaction was open after the last DONE so far: after the
-   * final one, after the request (03 §5.5, §11.4).
-   */
-  get inTransaction(): boolean {
-    return this.open;
   }
 
   push(token: Token): void {
@@ -69,7 +60,6 @@ export class ResponseBuilder {
         const count = rowCount(token);
         if (count !== undefined) this.rowCounts.push(count);
         if (hasError(token)) this.failed = true;
-        this.open = inTransaction(token);
         break;
       }
       case 'RETURNSTATUS':
@@ -101,7 +91,7 @@ export class ResponseBuilder {
    * The error the response stands for, with the results attached, or
    * `undefined` when it succeeded (03 §5.7, §6.3).
    */
-  error(): AseError | undefined {
+  error(): ServerError | undefined {
     return requestError(this.messages, this.failed, this.result());
   }
 

@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { type ConnectOptions, checkRowMode, resolveConfig } from './config.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
-import type { QueryOptions, QueryResult, Row } from './result.ts';
+import type { QueryResult, RequestOptions, Row } from './result.ts';
 import { openSession, type ServerInfo, type Session } from './session/session.ts';
 
 export interface ConnectionEvents {
@@ -70,8 +70,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
-   * A transaction was open when the last request ended (`begin tran`
-   * without its `commit`, or chained mode after the first statement).
+   * A transaction was open when the last request ended: a `begin tran`
+   * without its `commit`, or in chained mode a statement that reads or
+   * changes a table (a `set`, a `print` or a select of variables begins
+   * none).
    */
   get inTransaction(): boolean {
     return this.session.inTransaction;
@@ -100,21 +102,43 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * finished (one at a time per connection), and resolves with every
    * result set, row count and message.
    *
-   * When the server reports an error (severity above 10), rejects with a
-   * `ServerError` once the whole response is in, so the connection stays
-   * usable. Its `messages` holds every message, and `partial` what the
-   * batch returned: the result sets before the error, and after it when
-   * the batch went on (`raiserror` doesn't stop it, a missing table does).
-   * Rejects with `ECLOSED` if the connection closes first.
+   * Rows are objects unless `options.rowMode` (or the connection's
+   * `rowMode`) is `array`. With `rowMode: 'array'` in `options` the rows
+   * are typed `unknown[]`; set on the connection, name the type:
+   * `query<unknown[]>(sql)`.
    *
-   * Parameters arrive in a later version: `params` must be left out.
+   * When the server reports an error (severity above 10), or that a
+   * statement failed, rejects with a `ServerError` once the whole response
+   * is in, so the connection stays usable. Its `messages` holds every
+   * message, and `partial` what the batch returned: the result sets before
+   * the error, and after it when the batch went on (`raiserror` doesn't
+   * stop it, a missing table does).
+   *
+   * Otherwise rejects with an `AseError`: `ECHARSET` when `sql` can't be
+   * sent in the session charset (before anything is sent), or what closed
+   * the connection first: `ECLOSED`, `ESOCKET`, or `EPROTOCOL` for a
+   * response that isn't valid TDS. A `TypeError` or `RangeError` for
+   * arguments that can't be right.
+   *
+   * Parameters arrive in a later version: `params` must be left out or
+   * empty.
    */
-  query<R = Row>(sql: string, params?: undefined, options?: QueryOptions): Promise<QueryResult<R>> {
+  query<R = unknown[]>(
+    sql: string,
+    params: readonly [] | undefined,
+    options: RequestOptions & { readonly rowMode: 'array' },
+  ): Promise<QueryResult<R>>;
+  query<R = Row>(
+    sql: string,
+    params?: readonly [],
+    options?: RequestOptions,
+  ): Promise<QueryResult<R>>;
+  query<R>(sql: string, params?: readonly [], options?: RequestOptions): Promise<QueryResult<R>> {
     if (typeof sql !== 'string') return Promise.reject(new TypeError('sql must be a string'));
-    if (params !== undefined) {
+    if (params !== undefined && !(Array.isArray(params) && params.length === 0)) {
       return Promise.reject(new TypeError('query parameters are not supported yet'));
     }
-    let rowMode: QueryOptions['rowMode'];
+    let rowMode: RequestOptions['rowMode'];
     try {
       rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
     } catch (error) {

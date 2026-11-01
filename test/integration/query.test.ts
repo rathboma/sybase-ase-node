@@ -161,6 +161,31 @@ describeIntegration('query()', () => {
     ]);
   });
 
+  it('exec: the rows, every count inside, the return status, a final DONEPROC', async () => {
+    const conn = await connection();
+    const name = `q_exec_${process.pid}`;
+    // The procedure refers to #pq, so it must exist first.
+    await conn.query(
+      'create table #pq (x int) insert into #pq values (1) insert into #pq values (2)',
+    );
+    await conn.query(
+      `create procedure ${name} @n int as begin declare @v int select @v = @n select @n as n, @v as v update #pq set x = x + 1 return @n + 1 end`,
+    );
+    try {
+      const result = await conn.query(`exec ${name} 5`);
+      expect(result.rows).toEqual([{ n: 5, v: 5 }]);
+      // The assignment, the select, the update, and the return.
+      expect(result.rowCounts).toEqual([1, 1, 2, 1]);
+      expect(result.returnStatus).toBe(6);
+      await conn.query('begin tran');
+      expect((await conn.query(`exec ${name} 6`)).returnStatus).toBe(7);
+      expect(conn.inTransaction).toBe(true);
+      await conn.query('rollback tran');
+    } finally {
+      await conn.query(`drop procedure ${name}`);
+    }
+  });
+
   it('queries issued together run one after another', async () => {
     const conn = await connection();
     const results = await Promise.all(

@@ -19,7 +19,7 @@ export type Row = Record<string, unknown>;
 export type RowMode = 'object' | 'array';
 
 /** Options for one request. */
-export interface QueryOptions {
+export interface RequestOptions {
   /** Default: the connection's `rowMode`, `object` unless set. */
   readonly rowMode?: RowMode;
 }
@@ -40,10 +40,12 @@ export interface QueryResult<R = Row> {
   /** The first result set's rows, or none. */
   readonly rows: R[];
   /**
-   * The rows each statement returned or changed, for the statements the
-   * server reported a count for (DML and `select`, statements inside a
-   * procedure included), in order. Not one per statement: `set nocount
-   * on`, DDL and `print` give none.
+   * A count for each statement the server reported one for, in order,
+   * statements inside procedures included: the rows changed by DML, the
+   * rows a `select` returned (its COMPUTE rows too, which `resultSets`
+   * leaves out) or assigned (`select @v = ...`), and inside a procedure
+   * statements such as `return`. Not one per statement: DDL, `set`,
+   * `print` and everything under `set nocount on` give none.
    */
   readonly rowCounts: number[];
   /** Every message, in order: `print`, warnings and errors. */

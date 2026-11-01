@@ -2,7 +2,7 @@
 // streams in the shapes ASE sends, through ResponseBuilder.
 
 import { describe, expect, it } from 'vitest';
-import { AseError, ServerError } from '../../../src/errors.ts';
+import { ServerError } from '../../../src/errors.ts';
 import { DoneStatus, TranState } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
@@ -20,7 +20,7 @@ import {
   tokenBytes,
 } from '../../helpers/tokens.ts';
 
-const { MORE, COUNT, ERROR, INXACT, EVENT } = DoneStatus;
+const { MORE, COUNT, ERROR, EVENT } = DoneStatus;
 
 function build(tokens: readonly Buffer[], rowMode: RowMode = 'object'): ResponseBuilder {
   const builder = new ResponseBuilder(rowMode);
@@ -158,16 +158,6 @@ describe('ResponseBuilder', () => {
     expect(result.returnStatus).toBe(7);
   });
 
-  it('tracks DONE_INXACT up to the last DONE', () => {
-    const begun = build([doneBytes('le', INXACT, 0, { tranState: TranState.IN_PROGRESS })]);
-    expect(begun.inTransaction).toBe(true);
-    const committed = build([
-      doneBytes('le', MORE | INXACT, 0, { tranState: TranState.IN_PROGRESS }),
-      doneBytes('le', 0, 0),
-    ]);
-    expect(committed.inTransaction).toBe(false);
-  });
-
   it('an error-severity message fails the request, with every message and the partial results', () => {
     const builder = build([
       ...select(A, [[1]]),
@@ -199,14 +189,30 @@ describe('ResponseBuilder', () => {
     expect(error.partial?.resultSets.map((s) => s.rows)).toEqual([[{ a: 1 }], []]);
   });
 
-  it('DONE_ERROR without an error-severity message fails with a bare ESERVER', () => {
+  it('DONE_ERROR with informational messages only: a ServerError for the last, with everything', () => {
     const error = build([
+      ...select(A, [[1]]),
+      eedBytes('le', { number: 0, severity: 10, message: 'before', sqlState: '' }),
+      doneBytes('le', MORE),
       eedBytes('le', { number: 3621, severity: 10, message: 'Command has been aborted.' }),
       doneBytes('le', ERROR),
     ]).error();
-    expect(error).toBeInstanceOf(AseError);
-    expect(error).not.toBeInstanceOf(ServerError);
-    expect(error?.code).toBe('ESERVER');
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ESERVER', number: 3621, severity: 10 });
+    expect(error?.messages.map((m) => m.number)).toEqual([0, 3621]);
+    expect(error?.partial?.resultSets.map((s) => s.rows)).toEqual([[{ a: 1 }]]);
+  });
+
+  it('DONE_ERROR without any message: a ServerError saying so, no messages', () => {
+    const error = build([...select(A, [[1]]), doneBytes('le', ERROR)]).error();
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({
+      code: 'ESERVER',
+      number: 0,
+      message: 'the server reported an error without a message',
+      messages: [],
+    });
+    expect(error?.partial?.rows).toEqual([{ a: 1 }]);
   });
 
   it("leaves an EED's extra data out of the result (03 §6.1)", () => {

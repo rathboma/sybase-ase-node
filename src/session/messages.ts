@@ -2,7 +2,7 @@
 // ServerMessage, and the rules for telling errors from information
 // (docs/protocol/03 §6).
 
-import { AseError, ServerError, type ServerMessage } from '../errors.ts';
+import { ServerError, type ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { type DoneToken, hasError } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
@@ -52,31 +52,39 @@ export function isErrorMessage(message: ServerMessage): boolean {
 }
 
 /**
- * The error a response stands for, or `undefined` if it succeeded: the
- * first error-severity message, with every message of the response
- * attached; or, for a DONE flagged ERROR with no such message, a bare
- * `ESERVER` (03 §6.3).
+ * The error a response stands for, or `undefined` if it succeeded (03
+ * §6.3): see {@link requestError}.
  */
-export function responseError(tokens: readonly Token[]): AseError | undefined {
+export function responseError(tokens: readonly Token[]): ServerError | undefined {
   const failed = tokens.some((t) => isDone(t) && hasError(t));
   return requestError(serverMessages(tokens), failed);
 }
 
+/** Stands in for the message of a failed statement the server said nothing about. */
+const NO_MESSAGE: ServerMessage = {
+  number: 0,
+  severity: 0,
+  state: 0,
+  message: 'the server reported an error without a message',
+  line: 0,
+};
+
 /**
- * {@link responseError} from what a response produced: its `messages`,
- * whether a DONE was flagged ERROR, and the results to attach to a
- * `ServerError` as `partial`.
+ * The error a response stands for, from what it produced: its `messages`,
+ * whether a DONE was flagged ERROR, and the results to attach as
+ * `partial`. `undefined` if it succeeded. The error stands for the first
+ * error-severity message; when a statement failed with informational
+ * messages only (3621 "Command has been aborted" is class 10), for the
+ * last of them, or for none. Every message is attached either way.
  */
 export function requestError(
   messages: readonly ServerMessage[],
   failed: boolean,
   partial?: QueryResult<unknown>,
-): AseError | undefined {
-  const error = messages.find(isErrorMessage);
-  if (error !== undefined) return new ServerError(error, { messages, partial });
-  return failed
-    ? new AseError('ESERVER', 'the server reported an error without a message')
-    : undefined;
+): ServerError | undefined {
+  const error =
+    messages.find(isErrorMessage) ?? (failed ? (messages.at(-1) ?? NO_MESSAGE) : undefined);
+  return error === undefined ? undefined : new ServerError(error, { messages, partial });
 }
 
 /** DONE, DONEPROC or DONEINPROC. */
