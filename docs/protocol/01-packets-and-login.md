@@ -2,7 +2,7 @@
 
 Scope: the transport layer of a pure TypeScript driver for SAP/Sybase ASE. This covers packet framing, packet-size negotiation, the login record, the `TDS_CAPABILITY` exchange, the server's login response, password encryption, TLS, logout and attention (cancel). Data types and the general token grammar are covered in other documents. Only the tokens needed at login are described here.
 
-Status: most statements below were **checked against a live ASE 16.0 SP03 PL02** (`DB_TEST`, iso_1, 2k pages, default network packet size 2048, max 4096) using `spike/login-spike.mjs` and throwaway experiments. Any claim that was not checked live is marked **VERIFY LIVE**.
+Status: most statements below were **checked against a live ASE 16.0 SP03 PL02** (`DB_TEST`, iso_1, 2k pages, default network packet size 2048, max 4096) using the due-diligence spike (a dependency-free Node client, retired in M3.4 once the driver covered it) and throwaway experiments. Any claim that was not checked live is marked **VERIFY LIVE**.
 
 ## How to read the citations
 
@@ -14,9 +14,9 @@ Status: most statements below were **checked against a live ASE 16.0 SP03 PL02**
 | `FreeTDS/…:N` | `/home/user/refs/FreeTDS_freetds` (GPL/LGPL). Used **for facts only**; no code was taken from it |
 | `spec p.N` | *TDS 5.0 Functional Specification v3.8* (Sybase, Jan 2006, unofficial copy from ondoc.logand.com). Page numbers are the printed ones |
 | `LIVE` | Observed on the live server with the spike or with experiments on 2026-10-12 |
-| `CT-Lib capture` | `spike/captures/ctlib-isql16.txt`: SAP Open Client 16.0 `isql`, recorded through a logging proxy (plaintext login, then `-X` encrypted) |
+| `CT-Lib capture` | `test/fixtures/captures/isql/ctlib-plaintext-login.jsonl` (connection 1) and `ctlib-encrypted-login.jsonl` (connection 2): SAP Open Client 16.0 `isql`, recorded through a logging proxy (plaintext login, then `-X` encrypted) |
 | `jConnect capture` | jConnect 16 (jconn4) login, recorded by a parallel agent through its proxy (`scratchpad/captures/jconnect.jsonl`). Its decoded bytes are summarised in the appendix |
-| `golden capture` | `spike/captures/login-select1.txt`: the spike's plaintext login, `select`, and logout, byte for byte |
+| `golden capture` | `test/fixtures/captures/node-spike/login-select1.jsonl`: the spike's plaintext login, `select`, and logout, byte for byte |
 
 ---
 
@@ -87,7 +87,7 @@ Values come from spec p.265-266 (Table 51) and match `SAP_go-dblib/tds/packetHea
 | 0x11 | `TDS_BUF_MIGRATE` | | Connection migration (spec p.68). Not needed |
 | 0x18-0x1C | `TDS_BUF_CMDSEQ_*` | | SQL Anywhere only. go-dblib numbers these differently (see §12) |
 
-**The type can change inside a single server message. LIVE:** during the password negotiation, the server's message arrived as one packet of type **0x04** without EOM, followed by a continuation of type **0x0F** with EOM (`spike/captures/login-encrypt3.txt` packets #3-#4; CT-Lib capture, connection 2). Ordinary responses were 0x04 throughout. The reader should therefore accept 0x04 and 0x0F interchangeably and delimit messages only by EOM. In the other direction, **LIVE:** ASE also accepted a client message whose continuation packet had a different type from its first packet.
+**The type can change inside a single server message. LIVE:** during the password negotiation, the server's message arrived as one packet of type **0x04** without EOM, followed by a continuation of type **0x0F** with EOM (`node-spike/login-encrypt3.jsonl`, the server's first two packets; CT-Lib capture, connection 2). Ordinary responses were 0x04 throughout. The reader should therefore accept 0x04 and 0x0F interchangeably and delimit messages only by EOM. In the other direction, **LIVE:** ASE also accepted a client message whose continuation packet had a different type from its first packet.
 
 ### 2.2 Status bits
 
@@ -157,7 +157,7 @@ The spec's stated limits ("minimum 256, maximum 9999", p.246) are out of date. O
 
 Each string field is a fixed-size zero-padded array followed by a 1-byte "used length", for example `lhostname[30]` then `lhostnlen`. Values longer than the array are truncated (go-dblib refuses them instead: `SAP_go-dblib/tds/helper.go:12-29`). The structure is defined on spec p.235-236, and the field meanings on spec p.237-247.
 
-The "spike sends" column is what `spike/login-spike.mjs` sends. It is also the recommendation for the driver unless noted otherwise. The offsets were confirmed against the CT-Lib capture and the golden capture.
+The "spike sends" column is what the spike sent (the golden capture). It is also the recommendation for the driver unless noted otherwise. The offsets were confirmed against the CT-Lib capture and the golden capture.
 
 | Offset | Size | Field | Spike sends | Notes |
 |---|---|---|---|---|
@@ -471,7 +471,7 @@ Bits 1-64 come from spec Table 11 (p.100-104). Bits 65-73 follow go-dblib (`SAP_
 > 0x33, 0xBB, 0xBC); and a `varchar(300)` is not truncated. Add 95/101 only
 > together with LOB parameter/locator support.
 
-These are the masks the spike sends; the server's replies are recorded in the golden capture.
+These are the masks the spike sent; the server's replies are recorded in the golden capture.
 
 - **Request:** bits {1, 2, 4, 7, 8, 9, 10-32, 40, 49, 50, 51, 59, 61-64, 66, 71, 72, 79, 80, 82, 83, 86, 87, 93, 94}, which encodes as mask `000060cd8185e80e0101ffffff96`. The server answered `000060cd8185e80a0101ffffff86` (bits 4 and 50 cleared).
 - **Response:** bits {33, 67}, mask `0000000000080000000200000000`. Both were honoured.
@@ -582,7 +582,7 @@ The password goes in `lpw`, which holds at most **30 bytes**, and is repeated as
   - So send the password in the client charset, as SAP's clients do (`passwordBytes()` in `src/protocol/login/login-record.ts`). A non-ASCII password on a non-utf8 server needs a client charset equal to the server's (M4.3).
 - Login names are capped at 30 bytes as well: `sp_addlogin` refuses a 32-byte name (Msg 17240 "… is not a valid name"), and `syslogins.name` is 30 long. The driver refuses a longer user name rather than truncating it.
 
-### 7.2 Encrypted password (ENCRYPT3 / ENCRYPT4) — implemented in the spike and verified live
+### 7.2 Encrypted password (ENCRYPT3 / ENCRYPT4) — implemented and verified live
 
 **Message ids** (spec p.257-258; `SAP_go-dblib/tds/tdsmsgid_string.go`; `FreeTDS/include/freetds/proto.h:544-575`):
 
@@ -600,7 +600,7 @@ The password goes in `lpw`, which holds at most **30 bytes**, and is repeated as
 | 34 | SEC_SYMKEY | Client |
 | 35 | SEC_ENCRYPT4 | Server |
 
-**Byte-level flow** (LIVE; `spike/captures/login-encrypt3.txt`; same shape in the CT-Lib capture, connection 2):
+**Byte-level flow** (LIVE; `node-spike/login-encrypt3.jsonl`; same shape in the CT-Lib capture, connection 2):
 
 ```
 C→S  LOGIN packets (512):  login record with lpw="" (len 0), lrempw all zero (len 0),
@@ -650,7 +650,7 @@ S→C  ENVCHANGE…/EED…  LOGINACK(5)  CAPABILITY  DONE(FINAL)      (same as p
 - **`PARAMFMT` maximum length for LONGBINARY:** CT-Lib and FreeTDS use 0x7FFFFFFF; AdoNetCore uses 512. Both work. Use 0x7FFFFFFF.
 - **Do not use `PARAMFMT2`** for the negotiation (`SAP_go-dblib/tds/login.go:228`; spec p.259).
 - **ENCRYPT4 vs ENCRYPT3:** the server sends MSG 35 *instead of* 30 exactly when the client requested capability bit **106** (`TDS_REQ_COMMAND_ENCRYPTION`). LIVE: with lseclogin 0x80 or 0xA1, bit 106 off gave 30 and bit 106 on gave 35. ENCRYPT4 expects the extra SYMKEY message. That key is for on-demand command encryption (packets flagged `TDS_BUFSTAT_SYMENCRYPT`, AES-256-CBC: `SAP_go-dblib/tds/crypto.go:59-142`). go-dblib generates and sends the key but never uses `cipherChannel` anywhere, so ODCE is effectively unimplemented in every open implementation. **Use ENCRYPT3.**
-- **Results, LIVE:** `node spike/login-spike.mjs --encrypt` (ENCRYPT3) and `--encrypt --odce-cap` (ENCRYPT4) both log in and run the query.
+- **Results, LIVE:** the spike logged in and ran the query with ENCRYPT3, and with ENCRYPT4 when it asked for bit 106. The driver's ENCRYPT3 logins are in `test/integration/password-encryption.test.ts`; its ENCRYPT4 answer is a unit test against the CT-Lib capture's offer.
 
 **Older schemes:**
 - **ENCRYPT (MSG 1).** Proprietary; no open implementation exists.
@@ -753,7 +753,7 @@ Then run the identical TDS code on the TLS socket. Because SSL ports are separat
 
 | Situation | Behaviour |
 |---|---|
-| `waitfor delay '00:00:05'`, attention after 300 ms | Acknowledgement in 5-24 ms: a single 17-byte packet with `DONE(ATTN)` (`spike/captures/cancel-attention.txt`) |
+| `waitfor delay '00:00:05'`, attention after 300 ms | Acknowledgement in 5-24 ms: a single 17-byte packet with `DONE(ATTN)` (`node-spike/cancel-attention.jsonl`) |
 | Attention while a large result was streaming (`select … from sysobjects a, sysobjects b, sysobjects c`) | The server still sent 123 more packets (~250 KB) of rows. Then the final EOM packet of *that same response* ended with `DONE(ATTN) count=5025`. No separate message |
 | Attention after the response had **already completed** (idle) | The server still replied with a separate message `DONE(ATTN)`. So after sending ATTN you must always consume the acknowledgement. Otherwise the next request's reader sees a stray DONE(ATTN) first |
 | After the acknowledgement | `select 'still usable'` works; the session state is intact |
@@ -820,25 +820,22 @@ Other items still marked **VERIFY LIVE**:
 
 ## Appendix A: reproducing the facts
 
-| Command | What it shows |
+The facts above came from the due-diligence spike, a dependency-free Node client that has since been retired: the driver covers what it did. To reproduce them now:
+
+| How | What it shows |
 |---|---|
-| `node spike/login-spike.mjs` | Plaintext login, query, logout. With `--capture FILE`, a hex dump with a decoded token next to each packet |
-| `node spike/login-spike.mjs --encrypt` | ENCRYPT3 |
-| `node spike/login-spike.mjs --encrypt --odce-cap` | ENCRYPT4 |
-| `node spike/login-spike.mjs --cancel` | Attention demo |
-| `node spike/login-spike.mjs --charset utf8 --query "select char(233) as e"` | utf8 conversion |
-| `node spike/login-spike.mjs --login-one-packet --hex` | Unsplit login, with each packet printed |
+| `connect({ ..., debug: captureTraffic('x.jsonl').hook() })` (`sybase-ase-node/debug`), then `node tools/capture-dump.mjs x.jsonl [--hex]` | Our login (plaintext with `passwordEncryption: 'disable'`, else ENCRYPT3), queries and logout, packet by packet |
+| `tools/capture-sql.sh -c isql\|jconnect\|jtds "<sql>"` | What SAP's clients (and jTDS) send, e.g. CT-Lib's ENCRYPT4 login and its capability bits |
+| `tools/tdsprobe/` | Hand-made logins and token streams: capability bits, attention, a login in one packet, anything the driver can't express |
 
-The spike exports its building blocks (`Transport`, `buildLoginRecord`, `buildCapabilityToken`, `parseTokens`, …), so a throwaway experiment can `import` them. The experiments used for this document lived in the scratchpad and are not part of the repo.
-
-Fixtures in `spike/captures/`:
+Fixtures from the spike and the CT-Lib recording, converted to the capture format (`test/fixtures/captures/README.md`):
 
 | File | Contents |
 |---|---|
-| `login-select1.txt` | Golden plaintext login + query + logout |
-| `login-encrypt3.txt` | Encrypted login; the nonce and ciphertext differ on every run |
-| `cancel-attention.txt` | Attention flow |
-| `ctlib-isql16.txt` | SAP CT-Lib plaintext and `-X` logins, as a reference for what SAP's own client sends |
+| `node-spike/login-select1.jsonl` | Golden plaintext login + query + logout |
+| `node-spike/login-encrypt3.jsonl` | Encrypted login; the nonce and ciphertext differ on every run |
+| `node-spike/cancel-attention.jsonl` | Attention flow |
+| `isql/ctlib-plaintext-login.jsonl`, `isql/ctlib-encrypted-login.jsonl` | SAP CT-Lib plaintext and `-X` logins, as a reference for what SAP's own client sends |
 
 ## Appendix B: decoded reference logins (key bytes)
 

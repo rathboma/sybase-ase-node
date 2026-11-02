@@ -22,9 +22,8 @@ Close the issue from the PR (`Closes #N`).
 | `docs/TESTING.md` | test layers, fixtures, server matrix, debugging tips |
 | `docs/protocol/*.md` | implementer-ready TDS 5.0 reference (packets/login, datatypes, tokens/commands) |
 | `docs/research/*.md` | due-diligence notes: what SAP's clients send, ecosystem/API/toolchain research |
-| `spike/` | throwaway proof-of-concept from due diligence (known-good login + select). Not shipped. |
 | `tools/` | dev server, capture and protocol-inspection tools (see "Tools" below) |
-| `test/fixtures/captures/` | golden wire captures from isql / jConnect / jTDS (+ README with provenance) |
+| `test/fixtures/captures/` | golden wire captures from isql / jConnect / jTDS and the due-diligence spike (+ README with provenance) |
 | `docker/` | compose file + init SQL for the test servers |
 
 ## Test servers
@@ -58,7 +57,6 @@ tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
 | `tools/capture-reference.sh [client] [scenario...]` | Regenerate the golden fixtures in `test/fixtures/captures/`. |
 | `tools/jdbc-capture/Scenarios.java` | The JDBC scenarios behind the two scripts above (Java 17+). |
 | `tools/tdsprobe/` | Python raw-TDS workbench: hand-craft request tokens and capability bits for VERIFY LIVE experiments the driver can't express yet. |
-| `spike/login-spike.mjs [--encrypt] [--cancel]` | Known-good, dependency-free login + query + cancel + logout in plain Node, with byte-level comments. |
 | `connect({ ..., debug })` and `captureTraffic()` from `sybase-ase-node/debug` (`src/debug.ts`) | **Record our own driver's traffic** as a capture file (capture-proxy's JSONL) for `capture-dump.mjs`, or watch each packet, token and state change as it happens. See ARCHITECTURE "Public API". |
 
 jConnect isn't on Maven Central. The scripts extract it from the

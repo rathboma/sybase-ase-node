@@ -14,7 +14,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
 | M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ✅ done | #9 (#10-#14) |
-| M3 | Language queries and core data types (public API v0) | 🟨 in progress | #15 (#16-#19) |
+| M3 | Language queries and core data types (public API v0) | ✅ done | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
 | M5 | Parameters and stored procedures | ⬜ todo | #25 (#26-#29) |
 | M6 | Streaming, cancellation, timeouts, robustness | ⬜ todo | #30 (#31-#34) |
@@ -60,7 +60,7 @@ milestone's checkboxes in the same commit as the work.
 - [x] Reference implementations surveyed: SAP/go-dblib, AdoNetCore.AseClient, thda/tds, FreeTDS, plus the TDS 5.0 spec (facts only)
 - [x] Wire captures of isql, jConnect 16 and jTDS for 11 scenarios, plus encrypted-password logins and ASE 15.7 captures (`test/fixtures/captures/`)
 - [x] Tools: `tools/ase.sh`, `tools/dev-setup.sh`, `tools/capture-sql.sh`, `tools/capture-dump.mjs`, `tools/capture-proxy.mjs`, `tools/capture-to-pcap.mjs`, `tools/capture-reference.sh`, `tools/jdbc-capture/`, `tools/tdsprobe/`
-- [x] Spike: dependency-free Node login (plaintext and RSA-encrypted), `select`, cancel and logout (`spike/login-spike.mjs`)
+- [x] Spike: dependency-free Node login (plaintext and RSA-encrypted), `select`, cancel and logout (retired in M3.4; its captures are `test/fixtures/captures/node-spike/`)
 - [x] Protocol reference docs: `docs/protocol/01-packets-and-login.md`, `02-datatypes.md`, `03-commands-and-tokens.md`, mostly verified live
 - [x] Canonical capability set reconciled and verified live (01 §5.4)
 - [x] Research notes: `docs/research/reference-clients.md`, `docs/research/ecosystem.md`
@@ -108,8 +108,9 @@ Tasks:
       Docker Hub limits. See ecosystem.md §5.6 and TESTING.md "CI".
 - [ ] `LICENSE` (Apache-2.0 proposed, D9: confirm with the owner first),
       `NOTICE` (attributions, see ecosystem.md §6), `README.md` status update
-- [ ] Keep `spike/login-spike.mjs` runnable as a reference until M3 is done,
-      then delete `spike/` (keep its captures if tests use them)
+- [x] Keep the spike runnable as a reference until M3 is done, then delete
+      it, keeping the captures tests use (M3.4: converted to JSONL in
+      `test/fixtures/captures/node-spike/` and `isql/ctlib-*.jsonl`)
 
 Acceptance:
 - `npm ci && npm run lint && npm run typecheck && npm test` pass locally and in CI.
@@ -182,7 +183,8 @@ Read first: `docs/protocol/01-packets-and-login.md` (all; §5.4 canonical
 capability set, §6 login response, §7 authentication, §11 recommended
 design), `docs/protocol/03-commands-and-tokens.md` §1 (token length classes,
 master table), §5.5 (DONE), §6 (EED), §7.1 (ENVCHANGE),
-`docs/research/reference-clients.md` (Login), `spike/login-spike.mjs`.
+`docs/research/reference-clients.md` (Login), the golden login in
+`test/fixtures/captures/node-spike/login-select1.jsonl`.
 
 Tasks:
 - [x] Token length classes from the token byte (03 §1.2), implemented once
@@ -242,7 +244,7 @@ Acceptance:
 - Capture replay: the login responses of all `isql`, `jconnect` (big-endian)
   and `jtds` fixtures (including `encrypted-password`) parse into the
   expected token sequences, at every chunk boundary.
-- Our login record for fixed inputs matches `spike/captures/login-select1.txt`
+- Our login record for fixed inputs matches `node-spike/login-select1.jsonl`
   byte for byte, and the isql/jTDS login records field by field. Differences
   are listed in a test comment and justified.
 - Integration: login as `sa` and as `ase_test` (database `ase_node_test`),
@@ -313,7 +315,8 @@ Tasks:
       received, tokens and states from the session; `captureTraffic()` in
       `sybase-ase-node/debug`, `src/debug.ts`; queries traced on the
       `sybase-ase-node:query` diagnostics_channel tracing channel; D28)
-- [ ] Delete `spike/` once its scenarios are covered by tests
+- [x] Delete the spike once its scenarios are covered by tests (M3.4: its
+      captures are JSONL fixtures, `node-spike/` and `isql/ctlib-*`)
 
 Acceptance:
 - Capture replay: `select1`, `multi`, `error`, `dml` and `tx` responses
@@ -476,7 +479,7 @@ Acceptance:
   racing completion; timeout fires; streaming 1M rows keeps RSS growth
   below ~50 MB; killing the server session (`kill <spid>` from another
   connection) rejects the in-flight request with `ESOCKET`/`ECLOSED`.
-- Unit: replay of `jconnect/cancel` and `spike/captures/cancel-attention.txt`.
+- Unit: replay of `jconnect/cancel` and `node-spike/cancel-attention`.
 
 ---
 

@@ -354,5 +354,4 @@ tools/             capture-proxy.mjs, capture-to-pcap.mjs, capture-reference.sh,
 docker/            docker-compose.yml + init for the test server
 docs/              ARCHITECTURE.md, PLAN.md, TESTING.md, protocol/, research/
 debug/             package.json stub resolving sybase-ase-node/debug without `exports`
-spike/             throwaway proof-of-concept code from due diligence (not shipped)
 ```
