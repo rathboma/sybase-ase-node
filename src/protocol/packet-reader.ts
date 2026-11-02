@@ -12,6 +12,7 @@ import {
   MAX_PACKET_LENGTH,
   type PacketHeader,
   PacketStatus,
+  readHeader,
   UNSUPPORTED_STATUS,
 } from './packet.ts';
 
@@ -27,10 +28,20 @@ export interface Packet {
   /** The last packet of its message. */
   readonly eom: boolean;
   /**
+   * The 8 header bytes as received, for the debug hook. Shares memory with
+   * the pushed chunk when it lies within one, so don't modify it.
+   */
+  readonly header: Buffer;
+  /**
    * The bytes after the header. Shares memory with the pushed chunk when it
    * lies within one, so don't modify it.
    */
   readonly payload: Buffer;
+}
+
+/** A header as read: its fields and its bytes. */
+interface ReceivedHeader extends PacketHeader {
+  readonly bytes: Buffer;
 }
 
 /**
@@ -46,7 +57,7 @@ export class PacketReader {
   private readonly reader = new ByteReader();
   private maxSize = MAX_PACKET_LENGTH;
   /** The current packet's header, once read, until its payload is in. */
-  private header: PacketHeader | undefined;
+  private header: ReceivedHeader | undefined;
   /** The current message's first type, from its first packet until the packet with EOM. */
   private messageType: number | undefined;
   /** Bytes in the packets returned so far: where the next packet starts. */
@@ -104,7 +115,14 @@ export class PacketReader {
     const firstType = this.messageType ?? header.type;
     const eom = (header.status & PacketStatus.EOM) !== 0;
     this.messageType = eom ? undefined : firstType;
-    return { type: header.type, firstType, status: header.status, eom, payload };
+    return {
+      type: header.type,
+      firstType,
+      status: header.status,
+      eom,
+      header: header.bytes,
+      payload,
+    };
   }
 
   /**
@@ -127,14 +145,11 @@ export class PacketReader {
     }
   }
 
-  private readHeader(): PacketHeader {
-    const reader = this.reader;
-    const type = reader.u8();
-    const status = reader.u8();
-    const length = reader.u16be();
-    // Channel, packet number and window: always 0 from ASE, and meaningless
-    // without multiplexing, which we don't do.
-    reader.skip(4);
+  private readHeader(): ReceivedHeader {
+    const bytes = this.reader.view(HEADER_LENGTH);
+    // Then channel, packet number and window: always 0 from ASE, and
+    // meaningless without multiplexing, which we don't do.
+    const { type, status, length } = readHeader(bytes);
     const bad = `bad packet at byte ${this.offset} (type 0x${hex(type)})`;
     if (length < HEADER_LENGTH) {
       this.fail(`${bad}: length ${length} is shorter than the ${HEADER_LENGTH}-byte header`);
@@ -147,7 +162,7 @@ export class PacketReader {
         `${bad}: status 0x${hex(status)} marks an encrypted body (SEAL, ENCRYPT or SYMENCRYPT), which is not supported`,
       );
     }
-    return { type, status, length };
+    return { type, status, length, bytes };
   }
 
   private fail(message: string): never {

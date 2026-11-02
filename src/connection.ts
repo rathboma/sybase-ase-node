@@ -3,6 +3,7 @@
 
 import { EventEmitter } from 'node:events';
 import { type ConnectOptions, checkRowMode, resolveConfig } from './config.ts';
+import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type { QueryResult, RequestOptions, Row } from './result.ts';
@@ -125,6 +126,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    *
    * Parameters arrive in a later version: `params` must be left out or
    * empty.
+   *
+   * Traced on the `sybase-ase-node:query` diagnostics_channel tracing
+   * channel ({@link QueryTraceContext}) while it has subscribers.
    */
   query<R = unknown[]>(
     sql: string,
@@ -147,7 +151,20 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.session.query<R>(sql, rowMode);
+    const run = (): Promise<QueryResult<R>> => this.session.query<R>(sql, rowMode);
+    if (!queryChannel.hasSubscribers) return run();
+    const { session } = this;
+    const { host, port, user } = session.config;
+    const context: QueryTraceContext = {
+      sql,
+      connection: this,
+      host,
+      port,
+      user,
+      database: session.database,
+      spid: session.spid,
+    };
+    return queryChannel.tracePromise(run, context);
   }
 
   /**

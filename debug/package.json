@@ -1,0 +1,5 @@
+{
+  "main": "../dist/debug.cjs",
+  "module": "../dist/debug.mjs",
+  "types": "../dist/debug.d.cts"
+}

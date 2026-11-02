@@ -28,13 +28,24 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./debug": {
+      "import": {
+        "types": "./dist/debug.d.mts",
+        "default": "./dist/debug.mjs"
+      },
+      "require": {
+        "types": "./dist/debug.d.cts",
+        "default": "./dist/debug.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.cts",
   "files": [
-    "dist"
+    "dist",
+    "debug"
   ],
   "sideEffects": false,
   "engines": {

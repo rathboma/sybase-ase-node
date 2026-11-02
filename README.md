@@ -9,8 +9,9 @@ bridge and no ODBC/FreeTDS.
 > **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
 > by default) and sets the session up, `conn.query(sql)` runs a batch and
 > returns its result sets, row counts and messages, and `close()` logs
-> out. Parameters, streaming and cancel come in later milestones. Nothing
-> is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> out. A `debug` hook and diagnostics_channel tracing show what goes on.
+> Parameters, streaming and cancel come in later milestones. Nothing is
+> published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -19,6 +20,27 @@ FreeTDS bindings, or ODBC. Those are awkward to install (especially in
 Electron apps like [Beekeeper Studio](https://www.beekeeperstudio.io)) and
 hard to debug. A protocol-level TypeScript driver installs anywhere Node
 runs.
+
+## Debugging
+
+The `debug` option hears every packet, token and state change. To record a
+session as a capture file the repository's tools read:
+
+```ts
+import { connect } from 'sybase-ase-node';
+import { captureTraffic } from 'sybase-ase-node/debug';
+
+const capture = captureTraffic('session.jsonl');
+const conn = await connect({ host, user, password, debug: capture.hook() });
+await conn.query('select 1');
+await conn.close();
+await capture.close();
+```
+
+Then `node tools/capture-dump.mjs session.jsonl` outlines it, message by
+message. The recording includes the login, so keep it private. APM tools
+can subscribe to the `sybase-ase-node:query` diagnostics_channel tracing
+channel, which traces every `conn.query()`.
 
 ## Docs
 

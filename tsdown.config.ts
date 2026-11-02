@@ -1,7 +1,8 @@
 import { defineConfig, type UserConfig } from 'tsdown';
 
 const config: UserConfig = defineConfig({
-  entry: ['src/index.ts'],
+  // `sybase-ase-node` and `sybase-ase-node/debug`.
+  entry: ['src/index.ts', 'src/debug.ts'],
   format: ['esm', 'cjs'],
   platform: 'node',
   target: 'node22.12',

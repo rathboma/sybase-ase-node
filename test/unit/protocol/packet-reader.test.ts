@@ -13,8 +13,10 @@ function packet(type: number, status: number, payloadHex = '', length?: number):
 }
 
 /** Packets as plain objects, so runs over different chunkings compare equal. */
-function plain(p: Packet): Omit<Packet, 'payload'> & { payload: string } {
-  return { ...p, payload: p.payload.toString('hex') };
+function plain(
+  p: Packet,
+): Omit<Packet, 'header' | 'payload'> & { header: string; payload: string } {
+  return { ...p, header: p.header.toString('hex'), payload: p.payload.toString('hex') };
 }
 
 function readAll(input: Buffer | string, maxPacketSize?: number): ReturnType<typeof plain>[] {
@@ -137,11 +139,40 @@ describe('PacketReader', () => {
       packet(0x0f, 0x01, 'fd00') +
       packet(0x0f, 0x01) +
       packet(0x04, 0x03, '0102');
+    const header = (hex: string): string => hex.slice(0, 16);
     expect(readAll(input)).toStrictEqual([
-      { type: 0x04, firstType: 0x04, status: 0x00, eom: false, payload: 'e30d00' },
-      { type: 0x0f, firstType: 0x04, status: 0x01, eom: true, payload: 'fd00' },
-      { type: 0x0f, firstType: 0x0f, status: 0x01, eom: true, payload: '' },
-      { type: 0x04, firstType: 0x04, status: 0x03, eom: true, payload: '0102' },
+      {
+        type: 0x04,
+        firstType: 0x04,
+        status: 0x00,
+        eom: false,
+        header: header(packet(0x04, 0x00, 'e30d00')),
+        payload: 'e30d00',
+      },
+      {
+        type: 0x0f,
+        firstType: 0x04,
+        status: 0x01,
+        eom: true,
+        header: header(packet(0x0f, 0x01, 'fd00')),
+        payload: 'fd00',
+      },
+      {
+        type: 0x0f,
+        firstType: 0x0f,
+        status: 0x01,
+        eom: true,
+        header: header(packet(0x0f, 0x01)),
+        payload: '',
+      },
+      {
+        type: 0x04,
+        firstType: 0x04,
+        status: 0x03,
+        eom: true,
+        header: header(packet(0x04, 0x03, '0102')),
+        payload: '0102',
+      },
     ]);
   });
 
@@ -152,9 +183,16 @@ describe('PacketReader', () => {
     expect(only?.payload).toEqual(bytes.subarray(8));
   });
 
-  it('ignores the channel, packet number and window bytes', () => {
+  it('ignores the channel, packet number and window bytes, but keeps them in the header', () => {
     expect(readAll('0401000a01020304abcd')).toStrictEqual([
-      { type: 0x04, firstType: 0x04, status: 0x01, eom: true, payload: 'abcd' },
+      {
+        type: 0x04,
+        firstType: 0x04,
+        status: 0x01,
+        eom: true,
+        header: '0401000a01020304',
+        payload: 'abcd',
+      },
     ]);
   });
 
@@ -175,6 +213,8 @@ describe('PacketReader', () => {
     const p = reader.next();
     expect(p?.payload.buffer).toBe(chunk.buffer);
     expect(p?.payload.byteOffset).toBe(chunk.byteOffset + 8);
+    expect(p?.header.buffer).toBe(chunk.buffer);
+    expect(p?.header.byteOffset).toBe(chunk.byteOffset);
   });
 
   it('returns undefined until a packet is complete', () => {

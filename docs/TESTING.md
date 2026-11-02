@@ -174,6 +174,11 @@ pull them.
 - `tools/capture-sql.sh "<sql>"` shows exactly what jConnect sends and gets
   back for a statement. Add `-m psql -p 'int:1;;string:x'` for parameters
   and `-j` for jConnect's decoded values as JSON.
+- Our driver records its own traffic, no proxy needed: pass
+  `debug: captureTraffic('/tmp/x.jsonl').hook()` (from `src/debug.ts`,
+  `sybase-ase-node/debug` once published) to `connect()`, and `await
+  capture.close()` at the end. Or log the events: `debug: (e) => e.kind ===
+  'token' && console.dir(e.token)` prints every token as it is decoded.
 - `node tools/capture-proxy.mjs --listen 5001 --target 127.0.0.1:5000 --out /tmp/x.jsonl`,
   then point any client (including our driver) at port 5001. Read the
   result with `node tools/capture-dump.mjs /tmp/x.jsonl [--grep <sql>] [--hex]`.

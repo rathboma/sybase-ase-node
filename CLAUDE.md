@@ -59,6 +59,7 @@ tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
 | `tools/jdbc-capture/Scenarios.java` | The JDBC scenarios behind the two scripts above (Java 17+). |
 | `tools/tdsprobe/` | Python raw-TDS workbench: hand-craft request tokens and capability bits for VERIFY LIVE experiments the driver can't express yet. |
 | `spike/login-spike.mjs [--encrypt] [--cancel]` | Known-good, dependency-free login + query + cancel + logout in plain Node, with byte-level comments. |
+| `connect({ ..., debug })` and `captureTraffic()` from `sybase-ase-node/debug` (`src/debug.ts`) | **Record our own driver's traffic** as a capture file (capture-proxy's JSONL) for `capture-dump.mjs`, or watch each packet, token and state change as it happens. See ARCHITECTURE "Public API". |
 
 jConnect isn't on Maven Central. The scripts extract it from the
 `datagrip/sybase:16.0` image on first use (a 3.3 GB pull) into the
