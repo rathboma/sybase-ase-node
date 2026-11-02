@@ -29,7 +29,7 @@ one sub-issue per PR-sized task. **The issues are the unit of work**: each
 one is self-contained (docs to read, tasks, acceptance criteria, gotchas,
 "Blocked by"). This file keeps the big picture, decisions and risks. #26
 (placeholder rewriting) and #36 (TLS test infra) have no driver
-dependencies and can be picked up early. #5 (license) needs the owner.
+dependencies and can be picked up early. #5 (license) is decided: Apache-2.0.
 
 Legend: ⬜ todo · 🟨 in progress · ✅ done. Update this table and the
 milestone's checkboxes in the same commit as the work.
@@ -106,7 +106,7 @@ Tasks:
       and 24) and **ASE 15.7 utf8** (`--profile ase157 up -d --wait ase157`,
       `ASE_PORT=5015`, Node 24), with images from `mirror.gcr.io` to avoid
       Docker Hub limits. See ecosystem.md §5.6 and TESTING.md "CI".
-- [ ] `LICENSE` (Apache-2.0 proposed, D9: confirm with the owner first),
+- [x] `LICENSE` (Apache-2.0, confirmed by the owner, D9),
       `NOTICE` (attributions, see ecosystem.md §6), `README.md` status update
 - [ ] Keep `spike/login-spike.mjs` runnable as a reference until M3 is done,
       then delete `spike/` (keep its captures if tests use them)
@@ -615,16 +615,11 @@ Tasks:
 
 Record answers in the decision log when resolved.
 
-1. Named parameter syntax for `query()`: `@name` (native ASE, natural for
-   users, but ambiguous with local variables in batches) vs `:name`. *Lean:*
-   `?` positional plus `@name` when params is an object, documenting that
-   `declare @x` in the same batch conflicts. (M5)
+1. ~~Named parameter syntax for `query()`~~ `:name`, plus `?` positional: D28.
 2. ~~Default `quoted_identifier` on/off after login (jConnect/jTDS turn it on;
    Beekeeper wants it on). (M2)~~ On: D22.
-3. Date handling default: `Date` as UTC vs local vs strings (Beekeeper wants
-   strings, so `types.dateTime: 'string'` must be first-class). (M4)
-4. Should `execute()` offer `errors: 'report'` so GUIs keep later result sets
-   after an earlier statement fails? (M6)
+3. ~~Date handling default~~ strings: D29.
+4. ~~Should `execute()` offer `errors: 'report'`?~~ Yes: D30.
 5. Password bytes for non-ASCII passwords: client charset, UTF-8 or Latin-1?
    (01 §7.2, VERIFY LIVE) (M2)
 6. Does the 16 KiB LONGCHAR/LONGBINARY parameter cap depend on page size?
@@ -642,7 +637,7 @@ Record answers in the decision log when resolved.
 | D6 | Exact numerics as strings, bigint as `bigint` by default | lossless by default | ARCHITECTURE |
 | D7 | Zero runtime dependencies | Electron/embedded consumers, supply chain | ARCHITECTURE |
 | D8 | `set textsize 2147483647` after login | the default textsize (32 KB) truncates LOBs; every SAP client does it | reference-clients.md |
-| D9 | Apache-2.0 license, NOTICE file (**proposed; the owner confirms before M0 adds LICENSE**) | permissive; allows porting from go-dblib/AdoNetCore with attribution | ecosystem.md §6 |
+| D9 | Apache-2.0 license, NOTICE file (confirmed by the owner) | permissive; allows porting from go-dblib/AdoNetCore with attribution | ecosystem.md §6 |
 | D10 | Node >=22.12, TypeScript 7 (typecheck), tsdown (dual ESM/CJS), Vitest 5, Biome 2 | current tooling; Beekeeper's Electron 44 runs Node 24; Beekeeper's Jest needs CJS | ecosystem.md §5 |
 | D11 | API per ecosystem.md §4.3: buffered `query()`, streaming `execute()`, `callProcedure()`, `AseError` with `code` | GUI and library consumers; no callbacks | ecosystem.md §4 |
 | D12 | `query()` rejects with `ServerError` (partial results + messages attached) after draining to the final DONE | the connection stays usable; matches mssql | ecosystem.md §4.3 |
@@ -661,3 +656,6 @@ Record answers in the decision log when resolved.
 | D25 | Values are framed and decoded in two steps: `readValue` finds every datatype's value (length classes of 02 §2.1-2.2, text pointers, BLOB chunks and locators), then a per-datatype decoder makes the JS value; a datatype without one gives the raw data bytes. ROWFMT/ROWFMT2 set `ctx.rowFormat` and clear the COMPUTE formats; ALTFMT adds to `ctx.altFormats` by compute id. `ColumnMetadata.type` comes from the usertype when it is a system type, else from the datatype (and its length for the "N" types); like jConnect, alias types name their base type (sysname → varchar, nchar → char, timestamp → varbinary), and `userType` tells them apart. Catalog, schema, table and base column appear only for a column of a table | a ROW can never desync, so the decoders of M3.2/M4.1 plug in one type at a time; the usertype survives capability downgrades (bigint as NUMN, date as DATETIMN), the wire type doesn't; jConnect's `getColumnTypeName` is what JDBC tools show (LIVE) | 02 §2.2-2.4, 03 §1.4, §5.1-5.3 |
 | D26 | The session charset follows `set char_convert`. The login's CHARSET ENVCHANGE gives the server charset (its old value). After login an ENVCHANGE is a best guess for the rest of its response: an empty new value means the server charset, and `"" → x` (conversion back on) means the charset before `off`. After any SQL that mentions `char_convert`, or a response with a CHARSET ENVCHANGE, the session reads `select @@client_csname` and uses that. A charset the driver can't convert closes the session with `ECHARSET` | ASE 16 sends `utf8 → ""` for `off`, `"" → iso_1` for `on` though it converts to utf8 again, and nothing at all for `set char_convert utf8` after `off`; `@@client_csname` matched the bytes on the wire in every case (LIVE). `set char_convert off` is the usual advice for error 2402, so users run it | 02 §5.1 |
 | D27 | `query()` results: a result set per ROWFMT/ROWFMT2, hidden columns dropped from `columns` and rows (`ColumnMetadata.index` keeps the row-format position); `rowCounts` from every DONE, DONEPROC or DONEINPROC with `DONE_COUNT`, so statements inside a procedure count too; `returnStatus` is the last RETURNSTATUS; COMPUTE rows, ORDERBY, CONTROL, browse-mode tokens and an EED's extra-data PARAMFMT/PARAMS stay out of the result for now. Object rows are plain objects, the later of two same-named columns winning (`__proto__` is defined as a property). The request fails on an error-severity message or `DONE_ERROR`, after EOM, as a `ServerError` with every message and `partial` (the whole `QueryResult`); it stands for the first error-severity message, or for a `DONE_ERROR` with informational messages only (3621 "Command has been aborted" is class 10) the last message, or a stand-in when there is none. `inTransaction` is the last DONE's `DONE_INXACT`. `'message'` carries the messages of requests the driver makes on its own after connect (the logout); a query's are in its result | GUIs keep what a failing batch returned (raiserror doesn't stop it, LIVE); a hidden column was never asked for; a DML `exec` reports its counts only through DONEINPROC; `inTransaction` from INXACT, not TranState (03 §5.5) | 03 §5.4-5.7, §6.3, ecosystem.md §4.3 |
+| D28 | Named parameters are `:name` (object params), with `?` for positional; both are rewritten to `@pN`. A `:name` inside string literals, quoted identifiers and comments is left alone, and so is a native `@var` | `@name` collides with `declare @x` and ASE's own variables in the batches a GUI runs; `:name` is what Beekeeper's other drivers expose | M5.1 |
+| D29 | Date/time types decode to **strings** by default (`types.dateTime: 'string'`, ISO-like, no time zone applied; `'date'` is opt-in). `bigint` stays `bigint`, exact numerics stay strings (D6) | a GUI must show what the server holds, without time-zone shifts or millisecond loss (datetime ticks, BIGDATETIME microseconds) | M4.3 |
+| D30 | `execute()`/`query()` take `errors: 'throw' \| 'report'`. `'throw'` stays the default (D12). `'report'` resolves with the `QueryResult` and the `ServerMessage`s, error-severity ones flagged, so every result set around a failing statement is kept | Beekeeper runs multi-statement scripts and shows each result set and error in its own tab | M6.1 |
