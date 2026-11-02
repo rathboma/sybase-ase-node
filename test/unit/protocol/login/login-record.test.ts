@@ -1,6 +1,6 @@
 // The login record and message (docs/protocol/01 §4, §5): byte for byte
-// against the spike's golden login, and field by field against what
-// CT-Lib, jTDS and jConnect sent in the captures.
+// against the spike's golden login (node-spike/login-select1), and field by
+// field against what CT-Lib, jTDS and jConnect sent in the captures.
 
 import { describe, expect, it } from 'vitest';
 import type { ByteOrder } from '../../../../src/protocol/bytes/byte-reader.ts';
@@ -23,7 +23,7 @@ import { PacketType } from '../../../../src/protocol/packet.ts';
 import { PacketWriter } from '../../../../src/protocol/packet-writer.ts';
 import { version } from '../../../../src/version.ts';
 import { listCaptures, loadCapture } from '../../../helpers/captures.ts';
-import { loadSpikeCapture, SPIKE_CAPABILITIES, SPIKE_LOGIN } from '../../../helpers/spike.ts';
+import { NODE_SPIKE_CAPABILITIES, NODE_SPIKE_LOGIN } from '../../../helpers/node-spike.ts';
 
 type FieldKind = 'string' | 'bytes';
 
@@ -113,13 +113,10 @@ function recordLike(theirs: Buffer, byteOrder: ByteOrder): Buffer {
 }
 
 describe('encodeLoginMessage against the golden capture', () => {
-  it('reproduces the spike login in spike/captures/login-select1.txt byte for byte', () => {
-    const golden = loadSpikeCapture('login-select1').filter((p) => p.seq <= 2);
-    expect(golden.map((p) => [p.dir, p.bytes.length])).toEqual([
-      ['c2s', 512],
-      ['c2s', 107],
-    ]);
-    const message = encodeLoginMessage(SPIKE_LOGIN, SPIKE_CAPABILITIES);
+  it('reproduces the spike login in node-spike/login-select1 byte for byte', () => {
+    const golden = loadCapture('node-spike/login-select1').messages.c2s[0]?.packets ?? [];
+    expect(golden.map((p) => p.bytes.length)).toEqual([512, 107]);
+    const message = encodeLoginMessage(NODE_SPIKE_LOGIN, NODE_SPIKE_CAPABILITIES);
     const packets = new PacketWriter().encode(PacketType.LOGIN, message);
     expect(packets.map((p) => p.toString('hex'))).toEqual(
       golden.map((p) => p.bytes.toString('hex')),
@@ -147,6 +144,7 @@ describe('encodeLoginRecord against SAP clients and jTDS, field by field', () =>
     jconnect: ['ldmpld', 'lbufsize', 'lsetlang', 'lhalogin'],
     ase157: ['ldmpld', 'lbufsize', 'lsetlang', 'lhalogin'],
     jtds: [],
+    'node-spike': [],
   };
 
   it.each(listCaptures())('%s', (file) => {

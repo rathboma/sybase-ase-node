@@ -10,6 +10,7 @@ const BYTE_ORDER: Record<string, ByteOrder> = {
   jtds: 'le',
   jconnect: 'be',
   ase157: 'be',
+  'node-spike': 'le',
 };
 
 const files = listCaptures();

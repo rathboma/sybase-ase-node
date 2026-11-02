@@ -27,7 +27,7 @@ Helpers (`test/helpers/`):
 import { drainAll, parseAllSplits } from '../helpers/chunked.ts';
 import { loadCapture } from '../helpers/captures.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
-import { loadSpikeCapture, SPIKE_LOGIN } from '../helpers/spike.ts';
+import { NODE_SPIKE_CAPABILITIES, NODE_SPIKE_LOGIN } from '../helpers/node-spike.ts';
 import { doneBytes, eedBytes, parseTokens, tokenBytes } from '../helpers/tokens.ts';
 import { FakeServer, serverMessage } from '../helpers/fake-server.ts';
 
@@ -38,9 +38,10 @@ expect(parseAllSplits(bytes, drainAll(() => new TokenStreamParser({ decoders, co
 // Packets, messages per direction (reassembled up to EOM) and byte order.
 const { messages, byteOrder } = loadCapture('jconnect/select1');
 
-// The packets of a spike/captures/*.txt hex dump (the golden plaintext
-// login), plus the inputs that produced it.
-const golden = loadSpikeCapture('login-select1');
+// The golden plaintext login and the inputs that produced it: our
+// encoders must reproduce it byte for byte.
+const golden = loadCapture('node-spike/login-select1').messages.c2s[0];
+encodeLoginMessage(NODE_SPIKE_LOGIN, NODE_SPIKE_CAPABILITIES);
 
 // Skips its tests unless ASE_HOST is set; serverConfig has the env + defaults.
 describeIntegration('...', () => { ... });
@@ -71,7 +72,9 @@ EOM on every message, byte order per client).
 Golden byte streams recorded from SAP's own clients live in
 `test/fixtures/captures/<client>/<scenario>.jsonl` (format: one JSON object
 per TDS packet, see `tools/capture-proxy.mjs`). Clients: `isql` (Open Client
-16), `jconnect` (jConnect 16, big-endian session), `jtds` (jTDS 1.3.1).
+16), `jconnect` (jConnect 16, big-endian session), `jtds` (jTDS 1.3.1), and
+`node-spike` (the due-diligence spike's golden login, encrypted login and
+attention).
 
 - **Server→client replay**: feed the recorded responses through
   `PacketReader` + `TokenStreamParser` and assert the decoded tokens and
