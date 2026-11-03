@@ -311,7 +311,7 @@ Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
 only after the response is drained to its final DONE, so the connection is
 always reusable after a server error.
 
-Observability (`src/diagnostics.ts`, D28): the `debug` connect option is a
+Observability (`src/diagnostics.ts`, D31): the `debug` connect option is a
 function that hears `{ kind: 'packet', dir, bytes }` for every packet sent
 and received (header included, as on the wire), `{ kind: 'token', token }`
 for every server token as it is decoded, and `{ kind: 'state', from, to }`

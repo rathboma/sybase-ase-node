@@ -1,0 +1,17 @@
+sybase-ase-node
+Copyright 2026 Matthew Rathbone
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is a clean-room implementation of the TDS 5.0 protocol. No code is copied
+from GPL/LGPL projects (FreeTDS, jTDS, Wireshark) or from SAP binaries. The
+protocol notes in docs/ were written from observation of SAP's clients on the
+wire and from the reference implementations listed below, read for facts.
+
+Reference implementations consulted (no code ported so far):
+  - SAP/go-dblib (Apache-2.0)
+  - DataAction/AdoNetCore.AseClient (Apache-2.0)
+  - thda/tds (BSD-3-Clause)
+
+If a non-trivial piece of logic is ever ported from one of these, add an entry
+here naming the source file and revision, and mark the file as modified.
