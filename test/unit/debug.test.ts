@@ -8,7 +8,7 @@ import { tracingChannel } from 'node:diagnostics_channel';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { type Connection, connect } from '../../src/connection.ts';
@@ -177,11 +177,28 @@ describe('captureTraffic (sybase-ase-node/debug)', () => {
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
   const DUMP = fileURLToPath(new URL('../../tools/capture-dump.mjs', import.meta.url));
 
-  const records = (file: string): CaptureRecord[] =>
-    readFileSync(file, 'utf8')
+  const parse = (text: string): CaptureRecord[] =>
+    text
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line) as CaptureRecord);
+  const records = (file: string): CaptureRecord[] => parse(readFileSync(file, 'utf8'));
+
+  /**
+   * A stream that keeps everything written to it. (Reading a PassThrough
+   * back with one `read()` doesn't do: from Node 26 that returns only the
+   * first chunk buffered.)
+   */
+  function sink(): { stream: Writable; text: () => string } {
+    const chunks: Buffer[] = [];
+    const stream = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        callback();
+      },
+    });
+    return { stream, text: () => Buffer.concat(chunks).toString('utf8') };
+  }
 
   it('writes a file the capture tools read like a proxy recording', async () => {
     const file = join(dir, 'select1.jsonl');
@@ -230,7 +247,7 @@ describe('captureTraffic (sybase-ase-node/debug)', () => {
   });
 
   it('numbers the connections of each hook, and starts a new one after a close', async () => {
-    const stream = new PassThrough();
+    const { stream, text } = sink();
     const capture = captureTraffic(stream);
     const hook = capture.hook();
     for (const debug of [capture.hook(), hook, hook]) {
@@ -240,10 +257,7 @@ describe('captureTraffic (sybase-ase-node/debug)', () => {
     await capture.close();
     // A stream passed in is left open.
     expect(stream.writableEnded).toBe(false);
-    const lines = String(stream.read())
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as CaptureRecord);
+    const lines = parse(text());
     expect([...new Set(lines.map((r) => r.conn))]).toEqual([1, 2, 3]);
     for (const conn of [1, 2, 3]) {
       const first = lines.find((r) => r.conn === conn);
@@ -252,13 +266,13 @@ describe('captureTraffic (sybase-ase-node/debug)', () => {
   });
 
   it('records nothing once closed', async () => {
-    const stream = new PassThrough();
+    const { stream, text } = sink();
     const capture = captureTraffic(stream);
     const hook = capture.hook();
     await capture.close();
     const conn = await open(replayServer(), hook);
     await conn.close();
-    expect(stream.read()).toBe(null);
+    expect(text()).toBe('');
   });
 
   it('reports a file it could not write when closed', async () => {
