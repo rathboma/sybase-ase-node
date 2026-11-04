@@ -365,9 +365,11 @@ Tasks:
       `src/charset/utf16.ts`, BLOB in `lob.ts`; mapping in D32. Golden
       vectors in `test/unit/types/values.test.ts`; `alltypes` and `lob`
       replayed from all three clients, isql's recorded for it)
-- [ ] Tests asserting the **wire type** for each SQL type under the canonical
+- [x] Tests asserting the **wire type** for each SQL type under the canonical
       capability set, so capability regressions (silent downgrades, 02 §6)
-      are caught
+      are caught (M4.1: `test/integration/datatypes.test.ts`, NOT NULL and
+      nullable columns of every systypes type, plus locator variables, on
+      16.0 and 15.7, with round trips at the boundary values)
 - [ ] Type-mapping options: `types.bigint: 'bigint'|'string'|'number'`,
       `types.decimal: 'string'|'number'`, `types.dateTime: 'date'|'string'`,
       `types.timeZone: 'utc'|'local'`

@@ -741,6 +741,8 @@ Bit numbers follow spec Tables 10/11 (p.96-104) and `FreeTDS/include/freetds/enu
 
 **The surprising part (LIVE):** ASE 16 decides result types from the client's **request** datatype bits as well as from the response "NO…" bits. A missing request bit causes the same downgrade as the corresponding response bit.
 
+`test/integration/datatypes.test.ts` asserts the wire type and usertype of a NOT NULL and a nullable column of every type in `systypes` under the driver's capability set, on 16.0 and 15.7, so a capability change that downgrades one fails CI.
+
 | Datatype(s) | Request bit(s) — to send *and* to receive natively | Response bit to forbid | ASE 16 behaviour when absent (LIVE) |
 |---|---|---|---|
 | INT1/2/4, BIT, CHAR, VARCHAR, BINARY, VARBINARY, FLT4/8, MONEY/SHORTMONEY, DATETIME/SHORTDATE, NUMN, DECN, TEXT, IMAGE, INTN, DATETIMN, MONEYN | 10-32 | 4-26 | not tested (every client sets them) |
