@@ -121,8 +121,8 @@ describeIntegration('row formats', () => {
     expect(rows).toHaveLength(2);
     // The client charset is utf8, so a varchar comes as LONGCHAR (02 §0.10).
     expect(rows[0]?.[11]).toBe('x'.repeat(300));
-    // TEXT and IMAGE values are their data until M4.1 decodes them.
-    expect(rows[0]?.slice(14, 16)).toEqual([Buffer.from('a'), Buffer.from([1])]);
+    // TEXT is text, IMAGE bytes, without their text pointers (02 §3.12).
+    expect(rows[0]?.slice(14, 16)).toEqual(['a', Buffer.from([1])]);
     expect(rows[1]?.slice(1, 17).every((v) => v === null)).toBe(true);
     await expectInStep(s);
   });

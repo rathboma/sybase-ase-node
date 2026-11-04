@@ -2,27 +2,51 @@
 // §2.2, §3). Framing and decoding are separate steps: the framing knows
 // where every datatype's value starts and ends, so a token never desyncs,
 // and a per-datatype decoder turns the data into a JS value (02 §4). The
-// decoders are keyed on the datatype, never the usertype (02 §0.2). The
-// core types have one (M3.2); the rest (unsigned integers, DATE/TIME,
-// BIGDATETIME/BIGTIME, unichar, the LOB types) follow in M4.1, and until
-// then their values come back as the raw data bytes.
+// decoders are keyed on the datatype, with the usertype only telling
+// unichar from binary in a LONGBINARY (02 §0.2). Every datatype ASE sends
+// has one; INTERVAL, which no ASE type sends, gives its raw bytes.
 
 import { AseError } from '../errors.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
+import { isUnichar, readText, readUnicode } from './character.ts';
 import { DataType, dataTypeName, FIXED_LENGTHS, layoutOf, type TypeInfo } from './datatypes.ts';
-import { readDateTime, readDateTimeN, readShortDate } from './datetime.ts';
+import {
+  readBigDateTime,
+  readBigTime,
+  readDate,
+  readDateN,
+  readDateTime,
+  readDateTimeN,
+  readShortDate,
+  readTime,
+  readTimeN,
+} from './datetime.ts';
 import { readFlt4, readFlt8, readFltN } from './float.ts';
-import { readBit, readInt1, readInt2, readInt4, readInt8, readIntN } from './integer.ts';
+import {
+  readBit,
+  readInt1,
+  readInt2,
+  readInt4,
+  readInt8,
+  readIntN,
+  readSInt1,
+  readUInt2,
+  readUInt4,
+  readUInt8,
+  readUIntN,
+} from './integer.ts';
+import { readBlob } from './lob.ts';
 import { readMoney, readMoneyN, readShortMoney } from './money.ts';
 import { readNumeric } from './numeric.ts';
 
 /**
  * A decoded value: `number` for the integers up to 32 bits and the floats,
  * `bigint` for 64-bit integers, an exact decimal `string` for numeric,
- * decimal and money, `string` for character data, `boolean` for bit,
- * `Date` (the wall-clock time as UTC) for datetime and smalldatetime, and
- * `Buffer` for binary data and the types without a decoder yet.
+ * decimal and money, `string` for character data (unichar and unitext
+ * too), `boolean` for bit, `Date` (the wall-clock time as UTC, a time of
+ * day on 1900-01-01) for the date and time types, and `Buffer` for binary
+ * data, LOB locators and INTERVAL.
  */
 export type Value = null | boolean | number | bigint | string | Date | Buffer;
 
@@ -56,21 +80,29 @@ type ValueDecoder = (
 ) => Value;
 
 /** Character data, in the session charset (02 §3.9). */
-const text: ValueDecoder = (reader, length, _format, ctx) => ctx.decodeText(reader.view(length));
+const text: ValueDecoder = (reader, length, _format, ctx) => readText(reader, length, ctx);
 
-/**
- * Binary data (02 §3.10). LONGBINARY with usertype 34 or 35 is UTF-16
- * unichar/univarchar (02 §3.11), which M4.1 decodes; until then it stays
- * bytes too.
- */
+/** UTF-16 in the session byte order (02 §3.11). */
+const unicode: ValueDecoder = (reader, length, _format, ctx) => readUnicode(reader, length, ctx);
+
+/** Binary data (02 §3.10), copied out of the packet. */
 const binary: ValueDecoder = (reader, length) => reader.bytes(length);
+
+/** LONGBINARY: unichar and univarchar (usertype 34 or 35) are UTF-16, the rest bytes (02 §3.11). */
+const longBinary: ValueDecoder = (reader, length, format, ctx) =>
+  isUnichar(format.userType) ? readUnicode(reader, length, ctx) : reader.bytes(length);
 
 const DECODERS: ReadonlyMap<number, ValueDecoder> = new Map<number, ValueDecoder>([
   [DataType.INT1, readInt1],
+  [DataType.SINT1, readSInt1],
   [DataType.INT2, readInt2],
   [DataType.INT4, readInt4],
   [DataType.INT8, readInt8],
   [DataType.INTN, readIntN],
+  [DataType.UINT2, readUInt2],
+  [DataType.UINT4, readUInt4],
+  [DataType.UINT8, readUInt8],
+  [DataType.UINTN, readUIntN],
   [DataType.FLT4, readFlt4],
   [DataType.FLT8, readFlt8],
   [DataType.FLTN, readFltN],
@@ -81,39 +113,42 @@ const DECODERS: ReadonlyMap<number, ValueDecoder> = new Map<number, ValueDecoder
   [DataType.DATETIME, readDateTime],
   [DataType.SHORTDATE, readShortDate],
   [DataType.DATETIMN, readDateTimeN],
+  [DataType.DATE, readDate],
+  [DataType.DATEN, readDateN],
+  [DataType.TIME, readTime],
+  [DataType.TIMEN, readTimeN],
+  [DataType.BIGDATETIMEN, readBigDateTime],
+  [DataType.BIGTIMEN, readBigTime],
   [DataType.NUMN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
   [DataType.DECN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
   [DataType.CHAR, text],
   [DataType.VARCHAR, text],
   [DataType.LONGCHAR, text],
+  [DataType.SENSITIVITY, text],
+  [DataType.BOUNDARY, text],
   [DataType.BINARY, binary],
   [DataType.VARBINARY, binary],
-  [DataType.LONGBINARY, binary],
+  [DataType.LONGBINARY, longBinary],
+  [DataType.TEXT, text],
+  [DataType.XML, text],
+  [DataType.UNITEXT, unicode],
+  [DataType.IMAGE, binary],
 ]);
 
-/** The data as it was sent, for a datatype without a decoder yet. */
+/** The data as it was sent, for a datatype without a decoder (INTERVAL). */
 const raw: ValueDecoder = (reader, length) => reader.bytes(length);
 
 /** Text-pointer types: the pointer is `u8` length + bytes, then an 8-byte timestamp (02 §3.12). */
 const TEXT_TIMESTAMP_LENGTH = 8;
 
-/** BLOB locators (02 §3.14): blob types 6, 7 and 8 carry one before their chunks. */
-const FIRST_LOCATOR_BLOB_TYPE = 6;
-const LAST_LOCATOR_BLOB_TYPE = 8;
-
-/** A BLOB chunk length with this bit set has more chunks after it (02 §3.13). */
-const BLOB_MORE = 0x8000_0000;
-
 /**
  * Reads one value of a ROW, ALTROW or PARAMS token, as `format` describes
  * it. In every type with a length before the data, a length of 0 means
- * NULL (02 §0.3). A datatype with no known framing is `EPROTOCOL`: there's
- * no finding where its value ends.
+ * NULL (02 §0.3), and so does a text pointer of length 0. A datatype with
+ * no known framing is `EPROTOCOL`: there's no finding where its value ends.
  *
- * Until M4.1 decodes them, TEXT, IMAGE, UNITEXT and XML values are their
- * data without the text pointer and timestamp, a BLOB value is its chunks
- * concatenated (NULL when there are none), and a LOB locator is the
- * locator's bytes.
+ * TEXT, IMAGE, UNITEXT and XML values are their data, without the text
+ * pointer and timestamp (02 §3.12). BLOB values are read by `readBlob`.
  */
 export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseContext): Value {
   if ((format.status & COLUMN_STATUS) !== 0 && (reader.u8() & STATUS_NULL) !== 0) return null;
@@ -142,37 +177,11 @@ export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseCon
       break;
     }
     case 'blob':
-      return readBlob(reader, format);
+      return readBlob(reader, format.blobType ?? 0, ctx);
     case undefined:
       throw noFraming(format);
   }
   return length === 0 ? null : decode(reader, length, format, ctx);
-}
-
-/**
- * BLOB data (02 §3.13-3.14): serialization `u8`, class id (`u16` length),
- * a locator for blob types 6-8 (`i64` LOB length, `u16` length + locator),
- * then chunks, each a `u32` length whose high bit says another chunk
- * follows.
- */
-function readBlob(reader: ByteReader, format: ValueFormat): Value {
-  reader.skip(1);
-  reader.skip(reader.u16());
-  const blobType = format.blobType ?? 0;
-  let locator: Buffer | undefined;
-  if (blobType >= FIRST_LOCATOR_BLOB_TYPE && blobType <= LAST_LOCATOR_BLOB_TYPE) {
-    reader.skip(8);
-    locator = reader.bytes(reader.u16());
-  }
-  const chunks: Buffer[] = [];
-  for (;;) {
-    const header = reader.u32();
-    const length = (header & ~BLOB_MORE) >>> 0;
-    if (length > 0) chunks.push(reader.bytes(length));
-    if ((header & BLOB_MORE) === 0) break;
-  }
-  if (locator !== undefined) return locator;
-  return chunks.length === 0 ? null : Buffer.concat(chunks);
 }
 
 function noFraming(format: ValueFormat): AseError {
