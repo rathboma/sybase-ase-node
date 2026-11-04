@@ -65,7 +65,7 @@ function outline(payload: Buffer, order: ByteOrder): string[] {
   return names;
 }
 
-const LOGIN_CLIENTS = ['isql', 'jconnect', 'jtds', 'ase157'];
+const LOGIN_CLIENTS = ['isql', 'jconnect', 'jtds', 'ase157', 'node-spike'];
 const files = listCaptures().filter((file) => LOGIN_CLIENTS.some((c) => file.startsWith(`${c}/`)));
 
 describe('login responses in the captures', () => {
@@ -106,6 +106,10 @@ describe('login responses in the captures', () => {
       'ase157/jconnect-encrypted-password.jsonl',
       'isql/browse.jsonl',
       'isql/compute.jsonl',
+      'isql/ctlib-encrypted-login.jsonl',
+      // CT-Lib asks for bit 106, so the server pushes its key into a
+      // plaintext login too (01 §5.4).
+      'isql/ctlib-plaintext-login.jsonl',
       'isql/dml.jsonl',
       'isql/encrypted-password.jsonl',
       'isql/error.jsonl',
@@ -113,6 +117,7 @@ describe('login responses in the captures', () => {
       'isql/select1.jsonl',
       'isql/tx.jsonl',
       'jconnect/encrypted-password.jsonl',
+      'node-spike/login-encrypt3.jsonl',
     ]);
     for (const { file, values } of keys) {
       const [suite, pem, nonce] = values;

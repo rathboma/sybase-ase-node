@@ -18,7 +18,7 @@ import {
 import { LOGIN_RECORD_LENGTH } from '../../../src/protocol/login/login-record.ts';
 import { CapabilityKind, type CapabilityToken } from '../../../src/protocol/tokens/capability.ts';
 import { type Capture, listCaptures, loadCapture } from '../../helpers/captures.ts';
-import { SPIKE_CAPABILITIES } from '../../helpers/spike.ts';
+import { NODE_SPIKE_CAPABILITIES } from '../../helpers/node-spike.ts';
 import { parseMessage } from '../../helpers/tokens.ts';
 
 const range = (from: number, to: number): number[] =>
@@ -139,8 +139,8 @@ describe('capability masks (01 §5.1)', () => {
 
 describe('encodeCapabilityToken', () => {
   it("reproduces the spike's token in the golden capture", () => {
-    // spike/captures/login-select1.txt, packet #2 from offset 0x48.
-    expect(encodeCapabilityToken(SPIKE_CAPABILITIES).toString('hex')).toBe(
+    // node-spike/login-select1.jsonl: the login's second packet, from offset 0x48.
+    expect(encodeCapabilityToken(NODE_SPIKE_CAPABILITIES).toString('hex')).toBe(
       'e22000010e000060cd8185e80e0101ffffff96020e0000000000080000000200000000',
     );
   });

@@ -6,6 +6,17 @@ export {
   connect,
 } from './connection.ts';
 export {
+  type DebugEvent,
+  type DebugHook,
+  type DebugToken,
+  type PacketEvent,
+  QUERY_CHANNEL,
+  type QueryTraceContext,
+  type SkippedDebugToken,
+  type StateEvent,
+  type TokenEvent,
+} from './diagnostics.ts';
+export {
   AseError,
   type AseErrorCode,
   isAseError,
@@ -14,7 +25,7 @@ export {
 } from './errors.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type { QueryResult, RequestOptions, ResultSet, Row, RowMode } from './result.ts';
-export type { PasswordEncryption, ServerInfo } from './session/session.ts';
+export type { PasswordEncryption, ServerInfo, SessionState } from './session/session.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
 export type { AseTypeName, ColumnMetadata } from './types/column-metadata.ts';
 export { version } from './version.ts';

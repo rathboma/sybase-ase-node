@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { type Charset, charsetFor, DEFAULT_CHARSET } from '../charset/index.ts';
+import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import type { Capabilities } from '../protocol/capabilities.ts';
@@ -64,6 +65,7 @@ export interface SessionConfig {
   readonly socket: SocketFactory | undefined;
   /** Little-endian outside tests (D2); big-endian replays jConnect's captures. */
   readonly byteOrder: ByteOrder;
+  readonly debug: DebugHook | undefined;
 }
 
 /**
@@ -209,7 +211,7 @@ export class Session {
    */
   onMessage: ((message: ServerMessage) => void) | undefined;
 
-  private readonly config: SessionConfig;
+  readonly config: SessionConfig;
   private readonly transport: Transport;
   private readonly parser: TokenStreamParser<Token>;
   private currentState: SessionState = 'loggingIn';
@@ -243,14 +245,25 @@ export class Session {
   /** Takes over `stream`. Use {@link openSession}, which also logs in. */
   constructor(stream: Duplex, config: SessionConfig) {
     this.config = config;
+    const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
       context: createParseContext(config.byteOrder),
+      ...(debug !== undefined && {
+        onSkip: ({ name, code, length }) => {
+          const token: SkippedDebugToken = { type: name, skipped: true, code, length };
+          emitDebug(debug, { kind: 'token', token });
+        },
+      }),
     });
-    this.transport = new Transport(stream, {
-      packet: (packet) => this.onPacket(packet),
-      closed: (error) => this.onTransportClosed(error),
-    });
+    this.transport = new Transport(
+      stream,
+      {
+        packet: (packet) => this.onPacket(packet),
+        closed: (error) => this.onTransportClosed(error),
+      },
+      debug,
+    );
   }
 
   get state(): SessionState {
@@ -361,7 +374,7 @@ export class Session {
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
     await this.runSql(statements.join('\n'));
     if (init !== undefined) await this.runSql(init);
-    if (this.currentState === 'loggingIn') this.currentState = 'ready';
+    if (this.currentState === 'loggingIn') this.setState('ready');
   }
 
   /**
@@ -417,14 +430,14 @@ export class Session {
   private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
-      if (busy) this.currentState = 'busy';
+      if (busy) this.setState('busy');
       try {
         const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
         const settle = await read(payload);
         if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
         return settle();
       } finally {
-        if (busy && this.currentState === 'busy') this.currentState = 'ready';
+        if (busy && this.currentState === 'busy') this.setState('ready');
       }
     });
   }
@@ -483,7 +496,7 @@ export class Session {
 
   private async logout(): Promise<void> {
     if (this.currentState === 'closed') return;
-    this.currentState = 'closing';
+    this.setState('closing');
     let timer: NodeJS.Timeout | undefined;
     const after = (ms: number): Promise<'late'> =>
       new Promise((resolve) => {
@@ -544,9 +557,11 @@ export class Session {
         `the server sent a packet (type 0x${type}) with no request in flight`,
       );
     }
-    const parser = this.parser;
+    const { parser } = this;
+    const { debug } = this.config;
     parser.push(packet.payload);
     for (let token = parser.next(); token !== undefined; token = parser.next()) {
+      if (debug !== undefined) emitDebug(debug, { kind: 'token', token });
       if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
       pending.last = token;
       pending.onToken(token);
@@ -639,9 +654,16 @@ export class Session {
     else this.finish(error ?? new AseError('ECLOSED', 'the server closed the connection'));
   }
 
+  private setState(to: SessionState): void {
+    const from = this.currentState;
+    this.currentState = to;
+    const { debug } = this.config;
+    if (debug !== undefined && from !== to) emitDebug(debug, { kind: 'state', from, to });
+  }
+
   private finish(error: AseError | undefined): void {
     if (this.currentState === 'closed') return;
-    this.currentState = 'closed';
+    this.setState('closed');
     const pending = this.pending;
     this.pending = undefined;
     pending?.reject(error ?? new AseError('ECLOSED', 'the connection was closed'));

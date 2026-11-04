@@ -3,6 +3,7 @@
 // encryption, timeouts per request, type mapping...) join as they land.
 
 import { hostname } from 'node:os';
+import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
@@ -83,6 +84,20 @@ export interface ConnectOptions {
   readonly socket?: SocketFactory;
   /** Aborts the connect, which then rejects with `ECANCEL`. No effect once connected. */
   readonly signal?: AbortSignal;
+  /**
+   * Hears every packet sent and received (`{ kind: 'packet', dir, bytes }`),
+   * every token the server sends (`{ kind: 'token', token }`) and every
+   * change of state (`{ kind: 'state', from, to }`), as they happen, from
+   * the first byte of the login. `sybase-ase-node/debug` turns the packets
+   * into a capture file that `tools/capture-dump.mjs` reads.
+   *
+   * The packets hold everything sent, the login's password included when it
+   * goes in clear (`passwordEncryption: 'disable'`, or a server too old to
+   * encrypt it): keep recordings private. The hook must not throw; if it
+   * does, the error is rethrown as an uncaught exception and the
+   * connection carries on.
+   */
+  readonly debug?: DebugHook;
 }
 
 export const DEFAULT_PORT = 5000;
@@ -120,6 +135,9 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
+  if (options.debug !== undefined && typeof options.debug !== 'function') {
+    throw new TypeError('debug must be a function');
+  }
   return {
     host,
     port,
@@ -143,6 +161,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     signal: options.signal,
     socket: options.socket,
     byteOrder: 'le',
+    debug: options.debug,
   };
 }
 

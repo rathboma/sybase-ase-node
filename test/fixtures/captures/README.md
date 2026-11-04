@@ -15,6 +15,7 @@ For an independent decode use `tools/capture-to-pcap.mjs` + tshark.
 | `jconnect/` | jConnect 16.0 SP02 PL02 (`jconn4.jar`) | same | **big** | `tools/capture-reference.sh jconnect` |
 | `jtds/` | jTDS 1.3.1 | same | little | `tools/capture-reference.sh jtds` |
 | `ase157/` | jConnect 16.0 SP02 PL02 | ASE 15.7 ESD#1, **utf8** server charset (`datagrip/sybase:15.7`, compose profile `ase157`) | big | `ASE_PORT=5015 ASE_PASSWORD=password tools/capture-sql.sh -o ... "<sql>"` |
+| `node-spike/` | the due-diligence spike: a dependency-free Node client, since retired (its login is `node-spike` 0.1.0.0) | ASE 16.0 SP03 PL02, iso_1 | little | can't be: converted from the spike's hex dumps (see below) |
 
 Scenarios (see `tools/jdbc-capture/Scenarios.java` for the exact SQL):
 `select1`, `alltypes` (one column per ASE type, with boundary values),
@@ -42,6 +43,17 @@ One-off captures, made with `tools/capture-sql.sh` against ASE 16.0 SP03
 | `jconnect/browse-compute.jsonl` | `tools/capture-sql.sh "create table #b (id int primary key, v varchar(10) null, ts timestamp) insert ... select v, v as alias, id+1 from #b for browse select name, dbid from master..sysdatabases where dbid < 5 order by dbid compute sum(dbid), max(dbid) compute count(dbid) by dbid"` | TABNAME, COLINFO, hidden columns; ALTNAME, ALTFMT, ORDERBY, ALTROW (wide session) |
 | `isql/browse.jsonl` | `tools/capture-sql.sh -c isql` with the same table and `select v, v as alias, id+1 from #b for browse` | the same in a narrow (ROWFMT) session |
 | `isql/compute.jsonl` | `tools/capture-sql.sh -c isql` with the same `compute` select | the same in a narrow session |
+
+Converted captures (from the hex dumps written during due diligence, before
+the proxy existed, so `t` is 0 throughout):
+
+| File | What it shows |
+|---|---|
+| `node-spike/login-select1.jsonl` | the golden plaintext login (iso_1, packet size 2048) the login record encoder reproduces byte for byte, a `select`, and the logout |
+| `node-spike/login-encrypt3.jsonl` | an ENCRYPT3 login: the key offer arriving as a 0x04 packet continued by a 0x0F one (01 §2.1); the nonce and ciphertext differ on every run |
+| `node-spike/cancel-attention.jsonl` | an attention during `waitfor delay`, its `DONE(ATTN)`, then a query on the same connection |
+| `isql/ctlib-plaintext-login.jsonl` | Open Client 16 `isql -Usa -Psybase`, through a logging proxy: with capability 106 the server pushes its RSA key into a plaintext login too (01 §5.4) |
+| `isql/ctlib-encrypted-login.jsonl` | the same with `-X`: the ENCRYPT4 exchange (MSG 35) |
 
 Notes:
 - Each file holds one connection (`conn: 1`) from login to logout. jConnect

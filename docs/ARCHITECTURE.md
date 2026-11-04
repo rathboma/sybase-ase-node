@@ -311,17 +311,39 @@ Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
 only after the response is drained to its final DONE, so the connection is
 always reusable after a server error.
 
-Observability: a `debug` hook in the config receives `{ kind: 'packet' |
-'token' | 'state', ... }` events. Node's `diagnostics_channel` is also
-supported for tracing. A small adapter turns packet events into the same
-JSONL format `tools/capture-proxy.mjs` writes, so traffic from our own driver
-can be diffed against jConnect's.
+Observability (`src/diagnostics.ts`, D31): the `debug` connect option is a
+function that hears `{ kind: 'packet', dir, bytes }` for every packet sent
+and received (header included, as on the wire), `{ kind: 'token', token }`
+for every server token as it is decoded, and `{ kind: 'state', from, to }`
+for every change of session state. Unset, it costs one check per event. The
+transport reports packets, the session tokens and states; an error the hook
+throws is rethrown as an uncaught exception and the driver carries on.
+
+```ts
+import { captureTraffic } from 'sybase-ase-node/debug';
+
+const capture = captureTraffic('session.jsonl');   // capture-proxy's JSONL
+const conn = await connect({ ...options, debug: capture.hook() });
+// ... then: node tools/capture-dump.mjs session.jsonl
+```
+
+`captureTraffic()` (`src/debug.ts`, the `sybase-ase-node/debug` entry
+point) writes the packet events in the format `tools/capture-proxy.mjs`
+writes, so our own traffic reads in `capture-dump.mjs`,
+`capture-to-pcap.mjs` and the test helpers, and can be diffed against
+jConnect's. For APM tools, `conn.query()` runs through the
+`sybase-ase-node:query` diagnostics_channel **tracing channel**
+(`tracing:sybase-ase-node:query:start`, `:end`, `:asyncStart`, `:asyncEnd`,
+`:error`) while it has subscribers, with a `QueryTraceContext` of `{ sql,
+connection, host, port, user, database, spid }` plus the `result` or
+`error`.
 
 ## Repository layout
 
 ```
 src/
-  index.ts  connection.ts  pool.ts  config.ts  errors.ts
+  index.ts  connection.ts  pool.ts  config.ts  errors.ts  result.ts
+  diagnostics.ts (debug events, tracing)  debug.ts (sybase-ase-node/debug)
   protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts
   types/    charset/  sql/  session/  transport/
 test/
@@ -331,5 +353,5 @@ test/
 tools/             capture-proxy.mjs, capture-to-pcap.mjs, capture-reference.sh, jdbc-capture/
 docker/            docker-compose.yml + init for the test server
 docs/              ARCHITECTURE.md, PLAN.md, TESTING.md, protocol/, research/
-spike/             throwaway proof-of-concept code from due diligence (not shipped)
+debug/             package.json stub resolving sybase-ase-node/debug without `exports`
 ```

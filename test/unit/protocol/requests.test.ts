@@ -9,7 +9,6 @@ import { encodeLanguage, LanguageStatus } from '../../../src/protocol/requests/l
 import { encodeLogout } from '../../../src/protocol/requests/logout.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { listCaptures, loadCapture } from '../../helpers/captures.ts';
-import { loadSpikeCapture } from '../../helpers/spike.ts';
 
 const captures = listCaptures().map((file) => loadCapture(file));
 
@@ -28,7 +27,7 @@ const languageRequests = captures.flatMap((capture) =>
 describe('encodeLanguage', () => {
   it('has requests from every client to compare with', () => {
     const clients = new Set(languageRequests.map((r) => r.file.split(/[\\/]/).at(-2)));
-    expect(clients).toEqual(new Set(['isql', 'jconnect', 'jtds', 'ase157']));
+    expect(clients).toEqual(new Set(['isql', 'jconnect', 'jtds', 'ase157', 'node-spike']));
   });
 
   it('matches every LANGUAGE request in the captures', () => {
@@ -61,9 +60,9 @@ describe('encodeLogout', () => {
   });
 
   it('is the golden capture packet once framed', () => {
-    const last = loadSpikeCapture('login-select1')
-      .filter((p) => p.dir === 'c2s')
-      .at(-1);
-    expect(new PacketWriter(2048).encode(PacketType.NORMAL, encodeLogout())).toEqual([last?.bytes]);
+    const last = loadCapture('node-spike/login-select1').messages.c2s.at(-1)?.packets;
+    expect(new PacketWriter(2048).encode(PacketType.NORMAL, encodeLogout())).toEqual(
+      last?.map((p) => p.bytes),
+    );
   });
 });

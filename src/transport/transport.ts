@@ -3,6 +3,7 @@
 // into packets, and reports the end of the stream once, with the reason.
 
 import type { Duplex } from 'node:stream';
+import { type DebugHook, emitDebug } from '../diagnostics.ts';
 import { AseError, isAseError } from '../errors.ts';
 import type { Packet } from '../protocol/packet-reader.ts';
 import { PacketReader } from '../protocol/packet-reader.ts';
@@ -28,11 +29,14 @@ export class Transport {
   private readonly handler: TransportHandler;
   private readonly reader = new PacketReader();
   private readonly writer = new PacketWriter();
+  private readonly debug: DebugHook | undefined;
   private done = false;
 
-  constructor(stream: Duplex, handler: TransportHandler) {
+  /** `debug` hears every packet sent and received, before the handler sees a received one. */
+  constructor(stream: Duplex, handler: TransportHandler, debug?: DebugHook) {
     this.stream = stream;
     this.handler = handler;
+    this.debug = debug;
     stream.on('data', this.onData);
     stream.on('end', this.onEnd);
     stream.on('close', this.onClose);
@@ -58,9 +62,12 @@ export class Transport {
   /** Writes one message as packets of type `type`, in a single write. Throws `ECLOSED` once closed. */
   send(type: number, payload: Uint8Array): void {
     if (this.done) throw new AseError('ECLOSED', 'the connection is closed');
-    const stream = this.stream;
+    const { stream, debug } = this;
     stream.cork();
-    for (const packet of this.writer.encode(type, payload)) stream.write(packet);
+    for (const packet of this.writer.encode(type, payload)) {
+      stream.write(packet);
+      if (debug !== undefined) emitDebug(debug, { kind: 'packet', dir: 'c2s', bytes: packet });
+    }
     stream.uncork();
   }
 
@@ -87,7 +94,12 @@ export class Transport {
     if (this.done) return;
     try {
       this.reader.push(chunk);
+      const debug = this.debug;
       for (let packet = this.reader.next(); packet !== undefined; packet = this.reader.next()) {
+        if (debug !== undefined) {
+          const bytes = Buffer.concat([packet.header, packet.payload]);
+          emitDebug(debug, { kind: 'packet', dir: 's2c', bytes });
+        }
         this.handler.packet(packet);
         if (this.done) return;
       }
