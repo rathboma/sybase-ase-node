@@ -10,7 +10,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { resolveConfig } from '../../src/config.ts';
 import type { Token } from '../../src/protocol/tokens/decoders.ts';
-import type { RowFormatToken } from '../../src/protocol/tokens/rowfmt.ts';
+import { ColumnStatus, type RowFormatToken } from '../../src/protocol/tokens/rowfmt.ts';
 import { openSession, type Session } from '../../src/session/session.ts';
 import { DataType, dataTypeName } from '../../src/types/datatypes.ts';
 import type { Value } from '../../src/types/values.ts';
@@ -175,9 +175,10 @@ describeIntegration('wire types', () => {
       ...(notNull === undefined ? [] : [[type, 'not null', dataTypeName(wide(notNull)), userType]]),
       ...(nullable === undefined ? [] : [[type, 'null', dataTypeName(wide(nullable)), userType]]),
     ]);
-    const received = format.columns.map((c, i) => [
-      expected[i]?.[0],
-      c.column?.startsWith('n') ? 'not null' : 'null',
+    // The type from the column's name, its nullability from the status bit.
+    const received = format.columns.map((c) => [
+      WIRE_TYPES[Number(c.column?.slice(1))]?.[0],
+      (c.status & ColumnStatus.NULL_ALLOWED) === 0 ? 'not null' : 'null',
       dataTypeName(c.dataType),
       c.userType,
     ]);
@@ -204,7 +205,14 @@ describeIntegration('wire types', () => {
     expect((locator as Buffer).length).toBe(24);
   });
 
-  it('of literals of the types that have no column form: always the "N" token or wider', async () => {
+  it('of a NULL locator: NULL, and the row read to its end', async () => {
+    // A NULL locator has a locator length of 0 (LIVE).
+    const s = await session();
+    const { rows } = await select(s, 'declare @l text_locator select @l as l, 1 as after');
+    expect(rows).toEqual([[null, 1]]);
+  });
+
+  it('of literals: the fixed tokens, and UTF-16 for a character outside the BMP', async () => {
     const s = await session();
     const { format } = await select(
       s,
@@ -437,6 +445,11 @@ const ROUND_TRIPS: RoundTrip[] = [
       [`0x${'ab'.repeat(300)}`, Buffer.alloc(300, 0xab)],
     ],
   ],
+  // Over 255 bytes: LONGCHAR and LONGBINARY whatever the charset (02 §2.4). The
+  // lengths are bytes, so the é (two in utf8) keeps it within 300 on a utf8 server.
+  ['char(300)', [["replicate('c', 300)", 'c'.repeat(300)]]],
+  ['varchar(300)', [["replicate('v', 298) + 'é'", `${'v'.repeat(298)}é`]]],
+  ['binary(300)', [[`0x${'0102'.repeat(150)}`, Buffer.from('0102'.repeat(150), 'hex')]]],
   [
     'text',
     [
@@ -493,6 +506,75 @@ describeIntegration('round trips', () => {
     expect(more).toEqual([]);
     expect(length).toBe(image.length);
     expect(Buffer.isBuffer(value) && value.equals(image)).toBe(true);
+  });
+
+  it('NOT NULL columns of the fixed-length types, with bytes that show the byte order', async () => {
+    // A nullable column comes as the "N" token; these come as the fixed ones (02 §2.4).
+    const s = await session();
+    const { format, rows } = await select(
+      s,
+      `create table #fix (si smallint, i int, bi bigint, us unsigned smallint, ui unsigned int,
+         ubi unsigned bigint, r real, f float, m money, sm smallmoney, dt datetime,
+         sdt smalldatetime, d date, t time, ts timestamp)
+       insert #fix (si, i, bi, us, ui, ubi, r, f, m, sm, dt, sdt, d, t) values (
+         -258, -16909060, -72623859790382856, 258, 2147549699, 9223654062804763655,
+         -1.25, 3.0e-5, -1234567.8901, 1234.5678, '1900-01-02 01:02:03.330',
+         '1900-01-02 01:02', '2026-10-12', '13:14:15.996')
+       select * from #fix`,
+    );
+    expect(NAMES(format.columns.map((c) => c.dataType))).toEqual(
+      NAMES([
+        DataType.INT2,
+        DataType.INT4,
+        DataType.INT8,
+        DataType.UINT2,
+        DataType.UINT4,
+        DataType.UINT8,
+        DataType.FLT4,
+        DataType.FLT8,
+        DataType.MONEY,
+        DataType.SHORTMONEY,
+        DataType.DATETIME,
+        DataType.SHORTDATE,
+        DataType.DATE,
+        DataType.TIME,
+        DataType.VARBINARY,
+      ]),
+    );
+    const [row = [], ...more] = rows;
+    expect(more).toEqual([]);
+    expect(row.slice(0, -1)).toEqual([
+      -258,
+      -16909060,
+      -72623859790382856n,
+      258,
+      2147549699,
+      9223654062804763655n,
+      -1.25,
+      3.0e-5,
+      '-1234567.8901',
+      '1234.5678',
+      new Date('1900-01-02T01:02:03.330Z'),
+      new Date('1900-01-02T01:02:00.000Z'),
+      new Date('2026-10-12T00:00:00.000Z'),
+      new Date('1900-01-01T13:14:15.996Z'),
+    ]);
+    // timestamp: an opaque 8-byte row version, never a date (02 §3.10).
+    expect(row.at(-1)).toBeInstanceOf(Buffer);
+    expect((row.at(-1) as Buffer).length).toBe(8);
+  });
+
+  it('a value cut to nothing by set textsize: empty, not NULL', async () => {
+    const s = await session();
+    const { rows } = await select(
+      s,
+      `create table #cut (u unitext null)
+       insert #cut values ('abc')
+       set textsize 1
+       select u, datalength(u) from #cut
+       set textsize 2147483647`,
+    );
+    expect(rows).toEqual([['', 6]]);
   });
 
   it('NOT NULL char and unichar come blank-padded', async () => {

@@ -144,11 +144,14 @@ const TEXT_TIMESTAMP_LENGTH = 8;
 /**
  * Reads one value of a ROW, ALTROW or PARAMS token, as `format` describes
  * it. In every type with a length before the data, a length of 0 means
- * NULL (02 §0.3), and so does a text pointer of length 0. A datatype with
- * no known framing is `EPROTOCOL`: there's no finding where its value ends.
+ * NULL (02 §0.3). A datatype with no known framing is `EPROTOCOL`: there's
+ * no finding where its value ends.
  *
  * TEXT, IMAGE, UNITEXT and XML values are their data, without the text
- * pointer and timestamp (02 §3.12). BLOB values are read by `readBlob`.
+ * pointer and timestamp (02 §3.12). For them a text pointer of length 0 is
+ * NULL; a pointer with no data after it is an empty value, which only a
+ * `set textsize` too small for one character gives (LIVE). BLOB values are
+ * read by `readBlob`.
  */
 export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseContext): Value {
   if ((format.status & COLUMN_STATUS) !== 0 && (reader.u8() & STATUS_NULL) !== 0) return null;
@@ -173,8 +176,7 @@ export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseCon
       const pointer = reader.u8();
       if (pointer === 0) return null;
       reader.skip(pointer + TEXT_TIMESTAMP_LENGTH);
-      length = reader.u32();
-      break;
+      return decode(reader, reader.u32(), format, ctx);
     }
     case 'blob':
       return readBlob(reader, format.blobType ?? 0, ctx);

@@ -3,9 +3,10 @@
 // the data in chunks. The blob type in the format says what the data is:
 // text in the session charset (3), bytes (4), UTF-16 in the session byte
 // order or UTF-8 (5, by serialization), a serialized Java object (1, 2).
-// ASE sends BLOB columns only for Java objects and, under `set
-// send_locator on`, LOB locators; locators stay opaque bytes until the
-// locator API (post-1.0).
+// ASE sends BLOB columns for Java objects and LOB locators: a selected
+// locator variable or expression (`set send_locator on` needs request
+// capability 101, which the driver leaves off). Locators stay opaque
+// bytes until the locator API (post-1.0).
 
 import { decodeUtf16 } from '../charset/utf16.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
@@ -42,8 +43,9 @@ function isLocator(blobType: number): boolean {
 /**
  * One BLOB value of blob type `blobType`. No chunks is NULL (LIVE, for
  * parameters). A locator gives the locator's bytes, whatever its chunks
- * hold; a serialization the driver can't decode (Java, SCSU) gives the
- * data's bytes.
+ * hold, and a NULL locator has none (LIVE: a NULL `text_locator` variable
+ * has locator length 0). A serialization the driver can't decode (Java,
+ * SCSU) gives the data's bytes.
  */
 export function readBlob(
   reader: ByteReader,
@@ -64,7 +66,7 @@ export function readBlob(
     if (length > 0) chunks.push(reader.view(length));
     if ((header & BLOB_MORE) === 0) break;
   }
-  if (locator !== undefined) return locator;
+  if (locator !== undefined) return locator.length === 0 ? null : locator;
   if (chunks.length === 0) return null;
   const data = Buffer.concat(chunks);
   if (blobType === BlobType.LONG_CHAR && serialization === NATIVE) return ctx.decodeText(data);

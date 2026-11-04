@@ -1,6 +1,7 @@
-// The core value decoders (docs/protocol/02-datatypes.md §3.2-3.10) on the
-// golden byte vectors of 02 Appendix A, in both byte orders and at every
-// chunk boundary, plus property tests for datetime ticks and numeric
+// The value decoders (docs/protocol/02-datatypes.md §3.2-3.15) on the
+// golden byte vectors of 02 Appendix A, plus synthetic ones for what the
+// appendix lacks, in both byte orders and at every chunk boundary, and
+// property tests for datetime ticks, bigdatetime microseconds and numeric
 // extremes. result-captures.test.ts checks the same decoders on real data.
 
 import fc from 'fast-check';
@@ -183,6 +184,42 @@ const VECTORS: Vector[] = [
     write: (w) => w.u8(1).u8(255),
     le: '01ff',
     value: 255,
+  },
+  // Asymmetric bytes and the high bit set, so a byte-order slip shows.
+  {
+    name: 'usmallint 0x0102',
+    format: t(DataType.UINT2),
+    write: (w) => w.u16(0x0102),
+    le: '0201',
+    value: 0x0102,
+  },
+  {
+    name: 'UINTN(2) 0x8001',
+    format: t(DataType.UINTN, 2),
+    write: (w) => w.u8(2).u16(0x8001),
+    le: '020180',
+    value: 0x8001,
+  },
+  {
+    name: 'uint 0x80010203',
+    format: t(DataType.UINT4),
+    write: (w) => w.u32(0x8001_0203),
+    le: '03020180',
+    value: 0x8001_0203,
+  },
+  {
+    name: 'ubigint 0x0102030405060708',
+    format: t(DataType.UINT8),
+    write: (w) => w.u64(0x0102_0304_0506_0708n),
+    le: '0807060504030201',
+    value: 0x0102_0304_0506_0708n,
+  },
+  {
+    name: 'UINTN(8) 0x8001020304050607',
+    format: t(DataType.UINTN, 8),
+    write: (w) => w.u8(8).u64(0x8001_0203_0405_0607n),
+    le: '080706050403020180',
+    value: 0x8001_0203_0405_0607n,
   },
   {
     name: 'UINTN NULL',
@@ -701,16 +738,38 @@ const VECTORS: Vector[] = [
     value: null,
   },
   {
-    name: 'text locator (set send_locator on): the locator',
+    name: 'text locator: the locator',
     format: blob(6),
     write: (w) => w.u8(0).u16(0).i64(7n).u16(LOCATOR.length).bytes(LOCATOR).u32(0),
     le: `00000007000000000000001800${LOCATOR.toString('hex')}00000000`,
     value: LOCATOR,
   },
+  {
+    name: 'NULL text locator: no locator bytes (LIVE)',
+    format: blob(6),
+    write: (w) => w.u8(0).u16(0).i64(0n).u16(0).u32(0),
+    le: '00'.repeat(17),
+    value: null,
+  },
+  // A text pointer with no data: a value cut to nothing by `set textsize`, not NULL (LIVE).
+  {
+    name: 'unitext cut to no data',
+    format: textPtr(DataType.UNITEXT),
+    write: (w) => w.u8(16).bytes(POINTER).bytes(TIMESTAMP).u32(0),
+    le: `10${POINTER.toString('hex')}${TIMESTAMP.toString('hex')}00000000`,
+    value: '',
+  },
+  {
+    name: 'image cut to no data',
+    format: textPtr(DataType.IMAGE),
+    write: (w) => w.u8(16).bytes(POINTER).bytes(TIMESTAMP).u32(0),
+    le: `10${POINTER.toString('hex')}${TIMESTAMP.toString('hex')}00000000`,
+    value: Buffer.alloc(0),
+  },
 ];
 
-describe('golden vectors (02 Appendix A)', () => {
-  it.each(VECTORS)('$name: the LE bytes are the ones the server sent', ({ write, le }) => {
+describe('golden vectors (02 Appendix A, and synthetic ones)', () => {
+  it.each(VECTORS)('$name: the LE bytes are as listed', ({ write, le }) => {
     const w = new ByteWriter('le');
     write(w);
     expect(w.toBuffer().toString('hex')).toBe(le);
@@ -756,11 +815,10 @@ describe.each(ORDERS)('value decoders (%s)', (order) => {
   });
 
   it('rejects UTF-16 data of an odd length', () => {
-    const reader = new ByteReader(order);
-    reader.push(new ByteWriter(order).u32(3).bytes(Buffer.from('610062', 'hex')).toBuffer());
-    expect(() =>
-      readValue(reader, { status: 0, userType: 35, ...unichar(20) }, createParseContext(order)),
-    ).toThrow(/UTF-16 data can't be 3 bytes long/);
+    const bytes = new ByteWriter(order).u32(3).bytes(Buffer.from('610062', 'hex')).toBuffer();
+    expect(() => decodeBytes(order, unichar(20), bytes)).toThrow(
+      /UTF-16 data can't be 3 bytes long/,
+    );
   });
 
   it.each([
@@ -774,12 +832,10 @@ describe.each(ORDERS)('value decoders (%s)', (order) => {
     ['BIGDATETIMEN', 4, DataType.BIGDATETIMEN],
     ['BIGTIMEN', 4, DataType.BIGTIMEN],
   ])('%s: rejects a value of length %i', (name, length, dataType) => {
-    const reader = new ByteReader(order);
-    reader.push(new ByteWriter(order).u8(length).zeros(length).toBuffer());
-    const format = { status: 0, userType: 0, dataType, length: 8 };
+    const bytes = new ByteWriter(order).u8(length).zeros(length).toBuffer();
     let thrown: unknown;
     try {
-      readValue(reader, format, createParseContext(order));
+      decodeBytes(order, { dataType, length: 8 }, bytes);
     } catch (error) {
       thrown = error;
     }
@@ -846,10 +902,8 @@ describe('bigdatetime and bigtime microseconds', () => {
   const floorDiv = (a: bigint, b: bigint): bigint => (a < 0n ? -((-a + b - 1n) / b) : a / b);
 
   function decodeU64(order: ByteOrder, dataType: number, us: bigint): Date {
-    const reader = new ByteReader(order);
-    reader.push(new ByteWriter(order).u8(8).u64(us).toBuffer());
-    const format = { status: 0, userType: 0, dataType, length: 8, scale: 6 };
-    return readValue(reader, format, createParseContext(order)) as Date;
+    const bytes = new ByteWriter(order).u8(8).u64(us).toBuffer();
+    return decodeBytes(order, { dataType, length: 8, scale: 6 }, bytes) as Date;
   }
 
   it.each(ORDERS)('every bigdatetime is the unix time it stands for, to the ms (%s)', (order) => {

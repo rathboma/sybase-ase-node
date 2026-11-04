@@ -417,7 +417,7 @@ These mirror the character types:
 
 - **Decision rule:** if `type == 0xE1 && (usertype == 34 || usertype == 35)`, decode as UTF-16; otherwise treat it as bytes (spec p.173; `AdoNetCore/Internal/ValueReader.cs:194-205`; `FreeTDS/src/tds/data.c:363-368`).
 - **Byte order:** the **client's byte order**. LIVE: `中éa` was `2d4e e900 6100` under LE and `4e2d 00e9 0061` under BE. The spec says the same for BLOB unichar ("byte-order identical to that of the client", spec p.191; `AdoNetCore/Enum/SerializationType.cs:11`). thda and FreeTDS hard-code UTF-16LE (`thda_tds/types.go:563,659`; `FreeTDS/src/tds/token.c:3228-3241`). That is only correct for LE logins.
-- **Non-BMP characters** arrive as surrogate pairs. LIVE: `to_unichar(128512)` → `3dd8 00de`, with `datalength` 4. The format said `maxlen 2` while the row carried 4 bytes, so **never trust maxlen**. Decode with `Buffer#toString('utf16le')` (for BE, `swap16()` a copy first), which keeps lone surrogates as ASE stored them. `TextDecoder('utf-16le')` replaces them with U+FFFD, even with `fatal: false`. An odd byte count is malformed.
+- **Non-BMP characters** arrive as surrogate pairs. LIVE: `to_unichar(128512)` → `3dd8 00de`, with `datalength` 4. The format said `maxlen 2` while the row carried 4 bytes, so **never trust maxlen**. Decode with `Buffer#toString('utf16le')` (for BE, `swap16()` a copy first), which keeps a lone surrogate as it is; `TextDecoder('utf-16le')` replaces it with U+FFFD, even with `fatal: false`. That is only defensive: ASE refuses to make one (LIVE, 16.0 and 15.7: `to_unichar(55357)` fails with "not permitted to create Unicode expression with only half of a surrogate pair", `convert(univarchar(4), 0x3dd8)` with "Illegal byte sequence", and `substring(to_unichar(128512), 1, 1)` is NULL). An odd byte count is malformed; ASE cuts and pads to whole code units.
 - **Concatenation truncates:** the result of `to_unichar(128512) + to_unichar(20013)` is two code units wide, so the emoji fills it and `中` is dropped (LIVE: `datalength` 4). That is the server, not the decoder; a utf8 literal `'😀中'` arrives whole.
 - **Padding:** a `unichar(n) NOT NULL` value is padded with U+0020 to n characters. A nullable unichar or univarchar has trailing blanks stripped, and `''` arrives as one U+0020 (LIVE).
 - **Lengths** in the format are bytes. LIVE: univarchar(10) has maxlen 20.
@@ -452,7 +452,7 @@ LIVE examples:
 
 Notes:
 
-- **Truncation:** values are cut to `@@textsize` with no warning. LIVE: after `set textsize 100`, a 16 384-byte text came back as 100 bytes and the format maxlen was 100. Run `set textsize 2147483647` after login, or send OPTIONCMD `TDS_OPT_TEXTSIZE` (2), and expose it as an option. The token document owns OPTIONCMD.
+- **Truncation:** values are cut to `@@textsize` with no warning. LIVE: after `set textsize 100`, a 16 384-byte text came back as 100 bytes and the format maxlen was 100. A textsize too small for one character leaves a valid pointer with `datalen 0`: LIVE, `set textsize 1` and a unitext `'abc'` (`datalength` 6) arrived that way. That is an empty value, not NULL; only `txtptrlen 0` is NULL. Run `set textsize 2147483647` after login, or send OPTIONCMD `TDS_OPT_TEXTSIZE` (2), and expose it as an option. The token document owns OPTIONCMD.
 - **unitext without capability 80:** if request bit 80 (DATA_UNITEXT) is **not** set, `unitext` arrives as **IMAGE with usertype 20**. It cannot be told apart from a real image column, even though it holds UTF-16 (LIVE). Response bit 54 (NOUNITEXT) is acknowledged but changed nothing. Always request bit 80.
 - **XML:** XML (0xA3) has the same layout as TEXT (spec p.188-189). ASE 16 returns `text`/`image` from its XML functions. In the test containers XML services were unlicensed (error 14906 "XML option not enabled or not licensed", on 16.0 and 15.7), so the 0xA3 token could not be produced. Decode XML exactly like TEXT (the driver does, unit-tested only). **VERIFY LIVE** on a server with XML services: `select xmlparse('<a/>')`, and check whether any column ever comes back as 0xA3.
 
@@ -538,7 +538,7 @@ Locators appear when request capability **LOBLOCATOR (101)** is granted (ASE 16 
 
 - **NULL:** a NULL LOB column under `send_locator` produced **length 0 with a valid locator**. NULL and empty cannot be told apart here (LIVE). **VERIFY LIVE** whether `TDS_OPT_LOBLOCATORFETCHSIZE` (OPTIONCMD 49) causes data chunks to be prefetched after the locator, and whether NULL becomes distinguishable: `set send_locator on` followed by OPTIONCMD with fetch size 1000, then `select tx from t`.
 - **go-dblib** reads the locator length directly after the serialization byte and skips both the class-id length and the 8-byte LOB length (`SAP_go-dblib/tds/field.go:911-923`). Live data shows those fields **are** present.
-- **Recommendation:** do not enable locators by default. Leave request bit 101 off unless a locator API (`return_lob`, `locator_literal`, …) is built. A user's `set send_locator on` would then still produce BLOB 6/7/8 columns, so the decoder must handle them. The driver returns the locator's bytes as a `Buffer` for now (PLAN D32); a locator API would return an opaque `AseLobLocator { kind, length: bigint, bytes: Buffer }`.
+- **Recommendation:** do not enable locators by default. Leave request bit 101 off unless a locator API (`return_lob`, `locator_literal`, …) is built. Without it the server refuses `set send_locator on` (LIVE, 16.0 and 15.7: "cannot be executed because the client process does not have the capability to process LOB LOCATORs"), so locators reach the client only from locator variables and expressions, and the decoder must handle those. A NULL locator variable arrives with locator length 0, LOB length 0 and no chunks (LIVE). The driver returns the locator's bytes as a `Buffer`, and NULL for a NULL one, for now (PLAN D32); a locator API would return an opaque `AseLobLocator { kind, length: bigint, bytes: Buffer }`.
 
 ### 3.15 Legacy and odd tokens
 
@@ -759,7 +759,7 @@ Bit numbers follow spec Tables 10/11 (p.96-104) and `FreeTDS/include/freetds/enu
 | unitext as IMAGE usertype 36 | 67 IMAGE_NCHAR | 47 IMAGE_NONCHAR (not acknowledged) | no change observed |
 | BLOB 3 / 4 / 1-2 (send) | **55 OBJECT_CHAR, 57 OBJECT_BINARY**, 54 OBJECT_JAVA1 | 37, 39, 36 | n/a: BLOB parameters worked with these granted |
 | BLOB 5 ser 0 / 1 / 2 | **84 BLOB_NCHAR_16** (68 is obsolete), 69, 70 | 57 (48 obsolete), 49, 50 | ser 1 rejected even with 69 granted |
-| LOB locators (BLOB 6/7/8) | 101 LOBLOCATOR | 69 NOLOBLOCATOR | granted. Only used after `set send_locator on` |
+| LOB locators (BLOB 6/7/8) | 101 LOBLOCATOR | 69 NOLOBLOCATOR | granted. Without it, `set send_locator on` is refused, but a selected locator variable still arrives as BLOB 6/7/8 (LIVE) |
 | TEXT/IMAGE as RPC parameters | 95 RPCPARAM_LOB | 68 RPCPARAM_NOLOB | RPC TEXT parameters worked with 95 on; **VERIFY LIVE** with 95 off |
 | XML | 85 | 59 NOXML (not acknowledged) | 0xA3 never produced (§3.12) |
 | SINT1 | 82 (granted) | 55 | **sending SINT1 drops the connection** |
