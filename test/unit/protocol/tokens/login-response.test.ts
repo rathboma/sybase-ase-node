@@ -104,6 +104,7 @@ describe('login responses in the captures', () => {
     );
     expect(keys.map((k) => k.file).sort()).toEqual([
       'ase157/jconnect-encrypted-password.jsonl',
+      'isql/alltypes.jsonl',
       'isql/browse.jsonl',
       'isql/compute.jsonl',
       'isql/ctlib-encrypted-login.jsonl',
@@ -113,6 +114,7 @@ describe('login responses in the captures', () => {
       'isql/dml.jsonl',
       'isql/encrypted-password.jsonl',
       'isql/error.jsonl',
+      'isql/lob.jsonl',
       'isql/multi.jsonl',
       'isql/select1.jsonl',
       'isql/tx.jsonl',
