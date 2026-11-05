@@ -359,12 +359,12 @@ describe.each(ORDERS)('token decoders (%s)', (order) => {
     );
   });
 
-  it('gives the data of a datatype it has no decoder for yet as raw bytes', () => {
+  it('gives the data of a datatype without a decoder (INTERVAL) as raw bytes', () => {
     const format = token(TokenCode.PARAMFMT, (w) =>
-      param(w.u16(1), false, '@v', 0, 38, DataType.TIMEN, (i) => i.u8(4)),
+      param(w.u16(1), false, '@v', 0, 0, DataType.INTERVAL),
     );
-    const params = token(TokenCode.PARAMS, (w) => w.u8(4).u32(0x0102_0304));
-    const data = order === 'le' ? '04030201' : '01020304';
+    const params = token(TokenCode.PARAMS, (w) => w.u32(0x0102_0304).u32(0));
+    const data = order === 'le' ? '0403020100000000' : '0102030400000000';
     expect(parse(format, params)[1]).toEqual({
       type: 'PARAMS',
       values: [Buffer.from(data, 'hex')],

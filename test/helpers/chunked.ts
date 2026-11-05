@@ -3,6 +3,7 @@
 // boundaries on the wire (docs/protocol/01 §2.3), so every parser test goes
 // through here instead of feeding the input in one piece.
 
+import { isDeepStrictEqual } from 'node:util';
 import { expect } from 'vitest';
 
 /** Feeds `chunks` to a fresh parser, in order, and returns what it produced. */
@@ -76,9 +77,12 @@ function attempt<T>(run: ChunkRunner<T>, chunks: Buffer[]): Outcome<T> {
 }
 
 function expectSameOutcome<T>(actual: Outcome<T>, expected: Outcome<T>, label: string): void {
-  expect(comparable(actual), `${label} differs from the whole-input run`).toStrictEqual(
-    comparable(expected),
-  );
+  const [a, b] = [comparable(actual), comparable(expected)];
+  // Node's comparison first: Vitest's walks a Buffer byte by byte, which
+  // takes minutes over every split of a response with a LOB in it. Equal
+  // to Node is equal to Vitest; Vitest reports the difference otherwise.
+  if (isDeepStrictEqual(a, b)) return;
+  expect(a, `${label} differs from the whole-input run`).toStrictEqual(b);
 }
 
 // Errors compare by class, message and code (a stack trace or an identity

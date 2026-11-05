@@ -1,0 +1,22 @@
+// UTF-16, as unichar, univarchar and unitext travel whatever the session
+// charset (docs/protocol/02-datatypes.md §3.11-3.12): in the session byte
+// order, not always little-endian (LIVE under LE and BE logins), with
+// surrogate pairs for characters beyond the BMP.
+
+import { AseError } from '../errors.ts';
+import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
+
+/**
+ * The string of UTF-16 code units in `order`. A lone surrogate stays as it
+ * is, where `TextDecoder` would replace it with U+FFFD. ASE refuses to make
+ * one (LIVE), so that's only defensive. An odd byte count is `EPROTOCOL`:
+ * half a code unit is no text, and ASE cuts and pads to whole code units.
+ */
+export function decodeUtf16(bytes: Buffer, order: ByteOrder): string {
+  if (bytes.length % 2 !== 0) {
+    throw new AseError('EPROTOCOL', `UTF-16 data can't be ${bytes.length} bytes long`);
+  }
+  if (order === 'le') return bytes.toString('utf16le');
+  // A copy, as the bytes may be a view of a received packet.
+  return Buffer.from(bytes).swap16().toString('utf16le');
+}

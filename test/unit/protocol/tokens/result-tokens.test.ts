@@ -191,16 +191,8 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
       for (const d of data) w.bytes(d);
       w.i32(-7);
     });
-    // The datatypes without a decoder yet (M4.1) give their bytes as sent.
-    const undecoded = new Set<number>([
-      DataType.SINT1,
-      DataType.UINT2,
-      DataType.UINT4,
-      DataType.DATE,
-      DataType.TIME,
-      DataType.UINT8,
-      DataType.INTERVAL,
-    ]);
+    // INTERVAL, which has no decoder, gives its bytes as sent.
+    const undecoded = new Set<number>([DataType.INTERVAL]);
     const expected = fixed.map(([dataType], i) =>
       undecoded.has(dataType) ? data[i] : expect.anything(),
     );
@@ -222,7 +214,7 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
         text8(w, 'abc');
         w.u8(0);
         w.u8(3).bytes(Buffer.from([0, 0x01, 0x00]));
-        w.u8(8).bytes(Buffer.alloc(8, 7));
+        w.u8(8).u64(0x00e3_3a66_229d_3a00n);
         w.u8(2).i16(-3);
         w.u8(0);
       }),
@@ -230,7 +222,7 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     expect(rows[1]).toEqual({
       type: 'ROW',
       // numeric(4,1): sign 0, big-endian magnitude 256 at scale 1.
-      values: ['abc', null, '25.6', Buffer.alloc(8, 7), -3, null],
+      values: ['abc', null, '25.6', new Date('2026-10-12T13:14:15.123Z'), -3, null],
     });
   });
 
@@ -243,15 +235,10 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     const long = Buffer.alloc(300, 0x61);
     const rows = parse(
       fmt,
-      row((w) =>
-        w.u32(long.length).bytes(long).u32(0).u32(4).bytes(Buffer.from('3dd8a9dc', 'hex')),
-      ),
+      row((w) => w.u32(long.length).bytes(long).u32(0).u32(4).u16(0xd83d).u16(0xdca9)),
     );
     // The format length of a unichar is no limit on its value's (02 §0.9).
-    expect(rows[1]).toEqual({
-      type: 'ROW',
-      values: ['a'.repeat(300), null, Buffer.from('3dd8a9dc', 'hex')],
-    });
+    expect(rows[1]).toEqual({ type: 'ROW', values: ['a'.repeat(300), null, '\u{1f4a9}'] });
   });
 
   it('frames text-pointer values: pointer, timestamp, u32 length; pointer length 0 is NULL', () => {
@@ -266,14 +253,12 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
         w.u8(16).bytes(Buffer.alloc(16, 0xa2)).bytes(Buffer.alloc(8, 0x51));
         w.u32(5).bytes(Buffer.from('hello'));
         w.u8(0);
-        w.u8(16).bytes(Buffer.alloc(24, 0xff)).u32(2).bytes(Buffer.from('a\0'));
+        w.u8(16).bytes(Buffer.alloc(24, 0xff)).u32(2).u16(0x61);
       }),
     );
     expect(rows[0]).toMatchObject({ columns: [{ tableName: '#tt', length: 32768 }, {}, {}] });
-    expect(rows[1]).toEqual({
-      type: 'ROW',
-      values: [Buffer.from('hello'), null, Buffer.from('a\0')],
-    });
+    // TEXT in the session charset, UNITEXT in UTF-16 in the session byte order.
+    expect(rows[1]).toEqual({ type: 'ROW', values: ['hello', null, 'a'] });
   });
 
   it('frames BLOB values: chunks until one without the high bit, no chunks as NULL', () => {
@@ -298,10 +283,8 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     expect(rows[0]).toMatchObject({
       columns: [{ blobType: 4, classId: '' }, { blobType: 1, classId: 'java.lang.String' }, {}],
     });
-    expect(rows[1]).toEqual({
-      type: 'ROW',
-      values: [Buffer.from([1, 2, 3]), null, Buffer.from('z')],
-    });
+    // Long binary as bytes, long char as text (02 §3.13).
+    expect(rows[1]).toEqual({ type: 'ROW', values: [Buffer.from([1, 2, 3]), null, 'z'] });
   });
 
   it('frames LOB locators and gives the locator (02 §3.14)', () => {

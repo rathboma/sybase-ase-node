@@ -139,16 +139,17 @@ describe('alltypes', () => {
     ['nullvc', 'varchar', DataType.VARCHAR, 2, true],
   ];
 
-  // The values of the core-type columns (M3.2), as jConnect printed them;
-  // `undefined` marks the columns M4.1 decodes (unsigned ints, date, time,
-  // bigdatetime, bigtime, unichar, univarchar), which are still bytes.
-  const core = (bigDateTime?: Date, bigTime?: Date): unknown[] => [
+  // The values, the same from all three clients: as jConnect printed them,
+  // with the time types on 1900-01-01 and bigdatetime and bigtime cut to
+  // the millisecond, which is all a Date holds (02 §3.7). jTDS gets those
+  // two as DATETIME, so they arrive cut to 1/300 s, which here is the same.
+  const values: unknown[] = [
     255,
     -32768,
     2147483647,
     -9223372036854775808n,
-    undefined,
-    undefined,
+    4294967295,
+    18446744073709551615n,
     1.5,
     -2.25e100,
     '-1234567890123456789012345678.0123456789',
@@ -157,45 +158,53 @@ describe('alltypes', () => {
     '214748.3647',
     new Date('2026-01-02T03:04:05.123Z'),
     new Date('2026-01-02T03:04:00.000Z'),
-    undefined,
-    undefined,
-    bigDateTime,
-    bigTime,
+    new Date('2026-01-02T00:00:00.000Z'),
+    new Date('1900-01-01T03:04:05.123Z'),
+    new Date('2026-01-02T03:04:05.123Z'),
+    new Date('1900-01-01T03:04:05.123Z'),
     true,
     'ab   ',
     'xyz',
-    undefined,
-    undefined,
+    // unichar(3) NOT NULL is blank-padded (02 §3.11).
+    'u  ',
+    'uni',
     Buffer.from('01020304', 'hex'),
     Buffer.from('deadbeef', 'hex'),
     null,
     null,
   ];
 
-  /** The row with the M4.1 columns blanked out where `expected` has `undefined`. */
-  const coreValues = (row: unknown[] | undefined, expected: unknown[]): unknown[] =>
-    (row ?? []).map((value, i) => (expected[i] === undefined ? undefined : value));
-
-  it('jconnect: one column per type, each read to the end of the row', () => {
-    const tokens = response('jconnect/alltypes', 'convert(tinyint, 255)');
+  it.each(['isql', 'jconnect'])('%s: one column per type, every one decoded', (client) => {
+    const tokens = response(`${client}/alltypes`, 'convert(tinyint, 255)');
     const [columns] = resultSets(tokens);
     expect(summary(columns ?? [])).toEqual(expected(DataType.BIGDATETIMEN, DataType.BIGTIMEN));
     expect(columns?.[8]).toMatchObject({ length: 17, precision: 38, scale: 10 });
     expect(columns?.[16]).toMatchObject({ length: 8, scale: 6 });
-    const [row] = rows(tokens);
-    expect(coreValues(row, core())).toEqual(core());
+    expect(rows(tokens)).toEqual([values]);
   });
 
   it('jtds: without the BIGDATETIME capability they arrive as DATETIME, usertype kept', () => {
     const tokens = response('jtds/alltypes', 'convert(tinyint, 255)');
     const [columns] = resultSets(tokens);
     expect(summary(columns ?? [])).toEqual(expected(DataType.DATETIME, DataType.DATETIME));
-    const [row, ...more] = rows(tokens);
-    expect(more).toEqual([]);
-    // As DATETIME, bigdatetime and bigtime lose their microseconds; bigtime
-    // is a time on 1900-01-01 (02 §3.7).
-    const values = core(new Date('2026-01-02T03:04:05.123Z'), new Date('1900-01-01T03:04:05.123Z'));
-    expect(coreValues(row, values)).toEqual(values);
+    expect(rows(tokens)).toEqual([values]);
+  });
+});
+
+describe('lob', () => {
+  // A 5000-character text, a 3000-byte image and a unitext with é and 中:
+  // jConnect and jTDS inserted them as parameters, isql as literals.
+  it.each(['isql', 'jconnect', 'jtds'])('%s: text, image and unitext decoded whole', (client) => {
+    const tokens = response(`${client}/lob`, 'from #lob');
+    const [columns] = resultSets(tokens);
+    expect(columns?.map((c) => [c.type, c.wireType, c.userType, c.nullable])).toEqual([
+      ['int', DataType.INT4, 7, false],
+      ['int', DataType.INTN, 7, true],
+      ['text', DataType.TEXT, 19, true],
+      ['image', DataType.IMAGE, 20, true],
+      ['unitext', DataType.UNITEXT, 36, true],
+    ]);
+    expect(rows(tokens)).toEqual([[1, 5000, 'x'.repeat(5000), Buffer.alloc(3000), 'unitext é中']]);
   });
 });
 

@@ -141,7 +141,7 @@ The length-info classes:
 Notes on the classes:
 
 - **BIGDT:** the second byte is 6 in every live format. Its meaning is undocumented. AdoNetCore treats it as an unknown byte and always writes 6 (`AdoNetCore/Internal/FormatItem.cs:272-277,360-365`). go-dblib calls it "scale" (`SAP_go-dblib/tds/field.go:589-624`). thda calls it "precision" (`thda_tds/types.go:213-216`). FreeTDS sets precision = scale = 6 for these types (`FreeTDS/src/tds/data.c:335-339`). **Send 6.**
-- **TP:** `maxlen` equals the session's `@@textsize`. LIVE: it is 32768 by default and 100 after `set textsize 100`. The table name is the column's base table (for example `#tt`) and has length 0 for computed values (LIVE).
+- **TP:** `maxlen` equals the session's `@@textsize`. LIVE: it is 32768 by default and 100 after `set textsize 100`. For a TEXT column it is scaled by `@@client_csexpansion`, like char columns: LIVE, the driver's utf8 session on the iso_1 server (textsize 2147483647) got TEXT `maxlen 4294967294` and IMAGE/UNITEXT 2147483647, and 2147483647 for all three on the utf8 15.7 server (expansion 1). The table name is the column's base table (for example `#tt`) and has length 0 for computed values (LIVE).
 - **BLOB:** the class-ID length field is **always present**, even when it is 0. Spec p.190; LIVE locator formats are `06 0000`, `07 0000` and `08 0000`; `AdoNetCore/Internal/FormatItem.cs:252-255`.
 
 ### 2.2 Master table
@@ -299,7 +299,7 @@ Further facts:
 
 ### 3.4 BIT
 
-- One byte, 0 or 1 (spec p.176). ASE bit columns cannot be NULL, and ASE 16 does **not** grant BITN (request cap 50, LIVE).
+- One byte, 0 or 1 (spec p.176). ASE bit columns cannot be NULL (LIVE, 16.0 and 15.7: `bit null` in `create table` fails with "can't specify Null values on a column of type BIT"), and ASE 16 does **not** grant BITN (request cap 50, LIVE).
 - **Decode:** any nonzero value is true. AdoNetCore does this (`AdoNetCore/Internal/StreamReadExtensions.cs:9-12`); go-dblib only accepts 1 (`SAP_go-dblib/asetypes/goValue.go:114-118`).
 - **Encode a NULL boolean parameter:** there is no nullable bit token, so send `INTN(1)` with length 0 and let the server convert.
 
@@ -417,7 +417,8 @@ These mirror the character types:
 
 - **Decision rule:** if `type == 0xE1 && (usertype == 34 || usertype == 35)`, decode as UTF-16; otherwise treat it as bytes (spec p.173; `AdoNetCore/Internal/ValueReader.cs:194-205`; `FreeTDS/src/tds/data.c:363-368`).
 - **Byte order:** the **client's byte order**. LIVE: `中éa` was `2d4e e900 6100` under LE and `4e2d 00e9 0061` under BE. The spec says the same for BLOB unichar ("byte-order identical to that of the client", spec p.191; `AdoNetCore/Enum/SerializationType.cs:11`). thda and FreeTDS hard-code UTF-16LE (`thda_tds/types.go:563,659`; `FreeTDS/src/tds/token.c:3228-3241`). That is only correct for LE logins.
-- **Non-BMP characters** arrive as surrogate pairs. LIVE: `to_unichar(128512)` → `3dd8 00de`, with `datalength` 4. The format said `maxlen 2` while the row carried 4 bytes, so **never trust maxlen**. Decode with `TextDecoder('utf-16le')` (or swap first for BE) and keep lone surrogates (`fatal: false`).
+- **Non-BMP characters** arrive as surrogate pairs. LIVE: `to_unichar(128512)` → `3dd8 00de`, with `datalength` 4. The format said `maxlen 2` while the row carried 4 bytes, so **never trust maxlen**. Decode with `Buffer#toString('utf16le')` (for BE, `swap16()` a copy first), which keeps a lone surrogate as it is; `TextDecoder('utf-16le')` replaces it with U+FFFD, even with `fatal: false`. That is only defensive: ASE refuses to make one (LIVE, 16.0 and 15.7: `to_unichar(55357)` fails with "not permitted to create Unicode expression with only half of a surrogate pair", `convert(univarchar(4), 0x3dd8)` with "Illegal byte sequence", and `substring(to_unichar(128512), 1, 1)` is NULL). An odd byte count is malformed; ASE cuts and pads to whole code units.
+- **Concatenation truncates:** the result of `to_unichar(128512) + to_unichar(20013)` is two code units wide, so the emoji fills it and `中` is dropped (LIVE: `datalength` 4). That is the server, not the decoder; a utf8 literal `'😀中'` arrives whole.
 - **Padding:** a `unichar(n) NOT NULL` value is padded with U+0020 to n characters. A nullable unichar or univarchar has trailing blanks stripped, and `''` arrives as one U+0020 (LIVE).
 - **Lengths** in the format are bytes. LIVE: univarchar(10) has maxlen 20.
 - **Parameters:**
@@ -425,7 +426,7 @@ These mirror the character types:
   - LIVE: `uscalar(@p)` returned 20013 for U+4E2D under both LE and BE logins; usertype 34 also worked.
   - This is the only safe way to pass characters the server charset cannot hold (§5.3).
   - It is limited to 16 384 bytes like LONGBINARY. For longer values use BLOB BlobType 5.
-- **Implicit unichar:** in a utf8 session, ASE gives a string **literal** containing characters outside the server charset the type `univarchar`. LIVE: `select '中'` → LONGBINARY usertype 35. Decoders must expect UTF-16 from plain-looking queries.
+- **Implicit unichar:** in a utf8 session, ASE gives a string **literal** containing characters outside the server charset the type `univarchar`. LIVE: `select '中'` → LONGBINARY usertype 35. Decoders must expect UTF-16 from plain-looking queries. On a utf8 server the same literal is VARCHAR (LIVE, 15.7).
 - **Capability bits:** request bit 66 (NLBIN) and response bit 46 (NONLBIN) made **no difference** on ASE 16. The response bit is not acknowledged, and unichar always came as LONGBINARY 34/35 (LIVE).
 
 ### 3.12 TEXT, IMAGE, UNITEXT, XML (text-pointer types)
@@ -451,9 +452,9 @@ LIVE examples:
 
 Notes:
 
-- **Truncation:** values are cut to `@@textsize` with no warning. LIVE: after `set textsize 100`, a 16 384-byte text came back as 100 bytes and the format maxlen was 100. Run `set textsize 2147483647` after login, or send OPTIONCMD `TDS_OPT_TEXTSIZE` (2), and expose it as an option. The token document owns OPTIONCMD.
+- **Truncation:** values are cut to `@@textsize` with no warning. LIVE: after `set textsize 100`, a 16 384-byte text came back as 100 bytes and the format maxlen was 100. A textsize too small for one character leaves a valid pointer with `datalen 0`: LIVE, `set textsize 1` and a unitext `'abc'` (`datalength` 6) arrived that way. That is an empty value, not NULL; only `txtptrlen 0` is NULL. Run `set textsize 2147483647` after login, or send OPTIONCMD `TDS_OPT_TEXTSIZE` (2), and expose it as an option. The token document owns OPTIONCMD.
 - **unitext without capability 80:** if request bit 80 (DATA_UNITEXT) is **not** set, `unitext` arrives as **IMAGE with usertype 20**. It cannot be told apart from a real image column, even though it holds UTF-16 (LIVE). Response bit 54 (NOUNITEXT) is acknowledged but changed nothing. Always request bit 80.
-- **XML:** XML (0xA3) has the same layout as TEXT (spec p.188-189). ASE 16 returns `text`/`image` from its XML functions. In the test container XML services were unlicensed (error 14906), so the 0xA3 token could not be produced. Decode XML exactly like TEXT. **VERIFY LIVE** on a server with XML services: `select xmlparse('<a/>')`, and check whether any column ever comes back as 0xA3.
+- **XML:** XML (0xA3) has the same layout as TEXT (spec p.188-189). ASE 16 returns `text`/`image` from its XML functions. In the test containers XML services were unlicensed (error 14906 "XML option not enabled or not licensed", on 16.0 and 15.7), so the 0xA3 token could not be produced. Decode XML exactly like TEXT (the driver does, unit-tested only). **VERIFY LIVE** on a server with XML services: `select xmlparse('<a/>')`, and check whether any column ever comes back as 0xA3.
 
 Sending text-pointer types as parameters:
 
@@ -521,7 +522,7 @@ Results of BLOB parameters:
 
 ### 3.14 LOB locators (BLOB with BlobType 6/7/8)
 
-Locators appear when request capability **LOBLOCATOR (101)** is granted (ASE 16 grants it) and either `set send_locator on` is in effect or a `text_locator`/`image_locator`/`unitext_locator` value is selected.
+Locators appear when request capability **LOBLOCATOR (101)** is granted (ASE 16 grants it) and `set send_locator on` is in effect, or whenever a `text_locator`/`image_locator`/`unitext_locator` value is selected: LIVE (16.0 and 15.7), `declare @l text_locator select @l = create_locator(text_locator, …) select @l` arrived as BLOB 6 (7, 8 for the others) with usertype 0 and a 24-byte locator under the driver's capabilities, which leave bit 101 off.
 
 - **Format:** `24 06 0000` / `24 07 0000` / `24 08 0000` (text/image/unitext), with **usertype 0** (LIVE).
 - **Data** (LIVE, LE, after `set send_locator on`):
@@ -537,12 +538,12 @@ Locators appear when request capability **LOBLOCATOR (101)** is granted (ASE 16 
 
 - **NULL:** a NULL LOB column under `send_locator` produced **length 0 with a valid locator**. NULL and empty cannot be told apart here (LIVE). **VERIFY LIVE** whether `TDS_OPT_LOBLOCATORFETCHSIZE` (OPTIONCMD 49) causes data chunks to be prefetched after the locator, and whether NULL becomes distinguishable: `set send_locator on` followed by OPTIONCMD with fetch size 1000, then `select tx from t`.
 - **go-dblib** reads the locator length directly after the serialization byte and skips both the class-id length and the 8-byte LOB length (`SAP_go-dblib/tds/field.go:911-923`). Live data shows those fields **are** present.
-- **Recommendation:** do not enable locators by default. Leave request bit 101 off unless a locator API (`return_lob`, `locator_literal`, …) is built. A user's `set send_locator on` would then still produce BLOB 6/7/8 columns, so the decoder must handle them: return an opaque `AseLobLocator { kind, length: bigint, bytes: Buffer }`.
+- **Recommendation:** do not enable locators by default. Leave request bit 101 off unless a locator API (`return_lob`, `locator_literal`, …) is built. Without it the server refuses `set send_locator on` (LIVE, 16.0 and 15.7: "cannot be executed because the client process does not have the capability to process LOB LOCATORs"), so locators reach the client only from locator variables and expressions, and the decoder must handle those. A NULL locator variable arrives with locator length 0, LOB length 0 and no chunks (LIVE). The driver returns the locator's bytes as a `Buffer`, and NULL for a NULL one, for now (PLAN D32); a locator API would return an opaque `AseLobLocator { kind, length: bigint, bytes: Buffer }`.
 
 ### 3.15 Legacy and odd tokens
 
 - **SENSITIVITY (0x67) and BOUNDARY (0x68)** are laid out exactly like VARCHAR (spec p.186, 189). Decode them as strings. They only came from Secure SQL Server, and a server converts them to VARCHAR if the client clears request bits 45/46 (spec p.59 §19). go-dblib and FreeTDS both request them (`SAP_go-dblib/tds/conn.go:288-289`; `FreeTDS/src/tds/mem.c:778`), so keep them on.
-- **INTERVAL (0x2E)** is a fixed 8-byte token with no ASE 16 SQL type (spec p.181). Decode it as an int64 and expose it raw.
+- **INTERVAL (0x2E)** is a fixed 8-byte token with no ASE 16 SQL type (spec p.181). Its meaning is undocumented, so expose its 8 bytes raw (§4).
 - **VOID (0x1F)** has no data (spec p.171). It may appear in describe-input formats for unknown types. **VERIFY LIVE** with a dynamic prepare of `select ?` and describe-input.
 - **SINT1 (0xB0):** decode as int8; never send (§3.2).
 
@@ -740,6 +741,8 @@ Bit numbers follow spec Tables 10/11 (p.96-104) and `FreeTDS/include/freetds/enu
 
 **The surprising part (LIVE):** ASE 16 decides result types from the client's **request** datatype bits as well as from the response "NO…" bits. A missing request bit causes the same downgrade as the corresponding response bit.
 
+`test/integration/datatypes.test.ts` asserts the wire type and usertype of a NOT NULL and a nullable column of every type in `systypes` under the driver's capability set, on 16.0 and 15.7, so a capability change that downgrades one fails CI.
+
 | Datatype(s) | Request bit(s) — to send *and* to receive natively | Response bit to forbid | ASE 16 behaviour when absent (LIVE) |
 |---|---|---|---|
 | INT1/2/4, BIT, CHAR, VARCHAR, BINARY, VARBINARY, FLT4/8, MONEY/SHORTMONEY, DATETIME/SHORTDATE, NUMN, DECN, TEXT, IMAGE, INTN, DATETIMN, MONEYN | 10-32 | 4-26 | not tested (every client sets them) |
@@ -756,7 +759,7 @@ Bit numbers follow spec Tables 10/11 (p.96-104) and `FreeTDS/include/freetds/enu
 | unitext as IMAGE usertype 36 | 67 IMAGE_NCHAR | 47 IMAGE_NONCHAR (not acknowledged) | no change observed |
 | BLOB 3 / 4 / 1-2 (send) | **55 OBJECT_CHAR, 57 OBJECT_BINARY**, 54 OBJECT_JAVA1 | 37, 39, 36 | n/a: BLOB parameters worked with these granted |
 | BLOB 5 ser 0 / 1 / 2 | **84 BLOB_NCHAR_16** (68 is obsolete), 69, 70 | 57 (48 obsolete), 49, 50 | ser 1 rejected even with 69 granted |
-| LOB locators (BLOB 6/7/8) | 101 LOBLOCATOR | 69 NOLOBLOCATOR | granted. Only used after `set send_locator on` |
+| LOB locators (BLOB 6/7/8) | 101 LOBLOCATOR | 69 NOLOBLOCATOR | granted. Without it, `set send_locator on` is refused, but a selected locator variable still arrives as BLOB 6/7/8 (LIVE) |
 | TEXT/IMAGE as RPC parameters | 95 RPCPARAM_LOB | 68 RPCPARAM_NOLOB | RPC TEXT parameters worked with 95 on; **VERIFY LIVE** with 95 off |
 | XML | 85 | 59 NOXML (not acknowledged) | 0xA3 never produced (§3.12) |
 | SINT1 | 82 (granted) | 55 | **sending SINT1 drops the connection** |
@@ -817,13 +820,13 @@ What OCS isql 16 requests (LIVE capture): every bit above **except** 54 OBJECT_J
 
 Run these once the driver can execute queries (and RPC/dynamic SQL where noted):
 
-1. **XML token 0xA3** on a server with XML services. Run `select xmlparse('<a/>')` and `create table x(c xml)` if supported, and check the token and usertype.
+1. **XML token 0xA3** on a server with XML services. Run `select xmlparse('<a/>')` and `create table x(c xml)` if supported, and check the token and usertype. Neither test server can (M4.1: XML is unlicensed on 16.0 and 15.7).
 2. **TEXT/IMAGE parameters via dynamic SQL.** Prepare `insert #t values (?)` and execute with a TEXT (textptr-layout) parameter and with a BLOB parameter. Expect TEXT to behave like RPC (✓) or like language parameters (✗).
 3. **RPC TEXT parameters with request bit 95 cleared.** Repeat the RPC test from §3.12 with bit 95 off.
 4. **LONGCHAR 16 384-byte parameter cap on a 4/8/16 KiB-page server.** `select datalength(@p)` with a 20 000-byte LONGCHAR parameter.
 5. **`TDS_OPT_LOBLOCATORFETCHSIZE`**: does it prefetch chunks after the locator, and can NULL be told apart from empty for locators? Use `set send_locator on` plus OPTIONCMD 49.
 6. **`TDS_OPT_CHARSET` via OPTIONCMD (option 10):** does it emit a correct CHARSET ENVCHANGE, unlike `set char_convert` (§5.1)?
-7. **Server charset utf8:** expansion factor, LONGCHAR promotion for an iso_1 client, and whether the LOB-locator length is in characters or bytes. `select @@client_csexpansion` and `select datalength(c), char_length(c) from t` with multi-byte data.
+7. **Server charset utf8:** LONGCHAR promotion for an iso_1 client, and whether the LOB-locator length is in characters or bytes. `select datalength(c), char_length(c) from t` with multi-byte data. Answered for a utf8 client (LIVE, 15.7): `@@client_csexpansion` is 1, char/varchar arrive as CHAR/VARCHAR with byte lengths (a char(5) holds 5 bytes, so `'café!'` is cut to `'café'`), and nchar(3) has maxlen 9.
 8. **Index impact** of a univarchar (usertype 35) or bigdatetime parameter compared with varchar/datetime columns: `set showplan on`, then run the query with the parameter.
 9. **VOID (0x1F)** in describe-input/describe-output formats: dynamic prepare of `select ?`.
 10. **BLOB BlobType 5 serialization 2 (SCSU)**, and serialization 1 with request bit 70 instead of 69.

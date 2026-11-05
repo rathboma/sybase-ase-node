@@ -11,8 +11,8 @@
 #
 # Scenarios are the ones in tools/jdbc-capture/Scenarios.java, plus
 # encrypted-password (a jConnect and isql login with the password
-# encrypted). isql has only select1, multi, error, dml, tx and
-# encrypted-password. For one-off queries use tools/capture-sql.sh instead.
+# encrypted). isql has only select1, alltypes, multi, error, dml, tx, lob
+# and encrypted-password. For one-off queries use tools/capture-sql.sh instead.
 #
 # Env: ASE_HOST (127.0.0.1) ASE_PORT (5000) ASE_CONTAINER (sybase-ase-node-ase)
 #      JCONNECT_JAR (path to jconn4.jar; otherwise extracted from the
@@ -74,7 +74,12 @@ run_isql() {
       docker exec "$ASE_CONTAINER" bash -c "$env printf 'select 1\ngo\n' | $isql -X"
   fi
   # The JDBC scenarios of the same names, as isql batches (one per `go`).
-  # isql has no prepared statements, so dml inserts literals.
+  # isql has no prepared statements, so dml and lob insert literals; isql's
+  # charset is iso_1, so lob's unitext is built with to_unichar.
+  isql_scenario alltypes <<SQL
+$(sed -n '/ALL_TYPES_SQL =/,/;$/p' "$ROOT/tools/jdbc-capture/Scenarios.java" | grep -o '"[^"]*"' | tr -d '"' | tr -d '\n')
+go
+SQL
   isql_scenario multi <<'SQL'
 select 1 as a select 'two' as b, 3 as c print 'hello from print' select name from sysdatabases where dbid < 3
 go
@@ -105,6 +110,14 @@ go
 rollback
 go
 set chained off
+go
+SQL
+  isql_scenario lob <<'SQL'
+create table #lob (id int, t text null, i image null, u unitext null)
+go
+insert into #lob values (1, replicate('x', 5000), convert(image, replicate(0x00, 3000)), convert(unitext, 'unitext ' + to_unichar(233) + to_unichar(20013)))
+go
+select id, datalength(t) as tl, t, i, u from #lob
 go
 SQL
 }

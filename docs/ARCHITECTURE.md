@@ -211,10 +211,12 @@ Default JS mapping (configurable, see `docs/protocol/02-datatypes.md`):
 | bigint, unsigned bigint | `bigint` | `'string'`, `'number'` (lossy) |
 | real, float | `number` | |
 | numeric, decimal, money, smallmoney | `string` (exact) | `'number'` (lossy) |
-| datetime family, date, time | `Date` (interpreted as UTC) | `dateStrings: true` keeps the full precision, e.g. bigdatetime µs |
-| char, varchar, text, unichar, univarchar, unitext | `string` | |
-| binary, varbinary, image | `Buffer` | |
+| datetime, smalldatetime, date, bigdatetime | `Date` (the wall-clock time as UTC; bigdatetime cut to ms) | M4.2's `dateTime: 'string'` keeps the full precision, e.g. bigdatetime µs (D29) |
+| time, bigtime | `Date` on 1900-01-01, as when downgraded to DATETIMN (D32) | the same |
+| char, varchar, text, xml, unichar, univarchar, unitext | `string` | |
+| binary, varbinary, image, timestamp | `Buffer` | |
 | bit | `boolean` | |
+| LOB locators (BLOB 6-8), INTERVAL | `Buffer` (opaque) | |
 | NULL | `null` | |
 
 Character data: the login asks for client charset **`utf8`**. ASE converts
@@ -226,7 +228,8 @@ the charset expansion factor. If the server refuses
 covers decoding for most ASE charsets, and encoding is supported natively for
 `iso_1`/ascii. Other legacy charsets need an optional `iconv-lite` peer
 dependency (to be decided in M4, see PLAN). `unichar`/`univarchar`/`unitext`
-are UTF-16 on the wire regardless of charset.
+are UTF-16 on the wire regardless of charset, in the session byte order
+(`src/charset/utf16.ts`).
 
 ## Session layer
 

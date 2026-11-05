@@ -15,7 +15,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ✅ done | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ✅ done | #15 (#16-#19) |
-| M4 | Complete data types and character sets | ⬜ todo | #20 (#21-#24) |
+| M4 | Complete data types and character sets | 🟨 in progress | #20 (#21-#24) |
 | M5 | Parameters and stored procedures | ⬜ todo | #25 (#26-#29) |
 | M6 | Streaming, cancellation, timeouts, robustness | ⬜ todo | #30 (#31-#34) |
 | M7 | TLS | ⬜ todo | #35 (#36-#37) |
@@ -353,16 +353,23 @@ Read first: `docs/protocol/02-datatypes.md` (all, especially §3.7-3.15, §4,
 §5, §6, §8 open items), `docs/research/ecosystem.md` §5.7.
 
 Tasks:
-- [ ] Remaining types: UINT2/4/8, UINTN, INT8, DATE/TIME/DATEN/TIMEN,
+- [x] Remaining types: UINT2/4/8, UINTN, INT8, DATE/TIME/DATEN/TIMEN,
       BIGDATETIME/BIGTIME (µs since 0000-01-01 / since midnight),
       unichar/univarchar (LONGBINARY usertype 34/35, UTF-16 in session byte
       order, surrogate pairs; never size buffers from maxlen), TEXT/IMAGE/
       UNITEXT (text pointer + timestamp), XML, timestamp (varbinary(8)
       usertype 80), sysname/longsysname, SENSITIVITY/BOUNDARY, TDS_BLOB (0x24)
-      as far as the server sends it without locators
-- [ ] Tests asserting the **wire type** for each SQL type under the canonical
+      as far as the server sends it without locators (M4.1: unsigned and
+      SINT1 in `src/types/integer.ts`, the date/time types in
+      `datetime.ts`, character data in `character.ts` with UTF-16 in
+      `src/charset/utf16.ts`, BLOB in `lob.ts`; mapping in D32. Golden
+      vectors in `test/unit/types/values.test.ts`; `alltypes` and `lob`
+      replayed from all three clients, isql's recorded for it)
+- [x] Tests asserting the **wire type** for each SQL type under the canonical
       capability set, so capability regressions (silent downgrades, 02 §6)
-      are caught
+      are caught (M4.1: `test/integration/datatypes.test.ts`, NOT NULL and
+      nullable columns of every systypes type, plus locator variables, on
+      16.0 and 15.7, with round trips at the boundary values)
 - [ ] Type-mapping options: `types.bigint: 'bigint'|'string'|'number'`,
       `types.decimal: 'string'|'number'`, `types.dateTime: 'date'|'string'`,
       `types.timeZone: 'utc'|'local'`
@@ -667,3 +674,4 @@ Record answers in the decision log when resolved.
 | D29 | Date/time types decode to **strings** by default (`types.dateTime: 'string'`, ISO-like, no time zone applied; `'date'` is opt-in). `bigint` stays `bigint`, exact numerics stay strings (D6) | a GUI must show what the server holds, without time-zone shifts or millisecond loss (datetime ticks, BIGDATETIME microseconds) | M4.3 |
 | D30 | `execute()`/`query()` take `errors: 'throw' \| 'report'`. `'throw'` stays the default (D12). `'report'` resolves with the `QueryResult` and the `ServerMessage`s, error-severity ones flagged, so every result set around a failing statement is kept | Beekeeper runs multi-statement scripts and shows each result set and error in its own tab | M6.1 |
 | D31 | Observability: the `debug` connect option is a function hearing `{ kind: 'packet', dir, bytes }` (whole packets, header as received, sent ones as written), `{ kind: 'token', token }` (each decoded server token after its packet; a skipped one as `{ type, skipped: true, code, length }`) and `{ kind: 'state', from, to }` (the session's states, `loggingIn` included). One `undefined` check per event when unset. An error the hook throws is rethrown on `process.nextTick` as an uncaught exception, as diagnostics_channel does, and the driver carries on. `conn.query()` runs through the `sybase-ase-node:query` tracing channel (`tracePromise`, context `{ sql, connection, host, port, user, database, spid }`) only while it has subscribers. `sybase-ase-node/debug` exports `captureTraffic(path \| stream)`, whose `hook()` writes packets as capture-proxy JSONL, numbering connections per hook and starting a new one after a close; a `debug/package.json` stub resolves the subpath for `moduleResolution: node10` | our traffic reads in capture-dump, capture-to-pcap and the test helpers, so it can be diffed with jConnect's; tracing channels are what APM tools (dd-trace, OpenTelemetry) subscribe to; a debug tool must not change what it observes; old TypeScript and bundlers ignore `exports` | ecosystem.md §2.9, §4.2 |
+| D32 | Until M4.2's options, the M4.1 types decode as: unsigned ints like the signed ones (`number`, `bigint` for 8 bytes); `date` to a `Date` at midnight, `time` to a `Date` on 1900-01-01, `bigdatetime` and `bigtime` likewise with the microseconds cut to milliseconds, all with the wall-clock time as UTC like `datetime`; unichar, univarchar and unitext to strings from UTF-16 in the session byte order, a lone surrogate kept as it is (`Buffer#toString('utf16le')`, not `TextDecoder`), an odd byte count `EPROTOCOL`; text, xml, sensitivity and boundary in the session charset; image to `Buffer`; a text pointer with no data to an empty value, only a pointer length of 0 being NULL; BLOB by blob type (3 text, 4 bytes, 5 UTF-16 or UTF-8 by serialization, Java and SCSU raw bytes); LOB locators (BLOB 6-8) to their 24 opaque bytes, NULL when there are none; INTERVAL raw bytes | a date or time decodes to the same `Date` whether it came natively or downgraded to DATETIMN (a time downgrades to day 0 plus its ticks, 02 §3.6), so only bigdatetime and bigtime depend on the capability set, and only in precision (1/300 s when downgraded); the string forms that keep microseconds are M4.2's `dateTime: 'string'` (D29); ASE refuses to make a lone surrogate (LIVE), so keeping one is only defensive, and the odd byte count it can't make either; `set textsize` can cut a value to no data without making it NULL (LIVE); a NULL locator variable has locator length 0 (LIVE) | 02 §3.2-3.15 |

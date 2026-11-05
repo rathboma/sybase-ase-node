@@ -103,6 +103,23 @@ git-ignored `.cache/jars/`, or use `JCONNECT_JAR=/path/to/jconn4.jar`.
   server.
 - Keep runtime dependencies at zero unless the plan says otherwise.
 
+## Review when a feature is finished
+
+When a feature is done (tests and docs green), start a fresh agent with no
+implementation context and have it do a thorough code review before the
+work is called finished.
+
+- Its main goal is **bad architecture and real bugs**: anything that would
+  hurt a user, such as wrong or lossy values, a desynced token stream, a hang,
+  a lost error, a connection left in a bad state, or a design that later
+  milestones will have to fight. Style nits come last.
+- Brief it with the diff (`git diff origin/main...HEAD`), the issue and the
+  docs to judge it against (`docs/protocol/`, ARCHITECTURE, PLAN), not with
+  your own conclusions. Let it run the tests and the live servers.
+- Treat its findings as claims: reproduce each one (a test, or the live
+  server) before fixing it. Fix what's real; say in the PR what you left and
+  why.
+
 ## Git
 
 - Commit author is Matthew Rathbone <matthew@beekeeperstudio.io> (already the
