@@ -352,7 +352,7 @@ Encoding:
   - 0000-01-01 → 1970-01-01 = 719 528 days, so **unix µs = value − 62 167 219 200 000 000n**.
 - **BIGTIME:** µs since midnight, 0 … 86 399 999 999. LIVE: 13:14:15.123456 → `0x0000000b18777a00`.
 - **Validation:** the server rejects a bigdatetime before 0001-01-01 and a bigtime ≥ 24 h with error 3814 (LIVE).
-- **Capabilities:** **both** request bits 93 (BIGDATETIME) and 94 (go-dblib name `TDS_DATA_USECS`, FreeTDS name `TDS_REQ_DATA_BIGTIME`) are needed. If either is missing, both types arrive as `DATETIMN(8)`, keeping usertypes 48/49 but losing precision to 1/300 s (LIVE).
+- **Capabilities:** **both** request bits 93 (BIGDATETIME) and 94 (go-dblib name `TDS_DATA_USECS`, FreeTDS name `TDS_REQ_DATA_BIGTIME`) are needed. If either is missing, both types arrive as datetimes, keeping usertypes 48/49 but losing precision to 1/300 s (LIVE): `DATETIMN(8)`, or `DATETIME` for a NOT NULL value (jTDS's `alltypes` capture, which asks for 71/72 but not 93/94, so its `time` still arrives as `TIME`).
 - **As a parameter**, encode as `0xBB, 08, 06` + `08` + uint64 (LIVE round trip; same as `AdoNetCore/Internal/FormatItem.cs:360-365`). Always use BigInt arithmetic: the values exceed 2⁵³.
 
 ### 3.8 NUMERIC / DECIMAL (NUMN 0x6C, DECN 0x6A)
@@ -575,7 +575,7 @@ Comparing a `univarchar` parameter with a `varchar` column, or a `bigdatetime` w
 
 ## 4. JavaScript type mapping
 
-Design principle: **lossless by default when JS has no exact native type**. Every lossy shortcut is opt-in, through the `types` option (`src/types/type-options.ts`), set on the connection (`ConnectOptions.types`) and per request (`RequestOptions.types`), the request's choices overriding the connection's one by one (D29, D33). The decoders read the request's mapping from the parse context, so a value is decoded once, straight to what the caller asked for.
+Design principle: **lossless by default when JS has no exact native type**. Every lossy shortcut is opt-in, through the `types` option (`src/types/type-options.ts`), set on the connection (`ConnectOptions.types`) and per request (`RequestOptions.types`), the request's choices overriding the connection's one by one; a key that is no option is a `TypeError` (D29, D33). The session puts each message's mapping in the parse context as it sends it, the driver's own requests getting the defaults, and the decoders read it there, so a value is decoded once, straight to what the caller asked for. The debug hook's tokens therefore carry mapped values; its packets are the exact bytes.
 
 | ASE / TDS | Default JS | Option | Trade-offs |
 |---|---|---|---|
@@ -601,7 +601,7 @@ Design principle: **lossless by default when JS has no exact native type**. Ever
 | bigdatetime | `2026-10-12 13:14:15.123456` |
 | bigtime | `13:14:15.123456` |
 
-Years are four digits, `0001` to `9999`. The calendar date comes from the day count by integer arithmetic (Hinnant's days-to-civil method), not from `Date`. The string follows the **wire type**: under the canonical capability set every date and time type arrives as itself (§6, asserted live by `test/integration/datatypes.test.ts`), but a client without caps 71/72/93/94 gets date, time, bigdatetime and bigtime as DATETIMN (§3.6-3.7), and those would read as datetimes (`1900-01-01 03:04:05.123` for a downgraded time).
+Years are four digits, `0001` to `9999`. The calendar date comes from the day count by integer arithmetic (Hinnant's days-to-civil method), not from `Date`. The string follows the **wire type**: under the canonical capability set every date and time type arrives as itself (§6, asserted live by `test/integration/datatypes.test.ts`), but a client without caps 71/72 gets date and time as DATETIMN, and one without 93/94 bigdatetime and bigtime as DATETIME or DATETIMN (§3.6-3.7), and those would read as datetimes (`1900-01-01 03:04:05.123` for a downgraded time or bigtime).
 
 **Time zones** (`dateTime: 'date'`). ASE `datetime`/`smalldatetime`/`date`/`bigdatetime` values are wall-clock values with **no offset on the wire**. A time of day becomes a `Date` on 1900-01-01, ASE's day 0, so a time decodes the same whether it came natively or downgraded to DATETIMN (D32).
 

@@ -101,6 +101,7 @@ describe('resolveConfig', () => {
     ],
     ['a socket hook that is no function', { socket: 'tunnel' as never }, /socket must be/],
     ['types that are no object', { types: 'string' as never }, /types must be an object/],
+    ['a misspelt type option', { types: { datetime: 'date' } as never }, /no option datetime/],
     [
       'an unknown bigint mode',
       { types: { bigint: 'int' as never } },

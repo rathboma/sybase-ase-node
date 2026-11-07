@@ -39,8 +39,14 @@ describe('resolveTypeMapping', () => {
     expect(Object.isFrozen(mapping)).toBe(true);
   });
 
-  it('ignores keys it does not know', () => {
-    expect(resolveTypeMapping({ float4: 'display' } as never)).toBe(DEFAULT_TYPE_MAPPING);
+  it('refuses keys that are no option, such as a misspelt one', () => {
+    for (const options of [{ datetime: 'date' }, { dateTime: 'date', timezone: 'local' }]) {
+      expect(() => resolveTypeMapping(options as never)).toThrow(TypeError);
+    }
+    expect(() => resolveTypeMapping({ float4: 'display' } as never)).toThrow(
+      /types has no option float4: it takes bigint, decimal, dateTime, timeZone/,
+    );
+    expect(() => resolveTypeMapping({ toString: 'x' } as never)).toThrow(/no option toString/);
   });
 
   it.each([

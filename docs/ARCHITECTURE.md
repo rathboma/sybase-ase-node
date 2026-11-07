@@ -206,9 +206,9 @@ numeric, character, binary, lob, bit, ...). Each exports:
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
 (`src/types/type-options.ts`) changes it on the connection and per request,
 the request's choices overriding the connection's one by one. The session
-puts the request's mapping in the parse context before sending the
-request, and the decoders read it, so each value is decoded once, straight
-to what was asked for (D33).
+puts each message's mapping in the parse context as it sends the message
+(the driver's own requests get the defaults), and the decoders read it,
+so each value is decoded once, straight to what was asked for (D33).
 
 | ASE | JS default | Options (`types`) |
 |---|---|---|

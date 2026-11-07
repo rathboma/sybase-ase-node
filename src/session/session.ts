@@ -36,7 +36,7 @@ import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
-import type { TypeMapping } from '../types/type-options.ts';
+import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 import { ResponseBuilder } from './response.ts';
@@ -251,7 +251,7 @@ export class Session {
     const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
-      context: createParseContext(config.byteOrder, config.types),
+      context: createParseContext(config.byteOrder),
       ...(debug !== undefined && {
         onSkip: ({ name, code, length }) => {
           const token: SkippedDebugToken = { type: name, skipped: true, code, length };
@@ -389,9 +389,12 @@ export class Session {
    * After SQL that mentions `char_convert`, or a response that changed the
    * charset, it asks the server which charset the session is in: ASE's
    * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
+   *
+   * For the driver's own requests: values decode by the default mapping,
+   * whatever the connection's `types`.
    */
   runSql(sql: string): Promise<SqlResponse> {
-    return this.request(sql, this.config.types, async (payload) => {
+    return this.request(sql, async (payload) => {
       const tokens = await this.exchange(PacketType.NORMAL, payload);
       return () => {
         const messages = serverMessages(tokens);
@@ -416,9 +419,9 @@ export class Session {
     rowMode: RowMode = this.config.rowMode,
     types: TypeMapping = this.config.types,
   ): Promise<QueryResult<R>> {
-    return this.request(sql, types, async (payload) => {
+    return this.request(sql, async (payload) => {
       const builder = new ResponseBuilder(rowMode);
-      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token));
+      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
       return () => {
         const error = builder.error();
         if (error !== undefined) throw error;
@@ -429,25 +432,18 @@ export class Session {
 
   /**
    * Runs `sql` as a LANGUAGE request once the requests before have
-   * finished (Rule 2), the session busy meanwhile, its values decoded as
-   * `types` says. `read` sends the payload, reads the response, and
-   * returns how to settle the request.
+   * finished (Rule 2), the session busy meanwhile. `read` sends the
+   * payload, reads the response, and returns how to settle the request.
    * Before settling, after SQL that mentions `char_convert` or a response
    * that changed the charset, asks the server which charset the session is
    * in (02 §5.1).
    */
-  private request<T>(
-    sql: string,
-    types: TypeMapping,
-    read: (payload: Uint8Array) => Promise<() => T>,
-  ): Promise<T> {
+  private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
       if (busy) this.setState('busy');
       try {
         const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
-        // Only this request's response is read until it settles (Rule 2).
-        this.parser.context.types = types;
         const settle = await read(payload);
         if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
         return settle();
@@ -545,14 +541,25 @@ export class Session {
 
   /**
    * Sends one message and hands each token of the response to `onToken`
-   * as it arrives. Resolves once the response has been read, up to EOM.
+   * as it arrives, its values decoded as `types` says (D33): every message
+   * sets its own, the driver's own requests the defaults, so none decodes
+   * by what a request before it asked for. Resolves once the response has
+   * been read, up to EOM.
    */
-  private send(type: number, payload: Uint8Array, onToken: (token: Token) => void): Promise<void> {
+  private send(
+    type: number,
+    payload: Uint8Array,
+    onToken: (token: Token) => void,
+    types: TypeMapping = DEFAULT_TYPE_MAPPING,
+  ): Promise<void> {
     if (this.currentState === 'closed') {
       return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
     }
     return new Promise((resolve, reject) => {
       this.pending = { onToken, last: undefined, resolve, reject };
+      // The previous response has been read to EOM: nothing is left to
+      // decode by its mapping (Rule 2).
+      this.parser.context.types = types;
       this.transport.send(type, payload);
     });
   }

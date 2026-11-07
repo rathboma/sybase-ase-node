@@ -13,7 +13,7 @@ import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
 import type { QueryResult, Row } from '../../src/result.ts';
-import { openSession } from '../../src/session/session.ts';
+import { openSession, type Session } from '../../src/session/session.ts';
 import type { TypeOptions } from '../../src/types/type-options.ts';
 import { type Capture, loadCapture } from '../helpers/captures.ts';
 import { type ClientMessage, FakeServer, serverMessage } from '../helpers/fake-server.ts';
@@ -325,7 +325,7 @@ describe('query()', () => {
 async function replay(
   file: string,
   options: Partial<ConnectOptions> = {},
-): Promise<{ conn: Connection; capture: Capture }> {
+): Promise<{ conn: Connection; session: Session; capture: Capture }> {
   const capture = loadCapture(file);
   const order = capture.byteOrder;
   const { c2s, s2c } = capture.messages;
@@ -343,7 +343,7 @@ async function replay(
   });
   const config = resolveConfig({ host: 'fake', user: 'u', socket: server.socket, ...options });
   const session = await openSession({ ...config, byteOrder: order });
-  return { conn: new Connection(session), capture };
+  return { conn: new Connection(session), session, capture };
 }
 
 const CLIENTS = ['isql', 'jconnect', 'jtds'];
@@ -538,6 +538,19 @@ describe('capture replay', () => {
       await conn.close();
     });
 
+    it("leave the driver's own requests to the defaults", async () => {
+      const { conn, session } = await replay('isql/alltypes', {
+        types: { bigint: 'string', decimal: 'number', dateTime: 'date' },
+      });
+      // A query with the connection's choices, then SQL the driver runs itself.
+      expect(pick((await conn.query(sql)).rows[0])?.[6]).toBeInstanceOf(Date);
+      const { tokens } = await session.runSql(sql);
+      const row = tokens.find((t) => t.type === 'ROW');
+      expect(row?.type === 'ROW' && row.values.slice(3, 4)).toEqual([-(2n ** 63n)]);
+      expect(row?.type === 'ROW' && row.values.slice(12, 18)).toEqual(DEFAULTS.slice(6, 12));
+      await conn.close();
+    });
+
     it('reject a choice that is not one before sending', async () => {
       const { conn } = await replay('isql/alltypes');
       const bad = (types: unknown): Promise<unknown> =>
@@ -545,6 +558,7 @@ describe('capture replay', () => {
       expect(await bad({ dateTime: 'iso' })).toBeInstanceOf(RangeError);
       expect(await bad({ bigint: BigInt })).toBeInstanceOf(RangeError);
       expect(await bad('string')).toBeInstanceOf(TypeError);
+      expect(await bad({ datetime: 'date' })).toBeInstanceOf(TypeError);
       expect(conn.state).toBe('ready');
       await conn.close();
     });

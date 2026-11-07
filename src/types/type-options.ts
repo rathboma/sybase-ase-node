@@ -33,9 +33,9 @@ export type TimeZoneMode = 'utc' | 'local';
 
 export interface TypeOptions {
   /** `bigint` and `unsigned bigint`. Default `bigint`. */
-  readonly bigint?: BigintMode;
+  readonly bigint?: BigintMode | undefined;
   /** `numeric`, `decimal`, `money` and `smallmoney`. Default `string`. */
-  readonly decimal?: DecimalMode;
+  readonly decimal?: DecimalMode | undefined;
   /**
    * `datetime`, `smalldatetime`, `date`, `time`, `bigdatetime` and
    * `bigtime`. Default `string`:
@@ -53,7 +53,7 @@ export interface TypeOptions {
    * `Date`, as {@link timeZone} says; a time of day is on 1900-01-01, and
    * bigdatetime and bigtime lose their microseconds.
    */
-  readonly dateTime?: DateTimeMode;
+  readonly dateTime?: DateTimeMode | undefined;
   /**
    * With `dateTime: 'date'`, how the server's wall-clock times map to a
    * `Date`. Default `utc`: `getUTCHours()` and the like give the time as
@@ -62,7 +62,7 @@ export interface TypeOptions {
    * a daylight-saving change skips) moves on by the size of the gap, as
    * `new Date(year, month, ...)` does.
    */
-  readonly timeZone?: TimeZoneMode;
+  readonly timeZone?: TimeZoneMode | undefined;
 }
 
 /** Every choice of {@link TypeOptions} made: what the decoders read. */
@@ -89,9 +89,11 @@ const CHOICES: { readonly [K in keyof TypeMapping]: readonly TypeMapping[K][] } 
 };
 
 /**
- * `base` with the choices `options` makes in place of its own. Throws a
- * `TypeError` when `options` isn't an object, a `RangeError` for a choice
- * that isn't one; keys it doesn't know are ignored.
+ * `base` with the choices `options` makes in place of its own; an
+ * `undefined` choice is none. Throws a `TypeError` when `options` isn't an
+ * object or has a key that isn't an option (`datetime` for `dateTime`
+ * would otherwise go unnoticed), a `RangeError` for a choice that isn't
+ * one.
  */
 export function resolveTypeMapping(
   options: TypeOptions | undefined,
@@ -100,6 +102,13 @@ export function resolveTypeMapping(
   if (options === undefined) return base;
   if (typeof options !== 'object' || options === null) {
     throw new TypeError('types must be an object');
+  }
+  for (const key of Object.keys(options)) {
+    if (!Object.hasOwn(CHOICES, key)) {
+      throw new TypeError(
+        `types has no option ${key}: it takes ${Object.keys(CHOICES).join(', ')}`,
+      );
+    }
   }
   const { bigint, decimal, dateTime, timeZone } = options;
   if (
