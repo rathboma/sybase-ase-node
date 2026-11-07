@@ -57,6 +57,7 @@ tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
 | `tools/capture-reference.sh [client] [scenario...]` | Regenerate the golden fixtures in `test/fixtures/captures/`. |
 | `tools/jdbc-capture/Scenarios.java` | The JDBC scenarios behind the two scripts above (Java 17+). |
 | `tools/tdsprobe/` | Python raw-TDS workbench: hand-craft request tokens and capability bits for VERIFY LIVE experiments the driver can't express yet. |
+| `tools/tdsprobe/charset_tables.py <charset>...` | Record what ASE makes of every byte of single-byte client charsets (against the utf8 15.7 server): the oracle for the charset codecs (`test/fixtures/charsets/`). |
 | `connect({ ..., debug })` and `captureTraffic()` from `sybase-ase-node/debug` (`src/debug.ts`) | **Record our own driver's traffic** as a capture file (capture-proxy's JSONL) for `capture-dump.mjs`, or watch each packet, token and state change as it happens. See ARCHITECTURE "Public API". |
 
 jConnect isn't on Maven Central. The scripts extract it from the
