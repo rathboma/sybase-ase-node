@@ -14,6 +14,11 @@
 //         Example: PARAMS='int:42;;string:hi;;decimal:-1.50;;null:VARCHAR'
 //   call  executes $SQL (e.g. "{? = call sp_x(?, ?)}") as a CallableStatement;
 //         $PARAMS as for psql, plus "out:<TYPE>" for output parameters.
+//   corpus  executes every batch on stdin (separated by lines holding only "go")
+//         with Statement.execute, all on one connection, as JSON (implies JSON=1):
+//         a {"case":N} line (0-based) before each batch's results, and an
+//         {"error":{...}} line where an error happened. The oracle of the
+//         differential tests (test/differential/).
 // Env: ASE_USER/ASE_PASSWORD (sa/sybase), ASE_DATABASE (master),
 //      JDBC_PROPS="K=V,K2=V2" (extra driver properties, e.g. ENCRYPT_PASSWORD=true),
 //      JSON=1 prints each result set as one JSON line (columns + rows), for diffing.
@@ -30,7 +35,7 @@ public class Scenarios {
   static final String USER = System.getenv().getOrDefault("ASE_USER", "sa");
   static final String PASS = System.getenv().getOrDefault("ASE_PASSWORD", "sybase");
   static final String DB = System.getenv().getOrDefault("ASE_DATABASE", "master");
-  static final boolean JSON = "1".equals(System.getenv("JSON"));
+  static boolean JSON = "1".equals(System.getenv("JSON"));
 
   static Connection open() throws Exception {
     Properties p = new Properties();
@@ -94,7 +99,8 @@ public class Scenarios {
     StringBuilder b = new StringBuilder("\"");
     for (char ch : v.toCharArray()) {
       if (ch == '"' || ch == '\\') b.append('\\').append(ch);
-      else if (ch < 0x20) b.append(String.format("\\u%04x", (int) ch));
+      // Surrogates escaped too: a lone one (half of a pair, cut) survives.
+      else if (ch < 0x20 || Character.isSurrogate(ch)) b.append(String.format("\\u%04x", (int) ch));
       else b.append(ch);
     }
     return b.append('"').toString();
@@ -118,20 +124,26 @@ public class Scenarios {
     }
     out.append("],\"rows\":[");
     boolean first = true;
-    while (rs.next()) {
-      out.append(first ? "[" : ",[");
-      first = false;
-      for (int i = 1; i <= n; i++) {
-        if (i > 1) out.append(',');
-        int t = md.getColumnType(i);
-        if (t == Types.BINARY || t == Types.VARBINARY || t == Types.LONGVARBINARY || t == Types.BLOB) {
-          byte[] bytes = rs.getBytes(i);
-          out.append(bytes == null ? "null" : q(java.util.HexFormat.of().formatHex(bytes)));
-        } else {
-          out.append(q(rs.getString(i)));
+    try {
+      while (rs.next()) {
+        StringBuilder row = new StringBuilder(first ? "[" : ",[");
+        for (int i = 1; i <= n; i++) {
+          if (i > 1) row.append(',');
+          int t = md.getColumnType(i);
+          if (t == Types.BINARY || t == Types.VARBINARY || t == Types.LONGVARBINARY || t == Types.BLOB) {
+            byte[] bytes = rs.getBytes(i);
+            row.append(bytes == null ? "null" : q(java.util.HexFormat.of().formatHex(bytes)));
+          } else {
+            row.append(q(rs.getString(i)));
+          }
         }
+        out.append(row).append(']');
+        first = false;
       }
-      out.append(']');
+    } catch (SQLException e) {
+      // An error part way through the rows: print the ones read before it.
+      System.out.println(out.append("]}"));
+      throw e;
     }
     System.out.println(out.append("]}"));
   }
@@ -168,6 +180,46 @@ public class Scenarios {
   static void exec(Connection c, String sql) throws SQLException {
     try (Statement st = c.createStatement()) {
       dump(st, st.execute(sql));
+    }
+  }
+
+  // The "corpus" scenario: each batch from stdin in turn, on one connection.
+  // An error prints as {"error":{...}} lines (one per SQLException of the
+  // chain: the server's message number, SQLSTATE and text) where it happened, and
+  // the batch's later results are read on, as far as jConnect hands them
+  // over: a batch goes on past most errors.
+  static void corpus(Connection c) throws Exception {
+    String input = new String(System.in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    String[] batches = input.split("(?m)^go[ \\t]*\\r?$\\n?", -1);
+    int n = batches[batches.length - 1].isBlank() ? batches.length - 1 : batches.length;
+    for (int i = 0; i < n; i++) {
+      System.out.println("{\"case\":" + i + "}");
+      try (Statement st = c.createStatement()) {
+        boolean started = false;
+        // Bounded, should a driver repeat an error rather than move past it.
+        for (int errors = 0; errors < 100; ) {
+          try {
+            boolean hasRs = started ? st.getMoreResults() : st.execute(batches[i]);
+            started = true;
+            if (hasRs) {
+              try (ResultSet rs = st.getResultSet()) {
+                dumpJson(rs);
+              }
+            } else {
+              int count = st.getUpdateCount();
+              if (count == -1) break;
+              System.out.println("{\"updateCount\":" + count + "}");
+            }
+          } catch (SQLException e) {
+            started = true;
+            errors++;
+            for (SQLException x = e; x != null; x = x.getNextException()) {
+              System.out.println("{\"error\":{\"code\":" + x.getErrorCode() + ",\"sqlState\":" + q(x.getSQLState())
+                  + ",\"message\":" + q(x.getMessage() == null ? null : x.getMessage().trim()) + "}}");
+            }
+          }
+        }
+      }
     }
   }
 
@@ -295,6 +347,9 @@ public class Scenarios {
             }
           }
           break;
+        case "corpus":
+          corpus(c);
+          break;
         case "meta":
           DatabaseMetaData md = c.getMetaData();
           System.out.println("  product: " + md.getDatabaseProductVersion());
@@ -309,12 +364,16 @@ public class Scenarios {
   }
 
   public static void main(String[] args) throws Exception {
+    // UTF-8 whatever the locale, so no character becomes '?' on the way out.
+    System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true,
+        java.nio.charset.StandardCharsets.UTF_8));
     kind = args[0];
     host = args[1];
     port = Integer.parseInt(args[2]);
     List<String> names = args.length > 3
         ? Arrays.asList(args).subList(3, args.length)
         : List.of("select1", "alltypes", "multi", "error", "prepared", "dml", "proc", "tx", "cancel", "lob", "meta");
+    if (names.contains("corpus")) JSON = true;
     for (String n : names) {
       try {
         run(n);
