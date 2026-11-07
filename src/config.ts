@@ -1,6 +1,6 @@
 // The public connect options (docs/research/ecosystem.md §4.3), checked and
-// with their defaults applied. Options for later milestones (TLS, password
-// encryption, timeouts per request, type mapping...) join as they land.
+// with their defaults applied. Options for later milestones (TLS, timeouts
+// per request...) join as they land.
 
 import { hostname } from 'node:os';
 import type { DebugHook } from './diagnostics.ts';
@@ -8,6 +8,7 @@ import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/lo
 import type { RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import type { SocketFactory } from './transport/socket.ts';
+import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
 
 /** `set` options for the session, sent in the setup batch after login (D22). */
 export interface SessionOptions {
@@ -77,6 +78,18 @@ export interface ConnectOptions {
    */
   readonly rowMode?: RowMode;
   /**
+   * What values of the types JavaScript has no exact match for decode to,
+   * unless a request says otherwise: `bigint` and `unsigned bigint`
+   * (`bigint: 'bigint' | 'string' | 'number'`, default `bigint`),
+   * `numeric`, `decimal` and the money types (`decimal: 'string' |
+   * 'number'`, default an exact `string`), and the date and time types
+   * (`dateTime: 'string' | 'date'`, default a `string` of the server's
+   * wall-clock time, such as `2026-10-12 13:14:15.996`; with `date`,
+   * `timeZone: 'utc' | 'local'` says which fields of the `Date` hold it,
+   * default `utc`). See {@link TypeOptions}.
+   */
+  readonly types?: TypeOptions;
+  /**
    * Opens the stream to the server instead of a TCP connection to
    * `host:port`, for an SSH tunnel say. It gets `host`, `port` and an
    * `AbortSignal` that fires if the connect times out or is aborted.
@@ -132,6 +145,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     );
   }
   const rowMode = checkRowMode(options.rowMode ?? 'object');
+  const types = resolveTypeMapping(options.types);
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
@@ -157,6 +171,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     ansiNull: session.ansiNull ?? false,
     init: session.init?.trim() ? session.init : undefined,
     rowMode,
+    types,
     connectTimeoutMs,
     signal: options.signal,
     socket: options.socket,

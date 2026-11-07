@@ -3,7 +3,7 @@
 // isql, jConnect and jTDS captures (big-endian for jConnect).
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import { resolveConfig } from '../../src/config.ts';
+import { type ConnectOptions, resolveConfig } from '../../src/config.ts';
 import { Connection, connect } from '../../src/connection.ts';
 import { ServerError, type ServerMessage } from '../../src/errors.ts';
 import type { ByteOrder } from '../../src/protocol/bytes/byte-reader.ts';
@@ -12,8 +12,9 @@ import { DoneStatus, TranState } from '../../src/protocol/tokens/done.ts';
 import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
-import type { QueryResult } from '../../src/result.ts';
+import type { QueryResult, Row } from '../../src/result.ts';
 import { openSession } from '../../src/session/session.ts';
+import type { TypeOptions } from '../../src/types/type-options.ts';
 import { type Capture, loadCapture } from '../helpers/captures.ts';
 import { type ClientMessage, FakeServer, serverMessage } from '../helpers/fake-server.ts';
 import {
@@ -321,7 +322,10 @@ describe('query()', () => {
  * LANGUAGE request whose text matches one the client sent gets the
  * captured response to it; the setup batch gets a DONE.
  */
-async function replay(file: string): Promise<{ conn: Connection; capture: Capture }> {
+async function replay(
+  file: string,
+  options: Partial<ConnectOptions> = {},
+): Promise<{ conn: Connection; capture: Capture }> {
   const capture = loadCapture(file);
   const order = capture.byteOrder;
   const { c2s, s2c } = capture.messages;
@@ -337,7 +341,7 @@ async function replay(file: string): Promise<{ conn: Connection; capture: Captur
     if (index === 1) return { packets: serverMessage([doneBytes(order)]) };
     throw new Error(`${file}: no captured response to ${JSON.stringify(sql)}`);
   });
-  const config = resolveConfig({ host: 'fake', user: 'u', socket: server.socket });
+  const config = resolveConfig({ host: 'fake', user: 'u', socket: server.socket, ...options });
   const session = await openSession({ ...config, byteOrder: order });
   return { conn: new Connection(session), capture };
 }
@@ -354,9 +358,9 @@ describe('capture replay', () => {
   // bytes (days since 1900, then 1/300 s ticks; isql's is day 46305,
   // 23765580 ticks).
   it.each([
-    ['isql', "select 1 as one, 'abc' as s, getdate() as d\n", '2026-10-12T22:00:18.600Z'],
-    ['jconnect', "select 1 as one, 'abc' as s, getdate() as d", '2026-10-12T21:59:35.806Z'],
-    ['jtds', "select 1 as one, 'abc' as s, getdate() as d", '2026-10-12T21:59:16.333Z'],
+    ['isql', "select 1 as one, 'abc' as s, getdate() as d\n", '2026-10-12 22:00:18.600'],
+    ['jconnect', "select 1 as one, 'abc' as s, getdate() as d", '2026-10-12 21:59:35.806'],
+    ['jtds', "select 1 as one, 'abc' as s, getdate() as d", '2026-10-12 21:59:16.333'],
   ])('%s/select1', async (client, sql, now) => {
     const { conn } = await replay(`${client}/select1`);
     const result = await conn.query(sql);
@@ -366,7 +370,10 @@ describe('capture replay', () => {
       ['s', 'varchar'],
       ['d', 'datetime'],
     ]);
-    expect(result.rows).toEqual([{ one: 1, s: 'abc', d: new Date(now) }]);
+    expect(result.rows).toEqual([{ one: 1, s: 'abc', d: now }]);
+    // A request can ask for a Date.
+    const dated = await conn.query(sql, [], { types: { dateTime: 'date' } });
+    expect(dated.rows).toEqual([{ one: 1, s: 'abc', d: new Date(`${now.replace(' ', 'T')}Z`) }]);
     expect(result.rowCounts).toEqual([1]);
     expect(result.messages).toEqual([]);
     await conn.close();
@@ -450,6 +457,97 @@ describe('capture replay', () => {
     await conn.query(rollback);
     expect(conn.inTransaction).toBe(false);
     await conn.close();
+  });
+
+  describe('isql/alltypes under type options', () => {
+    const sql = [
+      'select convert(tinyint, 255) as ti, convert(smallint, -32768) as si,',
+      'convert(int, 2147483647) as i, convert(bigint, -9223372036854775808) as bi,',
+      'convert(unsigned int, 4294967295) as ui,',
+      'convert(unsigned bigint, 18446744073709551615) as ubi, convert(real, 1.5) as r,',
+      'convert(float, -2.25e100) as f,',
+      'convert(numeric(38,10), -1234567890123456789012345678.0123456789) as n,',
+      'convert(decimal(5,2), 123.45) as dec, convert(money, -922337203685477.5807) as m,',
+      "convert(smallmoney, 214748.3647) as sm, convert(datetime, '2026-01-02 03:04:05.123') as dt,",
+      "convert(smalldatetime, '2026-01-02 03:04') as sdt, convert(date, '2026-01-02') as d,",
+      "convert(time, '03:04:05.123') as t,",
+      "convert(bigdatetime, '2026-01-02 03:04:05.123456') as bdt,",
+      "convert(bigtime, '03:04:05.123456') as bt, convert(bit, 1) as b,",
+      "convert(char(5), 'ab') as c, convert(varchar(10), 'xyz') as vc,",
+      "convert(unichar(3), 'u') as uc, convert(univarchar(10), 'uni') as uvc,",
+      'convert(binary(4), 0x01020304) as bin, convert(varbinary(8), 0xdeadbeef) as vbin,',
+      'convert(int, null) as nulli, convert(varchar(10), null) as nullvc\n',
+    ].join(' ');
+    const KEYS = ['bi', 'ubi', 'n', 'dec', 'm', 'sm', 'dt', 'sdt', 'd', 't', 'bdt', 'bt', 'nulli'];
+    const pick = (row: Row | undefined): unknown[] => KEYS.map((key) => row?.[key]);
+
+    const DEFAULTS = [
+      -(2n ** 63n),
+      2n ** 64n - 1n,
+      '-1234567890123456789012345678.0123456789',
+      '123.45',
+      '-922337203685477.5807',
+      '214748.3647',
+      '2026-01-02 03:04:05.123',
+      '2026-01-02 03:04:00',
+      '2026-01-02',
+      '03:04:05.123',
+      '2026-01-02 03:04:05.123456',
+      '03:04:05.123456',
+      null,
+    ];
+    const LOSSY = [
+      -(2 ** 63),
+      2 ** 64,
+      -1.2345678901234569e27,
+      123.45,
+      -922337203685477.6,
+      214748.3647,
+    ];
+    const DATES = [
+      new Date('2026-01-02T03:04:05.123Z'),
+      new Date('2026-01-02T03:04:00.000Z'),
+      new Date('2026-01-02T00:00:00.000Z'),
+      new Date('1900-01-01T03:04:05.123Z'),
+      new Date('2026-01-02T03:04:05.123Z'),
+      new Date('1900-01-01T03:04:05.123Z'),
+    ];
+
+    it('decode exactly by default', async () => {
+      const { conn } = await replay('isql/alltypes');
+      expect(pick((await conn.query(sql)).rows[0])).toEqual(DEFAULTS);
+      await conn.close();
+    });
+
+    it("follow the connection's types, which a request overrides choice by choice", async () => {
+      const { conn } = await replay('isql/alltypes', {
+        types: { bigint: 'number', decimal: 'number', dateTime: 'date' },
+      });
+      expect(pick((await conn.query(sql)).rows[0])).toEqual([...LOSSY, ...DATES, null]);
+      const strings = await conn.query(sql, [], {
+        types: { bigint: 'string', dateTime: 'string' },
+      });
+      expect(pick(strings.rows[0])).toEqual([
+        '-9223372036854775808',
+        '18446744073709551615',
+        ...LOSSY.slice(2),
+        ...DEFAULTS.slice(6),
+      ]);
+      // The next request is back to the connection's.
+      expect(pick((await conn.query(sql)).rows[0])).toEqual([...LOSSY, ...DATES, null]);
+      await conn.close();
+    });
+
+    it('reject a choice that is not one before sending', async () => {
+      const { conn } = await replay('isql/alltypes');
+      const bad = (types: unknown): Promise<unknown> =>
+        rejection(conn.query(sql, [], { types: types as TypeOptions }));
+      expect(await bad({ dateTime: 'iso' })).toBeInstanceOf(RangeError);
+      expect(await bad({ bigint: BigInt })).toBeInstanceOf(RangeError);
+      expect(await bad('string')).toBeInstanceOf(TypeError);
+      expect(conn.state).toBe('ready');
+      await conn.close();
+    });
   });
 
   it('jconnect/proc: use tempdb updates the database', async () => {

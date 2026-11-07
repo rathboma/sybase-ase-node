@@ -8,6 +8,7 @@ import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type { QueryResult, RequestOptions, Row } from './result.ts';
 import { openSession, type ServerInfo, type Session } from './session/session.ts';
+import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
 
 export interface ConnectionEvents {
   /**
@@ -109,7 +110,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * Rows are objects unless `options.rowMode` (or the connection's
    * `rowMode`) is `array`. With `rowMode: 'array'` in `options` the rows
    * are typed `unknown[]`; set on the connection, name the type:
-   * `query<unknown[]>(sql)`.
+   * `query<unknown[]>(sql)`. `options.types` overrides the connection's
+   * `types` choice by choice: what 64-bit integers, decimals and dates
+   * decode to.
    *
    * When the server reports an error (severity above 10), or that a
    * statement failed, rejects with a `ServerError` once the whole response
@@ -146,12 +149,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       return Promise.reject(new TypeError('query parameters are not supported yet'));
     }
     let rowMode: RequestOptions['rowMode'];
+    let types: TypeMapping;
     try {
       rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+      types = resolveTypeMapping(options?.types, this.session.config.types);
     } catch (error) {
       return Promise.reject(error);
     }
-    const run = (): Promise<QueryResult<R>> => this.session.query<R>(sql, rowMode);
+    const run = (): Promise<QueryResult<R>> => this.session.query<R>(sql, rowMode, types);
     if (!queryChannel.hasSubscribers) return run();
     const { session } = this;
     const { host, port, user } = session.config;

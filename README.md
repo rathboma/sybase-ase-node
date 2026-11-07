@@ -21,6 +21,25 @@ Electron apps like [Beekeeper Studio](https://www.beekeeperstudio.io)) and
 hard to debug. A protocol-level TypeScript driver installs anywhere Node
 runs.
 
+## Values
+
+Values come back exact by default: `bigint` for 64-bit integers, strings
+for `numeric`, `decimal` and money (`'-123.4500'`), and strings of the
+server's wall-clock time for the date and time types
+(`'2026-10-12 13:14:15.996'`, `'13:14:15.123456'` for a `bigtime`), with
+no time zone applied. The `types` option trades that for convenience, on
+the connection or per query:
+
+```ts
+const conn = await connect({ host, user, password, types: { dateTime: 'date' } });
+await conn.query('select getdate()', [], { types: { bigint: 'string', decimal: 'number' } });
+```
+
+`bigint: 'bigint' | 'string' | 'number'`, `decimal: 'string' | 'number'`,
+`dateTime: 'string' | 'date'`, and with `'date'`, `timeZone: 'utc' |
+'local'`: whether the `Date`'s UTC fields (the default) or its local ones
+hold the server's time.
+
 ## Debugging
 
 The `debug` option hears every packet, token and state change. To record a

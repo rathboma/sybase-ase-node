@@ -28,4 +28,11 @@ export type { QueryResult, RequestOptions, ResultSet, Row, RowMode } from './res
 export type { PasswordEncryption, ServerInfo, SessionState } from './session/session.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
 export type { AseTypeName, ColumnMetadata } from './types/column-metadata.ts';
+export type {
+  BigintMode,
+  DateTimeMode,
+  DecimalMode,
+  TimeZoneMode,
+  TypeOptions,
+} from './types/type-options.ts';
 export { version } from './version.ts';

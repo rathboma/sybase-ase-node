@@ -27,6 +27,7 @@ describe('resolveConfig', () => {
       ansiNull: false,
       init: undefined,
       rowMode: 'object',
+      types: { bigint: 'bigint', decimal: 'string', dateTime: 'string', timeZone: 'utc' },
       connectTimeoutMs: 15_000,
       signal: undefined,
       socket: undefined,
@@ -51,6 +52,7 @@ describe('resolveConfig', () => {
       textSize: 65536,
       session: { quotedIdentifier: false, chained: true, ansiNull: true, init: 'set rowcount 5' },
       rowMode: 'array',
+      types: { decimal: 'number', dateTime: 'date', timeZone: 'local' },
       signal,
     });
     expect(config).toMatchObject({
@@ -69,6 +71,7 @@ describe('resolveConfig', () => {
       ansiNull: true,
       init: 'set rowcount 5',
       rowMode: 'array',
+      types: { bigint: 'bigint', decimal: 'number', dateTime: 'date', timeZone: 'local' },
       signal,
     });
   });
@@ -97,6 +100,27 @@ describe('resolveConfig', () => {
       /rowMode must be one of object, array, not map/,
     ],
     ['a socket hook that is no function', { socket: 'tunnel' as never }, /socket must be/],
+    ['types that are no object', { types: 'string' as never }, /types must be an object/],
+    [
+      'an unknown bigint mode',
+      { types: { bigint: 'int' as never } },
+      /types.bigint must be one of bigint, string, number, not int/,
+    ],
+    [
+      'an unknown decimal mode',
+      { types: { decimal: 'bigint' as never } },
+      /types.decimal must be one of string, number, not bigint/,
+    ],
+    [
+      'an unknown dateTime mode',
+      { types: { dateTime: 'iso' as never } },
+      /types.dateTime must be one of string, date, not iso/,
+    ],
+    [
+      'an unknown timeZone mode',
+      { types: { timeZone: 'Europe/Paris' as never } },
+      /types.timeZone must be one of utc, local, not Europe\/Paris/,
+    ],
   ])('refuses %s', (_, options, message) => {
     expect(() => resolveConfig({ ...BASE, ...options })).toThrow(message);
   });

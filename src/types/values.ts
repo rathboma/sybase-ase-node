@@ -44,9 +44,10 @@ import { readNumeric } from './numeric.ts';
  * A decoded value: `number` for the integers up to 32 bits and the floats,
  * `bigint` for 64-bit integers, an exact decimal `string` for numeric,
  * decimal and money, `string` for character data (unichar and unitext
- * too), `boolean` for bit, `Date` (the wall-clock time as UTC, a time of
- * day on 1900-01-01) for the date and time types, and `Buffer` for binary
- * data, LOB locators and INTERVAL.
+ * too), `boolean` for bit, a `string` of the wall-clock time for the date
+ * and time types, and `Buffer` for binary data, LOB locators and INTERVAL.
+ * `ctx.types` can make 64-bit integers strings or numbers, decimals
+ * numbers, and dates `Date`s (D33).
  */
 export type Value = null | boolean | number | bigint | string | Date | Buffer;
 
@@ -92,35 +93,48 @@ const binary: ValueDecoder = (reader, length) => reader.bytes(length);
 const longBinary: ValueDecoder = (reader, length, format, ctx) =>
   isUnichar(format.userType) ? readUnicode(reader, length, ctx) : reader.bytes(length);
 
+/** NUMERIC and DECIMAL, at the format's scale (02 §3.8). */
+const numeric: ValueDecoder = (reader, length, format, ctx) =>
+  readNumeric(reader, length, format.scale ?? 0, ctx.types.decimal);
+
 const DECODERS: ReadonlyMap<number, ValueDecoder> = new Map<number, ValueDecoder>([
   [DataType.INT1, readInt1],
   [DataType.SINT1, readSInt1],
   [DataType.INT2, readInt2],
   [DataType.INT4, readInt4],
-  [DataType.INT8, readInt8],
-  [DataType.INTN, readIntN],
+  [DataType.INT8, (reader, _length, _format, ctx) => readInt8(reader, ctx.types.bigint)],
+  [DataType.INTN, (reader, length, _format, ctx) => readIntN(reader, length, ctx.types.bigint)],
   [DataType.UINT2, readUInt2],
   [DataType.UINT4, readUInt4],
-  [DataType.UINT8, readUInt8],
-  [DataType.UINTN, readUIntN],
+  [DataType.UINT8, (reader, _length, _format, ctx) => readUInt8(reader, ctx.types.bigint)],
+  [DataType.UINTN, (reader, length, _format, ctx) => readUIntN(reader, length, ctx.types.bigint)],
   [DataType.FLT4, readFlt4],
   [DataType.FLT8, readFlt8],
   [DataType.FLTN, readFltN],
   [DataType.BIT, readBit],
-  [DataType.MONEY, readMoney],
-  [DataType.SHORTMONEY, readShortMoney],
-  [DataType.MONEYN, readMoneyN],
-  [DataType.DATETIME, readDateTime],
-  [DataType.SHORTDATE, readShortDate],
-  [DataType.DATETIMN, readDateTimeN],
-  [DataType.DATE, readDate],
-  [DataType.DATEN, readDateN],
-  [DataType.TIME, readTime],
-  [DataType.TIMEN, readTimeN],
-  [DataType.BIGDATETIMEN, readBigDateTime],
-  [DataType.BIGTIMEN, readBigTime],
-  [DataType.NUMN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
-  [DataType.DECN, (reader, length, format) => readNumeric(reader, length, format.scale ?? 0)],
+  [DataType.MONEY, (reader, _length, _format, ctx) => readMoney(reader, ctx.types.decimal)],
+  [
+    DataType.SHORTMONEY,
+    (reader, _length, _format, ctx) => readShortMoney(reader, ctx.types.decimal),
+  ],
+  [
+    DataType.MONEYN,
+    (reader, length, _format, ctx) => readMoneyN(reader, length, ctx.types.decimal),
+  ],
+  [DataType.DATETIME, (reader, _length, _format, ctx) => readDateTime(reader, ctx.types)],
+  [DataType.SHORTDATE, (reader, _length, _format, ctx) => readShortDate(reader, ctx.types)],
+  [DataType.DATETIMN, (reader, length, _format, ctx) => readDateTimeN(reader, length, ctx.types)],
+  [DataType.DATE, (reader, _length, _format, ctx) => readDate(reader, ctx.types)],
+  [DataType.DATEN, (reader, length, _format, ctx) => readDateN(reader, length, ctx.types)],
+  [DataType.TIME, (reader, _length, _format, ctx) => readTime(reader, ctx.types)],
+  [DataType.TIMEN, (reader, length, _format, ctx) => readTimeN(reader, length, ctx.types)],
+  [
+    DataType.BIGDATETIMEN,
+    (reader, length, _format, ctx) => readBigDateTime(reader, length, ctx.types),
+  ],
+  [DataType.BIGTIMEN, (reader, length, _format, ctx) => readBigTime(reader, length, ctx.types)],
+  [DataType.NUMN, numeric],
+  [DataType.DECN, numeric],
   [DataType.CHAR, text],
   [DataType.VARCHAR, text],
   [DataType.LONGCHAR, text],

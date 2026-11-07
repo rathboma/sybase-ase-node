@@ -110,7 +110,9 @@ describe('the debug hook', () => {
       'DONE',
     ]);
     const row = events.find((e) => e.kind === 'token' && e.token.type === 'ROW');
-    expect(row).toMatchObject({ token: { values: [1, 'abc', expect.any(Date)] } });
+    expect(row).toMatchObject({
+      token: { values: [1, 'abc', expect.stringMatching(/^2026-10-12 \d{2}:\d{2}:\d{2}\.\d{3}$/)] },
+    });
   });
 
   it('hears the state changes from the login to the close', async () => {

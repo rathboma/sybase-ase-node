@@ -203,16 +203,21 @@ numeric, character, binary, lob, bit, ...). Each exports:
 - `writeTypeInfo` / `writeValue`: for parameters;
 - the JS type mapping and its options.
 
-Default JS mapping (configurable, see `docs/protocol/02-datatypes.md`):
+Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
+(`src/types/type-options.ts`) changes it on the connection and per request,
+the request's choices overriding the connection's one by one. The session
+puts the request's mapping in the parse context before sending the
+request, and the decoders read it, so each value is decoded once, straight
+to what was asked for (D33).
 
-| ASE | JS default | Options |
+| ASE | JS default | Options (`types`) |
 |---|---|---|
 | tinyint, smallint, int, unsigned smallint/int | `number` | |
-| bigint, unsigned bigint | `bigint` | `'string'`, `'number'` (lossy) |
+| bigint, unsigned bigint | `bigint` | `bigint: 'string'`, `'number'` (lossy) |
 | real, float | `number` | |
-| numeric, decimal, money, smallmoney | `string` (exact) | `'number'` (lossy) |
-| datetime, smalldatetime, date, bigdatetime | `Date` (the wall-clock time as UTC; bigdatetime cut to ms) | M4.2's `dateTime: 'string'` keeps the full precision, e.g. bigdatetime µs (D29) |
-| time, bigtime | `Date` on 1900-01-01, as when downgraded to DATETIMN (D32) | the same |
+| numeric, decimal, money, smallmoney | `string` (exact) | `decimal: 'number'` (lossy) |
+| datetime, smalldatetime, date, bigdatetime | `string` of the wall-clock time to the type's precision: `2026-10-12 13:14:15.996`, `2026-10-12 13:14:00`, `2026-10-12`, `2026-10-12 13:14:15.123456` (D29) | `dateTime: 'date'`: a `Date` whose UTC fields (`timeZone: 'utc'`, the default) or local fields (`'local'`) are that time; bigdatetime cut to ms |
+| time, bigtime | `string`: `13:14:15.996`, `13:14:15.123456` | the same, a `Date` on 1900-01-01 (D32) |
 | char, varchar, text, xml, unichar, univarchar, unitext | `string` | |
 | binary, varbinary, image, timestamp | `Buffer` | |
 | bit | `boolean` | |

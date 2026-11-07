@@ -36,6 +36,7 @@ import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
+import type { TypeMapping } from '../types/type-options.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 import { ResponseBuilder } from './response.ts';
@@ -59,6 +60,8 @@ export interface SessionConfig {
   readonly ansiNull: boolean;
   readonly init: string | undefined;
   readonly rowMode: RowMode;
+  /** What values decode to, unless a request says otherwise. */
+  readonly types: TypeMapping;
   /** 0 for none. */
   readonly connectTimeoutMs: number;
   readonly signal: AbortSignal | undefined;
@@ -248,7 +251,7 @@ export class Session {
     const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
-      context: createParseContext(config.byteOrder),
+      context: createParseContext(config.byteOrder, config.types),
       ...(debug !== undefined && {
         onSkip: ({ name, code, length }) => {
           const token: SkippedDebugToken = { type: name, skipped: true, code, length };
@@ -388,7 +391,7 @@ export class Session {
    * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
    */
   runSql(sql: string): Promise<SqlResponse> {
-    return this.request(sql, async (payload) => {
+    return this.request(sql, this.config.types, async (payload) => {
       const tokens = await this.exchange(PacketType.NORMAL, payload);
       return () => {
         const messages = serverMessages(tokens);
@@ -405,10 +408,15 @@ export class Session {
    * resolves with its results. Rejects only once the whole response has
    * been read, so the session stays usable: with a `ServerError` carrying
    * the results as `partial` when the server reported an error
-   * (03 §5.7, D12). Follows `set char_convert` as {@link runSql} does.
+   * (03 §5.7, D12). Values decode as `types` says. Follows `set
+   * char_convert` as {@link runSql} does.
    */
-  query<R>(sql: string, rowMode: RowMode = this.config.rowMode): Promise<QueryResult<R>> {
-    return this.request(sql, async (payload) => {
+  query<R>(
+    sql: string,
+    rowMode: RowMode = this.config.rowMode,
+    types: TypeMapping = this.config.types,
+  ): Promise<QueryResult<R>> {
+    return this.request(sql, types, async (payload) => {
       const builder = new ResponseBuilder(rowMode);
       await this.send(PacketType.NORMAL, payload, (token) => builder.push(token));
       return () => {
@@ -421,18 +429,25 @@ export class Session {
 
   /**
    * Runs `sql` as a LANGUAGE request once the requests before have
-   * finished (Rule 2), the session busy meanwhile. `read` sends the
-   * payload, reads the response, and returns how to settle the request.
+   * finished (Rule 2), the session busy meanwhile, its values decoded as
+   * `types` says. `read` sends the payload, reads the response, and
+   * returns how to settle the request.
    * Before settling, after SQL that mentions `char_convert` or a response
    * that changed the charset, asks the server which charset the session is
    * in (02 §5.1).
    */
-  private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
+  private request<T>(
+    sql: string,
+    types: TypeMapping,
+    read: (payload: Uint8Array) => Promise<() => T>,
+  ): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
       if (busy) this.setState('busy');
       try {
         const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+        // Only this request's response is read until it settles (Rule 2).
+        this.parser.context.types = types;
         const settle = await read(payload);
         if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
         return settle();
