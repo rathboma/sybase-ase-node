@@ -516,6 +516,9 @@ describe('capture replay', () => {
     it('decode exactly by default', async () => {
       const { conn } = await replay('isql/alltypes');
       expect(pick((await conn.query(sql)).rows[0])).toEqual(DEFAULTS);
+      const unset = undefined;
+      const result = await conn.query(sql, [], { rowMode: unset, types: unset });
+      expect(pick(result.rows[0])).toEqual(DEFAULTS);
       await conn.close();
     });
 

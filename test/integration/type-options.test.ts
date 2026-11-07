@@ -24,7 +24,7 @@ async function connection(types?: TypeOptions): Promise<Connection> {
     password,
     database,
     rowMode: 'array',
-    ...(types && { types }),
+    types,
   });
   open.push(conn);
   return conn;

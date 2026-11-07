@@ -322,7 +322,8 @@ always reusable after a server error.
 Observability (`src/diagnostics.ts`, D31): the `debug` connect option is a
 function that hears `{ kind: 'packet', dir, bytes }` for every packet sent
 and received (header included, as on the wire), `{ kind: 'token', token }`
-for every server token as it is decoded, and `{ kind: 'state', from, to }`
+for every server token as it is decoded (its values mapped as the
+request's `types` say, D33), and `{ kind: 'state', from, to }`
 for every change of session state. Unset, it costs one check per event. The
 transport reports packets, the session tokens and states; an error the hook
 throws is rethrown as an uncaught exception and the driver carries on.

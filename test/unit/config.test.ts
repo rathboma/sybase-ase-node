@@ -76,6 +76,31 @@ describe('resolveConfig', () => {
     });
   });
 
+  it('takes undefined for any option with a default, as exactOptionalPropertyTypes allows', () => {
+    const unset = undefined;
+    const config = resolveConfig({
+      ...BASE,
+      port: unset,
+      password: unset,
+      passwordEncryption: unset,
+      database: unset,
+      appName: unset,
+      clientHostName: unset,
+      language: unset,
+      packetSize: unset,
+      connectTimeoutMs: unset,
+      textSize: unset,
+      session: { quotedIdentifier: unset, chained: unset, ansiNull: unset, init: unset },
+      rowMode: unset,
+      types: { bigint: unset, decimal: unset, dateTime: unset, timeZone: unset },
+      socket: unset,
+      signal: unset,
+      debug: unset,
+    });
+    expect(config).toEqual(resolveConfig(BASE));
+    expect(resolveConfig({ ...BASE, session: unset, types: unset })).toEqual(resolveConfig(BASE));
+  });
+
   it('treats an empty database or a blank init as none', () => {
     const config = resolveConfig({ ...BASE, database: '', session: { init: ' \n' } });
     expect(config.database).toBeUndefined();

@@ -13,27 +13,27 @@ import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
 /** `set` options for the session, sent in the setup batch after login (D22). */
 export interface SessionOptions {
   /** `set quoted_identifier`: double quotes delimit identifiers, not strings. Default `true`, as jConnect and jTDS. */
-  readonly quotedIdentifier?: boolean;
+  readonly quotedIdentifier?: boolean | undefined;
   /** `set chained`: chained (implicit) transaction mode. Default `false`, ASE's own default. */
-  readonly chained?: boolean;
+  readonly chained?: boolean | undefined;
   /** `set ansinull`: SQL-standard NULL comparisons and warnings. Default `false`, ASE's own default. */
-  readonly ansiNull?: boolean;
+  readonly ansiNull?: boolean | undefined;
   /**
    * SQL to run after the setup batch and `use`, as a request of its own. An
    * error in it fails the connect; what it returns is dropped.
    */
-  readonly init?: string;
+  readonly init?: string | undefined;
 }
 
 export interface ConnectOptions {
   /** The server's host name or address. Passed to the `socket` hook when there is one. */
   readonly host: string;
   /** TCP port. Default 5000. */
-  readonly port?: number;
+  readonly port?: number | undefined;
   /** Login name, at most 30 bytes of Latin-1. */
   readonly user: string;
   /** Only its first 30 bytes count: ASE keeps no more. Default empty. */
-  readonly password?: string;
+  readonly password?: string | undefined;
   /**
    * How the password crosses the network. `auto` (the default) encrypts it
    * (RSA-OAEP with a key and nonce from the server, ENCRYPT3), unless the
@@ -42,41 +42,41 @@ export interface ConnectOptions {
    * there instead. `disable` sends it in clear, which servers with `net
    * password encryption reqd` refuse (error 1640).
    */
-  readonly passwordEncryption?: PasswordEncryption;
+  readonly passwordEncryption?: PasswordEncryption | undefined;
   /** The database to `use` after login. Default: the login's default database. */
-  readonly database?: string;
+  readonly database?: string | undefined;
   /** Shown in `sysprocesses.program_name`. Default `sybase-ase-node`. */
-  readonly appName?: string;
+  readonly appName?: string | undefined;
   /** Shown in `sysprocesses.hostname`. Default: this machine's host name. */
-  readonly clientHostName?: string;
+  readonly clientHostName?: string | undefined;
   /** Language for server messages. Default: the login's default language. */
-  readonly language?: string;
+  readonly language?: string | undefined;
   /**
    * Packet size to ask for, 512-65535. Default 512, which lets the server
    * pick its default network packet size. More than the server's `max
    * network packet size` fails the login (EED 4024). `conn.packetSize` is
    * what the server chose.
    */
-  readonly packetSize?: number;
+  readonly packetSize?: number | undefined;
   /**
    * Time allowed for the whole connect: TCP or the socket hook, login and
    * setup. Runs out with `ETIMEOUT`. 0 for none. Default 15000.
    */
-  readonly connectTimeoutMs?: number;
+  readonly connectTimeoutMs?: number | undefined;
   /**
    * `set textsize`: the most bytes of a text, image or unitext value the
    * server sends. ASE's default, 32768, truncates large values silently.
    * Default 2147483647 (D8).
    */
-  readonly textSize?: number;
-  readonly session?: SessionOptions;
+  readonly textSize?: number | undefined;
+  readonly session?: SessionOptions | undefined;
   /**
    * How `query()` returns rows unless told otherwise: `object` (the
    * default), keyed by column name, or `array`, the values in column
    * order. Prefer `array` where columns may share a name
    * (`select a.id, b.id`): in an object the later one wins.
    */
-  readonly rowMode?: RowMode;
+  readonly rowMode?: RowMode | undefined;
   /**
    * What values of the types JavaScript has no exact match for decode to,
    * unless a request says otherwise: `bigint` and `unsigned bigint`
@@ -88,20 +88,22 @@ export interface ConnectOptions {
    * `timeZone: 'utc' | 'local'` says which fields of the `Date` hold it,
    * default `utc`). See {@link TypeOptions}.
    */
-  readonly types?: TypeOptions;
+  readonly types?: TypeOptions | undefined;
   /**
    * Opens the stream to the server instead of a TCP connection to
    * `host:port`, for an SSH tunnel say. It gets `host`, `port` and an
    * `AbortSignal` that fires if the connect times out or is aborted.
    */
-  readonly socket?: SocketFactory;
+  readonly socket?: SocketFactory | undefined;
   /** Aborts the connect, which then rejects with `ECANCEL`. No effect once connected. */
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignal | undefined;
   /**
    * Hears every packet sent and received (`{ kind: 'packet', dir, bytes }`),
    * every token the server sends (`{ kind: 'token', token }`) and every
    * change of state (`{ kind: 'state', from, to }`), as they happen, from
-   * the first byte of the login. `sybase-ase-node/debug` turns the packets
+   * the first byte of the login. A token's values are decoded as its
+   * request's `types` say (strings for dates by default); the packets
+   * hold the exact bytes. `sybase-ase-node/debug` turns the packets
    * into a capture file that `tools/capture-dump.mjs` reads.
    *
    * The packets hold everything sent, the login's password included when it
@@ -110,7 +112,7 @@ export interface ConnectOptions {
    * does, the error is rethrown as an uncaught exception and the
    * connection carries on.
    */
-  readonly debug?: DebugHook;
+  readonly debug?: DebugHook | undefined;
 }
 
 export const DEFAULT_PORT = 5000;

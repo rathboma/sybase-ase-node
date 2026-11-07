@@ -22,13 +22,13 @@ export type RowMode = 'object' | 'array';
 /** Options for one request. */
 export interface RequestOptions {
   /** Default: the connection's `rowMode`, `object` unless set. */
-  readonly rowMode?: RowMode;
+  readonly rowMode?: RowMode | undefined;
   /**
    * What 64-bit integers, decimals and dates decode to. Each choice made
    * here overrides the connection's (`ConnectOptions.types`); the rest
    * are the connection's.
    */
-  readonly types?: TypeOptions;
+  readonly types?: TypeOptions | undefined;
 }
 
 /** The rows of one `select` (or other statement that returns rows). */
