@@ -101,7 +101,7 @@ describeIntegration('password encryption, live', () => {
     },
   );
 
-  it('a non-ASCII password logs in when the server charset is utf8, as SAP clients do', async () => {
+  it('a non-ASCII password logs in in the server charset, as SAP clients do', async () => {
     const sa = await openSession(resolveConfig(AS_SA));
     open.push(sa);
     const charset = (
@@ -125,8 +125,19 @@ describeIntegration('password encryption, live', () => {
         } else {
           // ASE stores the password in its charset and converts nothing at
           // login: with a utf8 client an iso_1 server refuses it, SAP's
-          // isql -Jutf8 included (01 §7.1).
+          // isql -Jutf8 included (01 §7.1)...
           expect(await rejection(attempt)).toMatchObject({ code: 'ELOGIN', number: 4002 });
+          // ...and takes it in its own charset, as isql -Jiso_1 sends it (D24).
+          const conn = await connect({
+            host,
+            port,
+            user: login,
+            password: secret,
+            passwordEncryption,
+            charset,
+          });
+          open.push(conn);
+          expect(conn.charset).toBe(charset);
         }
       }
     } finally {

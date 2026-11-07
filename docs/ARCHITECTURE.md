@@ -224,15 +224,24 @@ so each value is decoded once, straight to what was asked for (D33).
 | LOB locators (BLOB 6-8), INTERVAL | `Buffer` (opaque) | |
 | NULL | `null` | |
 
-Character data: the login asks for client charset **`utf8`**. ASE converts
-from the server charset (verified on an iso_1 server), so all text is UTF-8 on
-the wire and Node's built-in codecs are enough. A side effect: `char` and
-`varchar` columns then arrive as `LONGCHAR` with their max length scaled by
-the charset expansion factor. If the server refuses
-`utf8`, the driver falls back to the server's charset: Node's `TextDecoder`
-covers decoding for most ASE charsets, and encoding is supported natively for
-`iso_1`/ascii. Other legacy charsets need an optional `iconv-lite` peer
-dependency (to be decided in M4, see PLAN). `unichar`/`univarchar`/`unitext`
+Character data: the login asks for client charset **`utf8`**, or the
+`charset` option. ASE converts from the server charset (verified on an iso_1
+server), so all text is UTF-8 on the wire and Node's built-in codecs are
+enough. A side effect: `char` and `varchar` columns then arrive as
+`LONGCHAR` with their max length scaled by the charset expansion factor. If
+the server refuses the client charset, the session follows the server's
+(ENVCHANGE with an empty new value), and after `set char_convert` it asks
+`@@client_csname` (D26). A charset name resolves to a codec once per session
+(`src/session/charsets.ts`): the `codec` hook first, then the built-in ones
+(`utf8`, `iso_1`, `ascii_8`, `ascii_7`, `src/charset/index.ts`, and every
+other single-byte charset from ASE's own tables, recorded on the wire,
+`src/charset/single-byte.ts`), then for the multi-byte ones iconv-lite, an
+optional peer dependency loaded synchronously the first time a charset
+needs it (`src/session/iconv-lite.ts`), through an explicit ASE-name table
+that refuses what ASE's charset lacks (`src/charset/iconv-lite.ts`, 02
+§5.4). No codec is `ECHARSET`, before the login for the requested charset.
+Encoding never sends a byte ASE would read as another character: that is
+`ECHARSET` too (D34). `unichar`/`univarchar`/`unitext`
 are UTF-16 on the wire regardless of charset, in the session byte order
 (`src/charset/utf16.ts`).
 

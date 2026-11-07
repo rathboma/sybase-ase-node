@@ -20,7 +20,7 @@ import type { ColumnFormat } from './rowfmt.ts';
 export interface ParseContext {
   /** The session byte order from the login record. Every length and number in a token uses it. */
   readonly byteOrder: ByteOrder;
-  /** Text in the session charset to a string. utf8 unless the login negotiated another (ENVCHANGE 3). */
+  /** Text in the session charset to a string: the client charset the login asked for, or what ENVCHANGE 3 set. */
   decodeText: (bytes: Buffer) => string;
   /**
    * What 64-bit integers, decimals and dates decode to: the request's

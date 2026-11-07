@@ -6,12 +6,13 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports connect(), the error classes and the query channel name', () => {
+  it('exports connect(), the error classes, the query channel name and iconvLiteCodecs', () => {
     expect(Object.keys(entry).sort()).toEqual([
       'AseError',
       'QUERY_CHANNEL',
       'ServerError',
       'connect',
+      'iconvLiteCodecs',
       'isAseError',
       'version',
     ]);

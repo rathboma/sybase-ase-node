@@ -20,6 +20,8 @@ describe('resolveConfig', () => {
       hostName: hostname(),
       hostProcess: String(process.pid),
       language: '',
+      charset: 'utf8',
+      codec: undefined,
       packetSize: 512,
       textSize: 2_147_483_647,
       quotedIdentifier: true,
@@ -38,6 +40,7 @@ describe('resolveConfig', () => {
 
   it('takes what it is given', () => {
     const signal = new AbortController().signal;
+    const codec = (): undefined => undefined;
     const config = resolveConfig({
       ...BASE,
       port: 4100,
@@ -47,6 +50,8 @@ describe('resolveConfig', () => {
       appName: 'app',
       clientHostName: 'me',
       language: 'french',
+      charset: 'CP850',
+      codec,
       packetSize: 4096,
       connectTimeoutMs: 0,
       textSize: 65536,
@@ -63,6 +68,9 @@ describe('resolveConfig', () => {
       appName: 'app',
       hostName: 'me',
       language: 'french',
+      // ASE's charset names are lowercase.
+      charset: 'cp850',
+      codec,
       packetSize: 4096,
       connectTimeoutMs: 0,
       textSize: 65536,
@@ -87,6 +95,8 @@ describe('resolveConfig', () => {
       appName: unset,
       clientHostName: unset,
       language: unset,
+      charset: unset,
+      codec: unset,
       packetSize: unset,
       connectTimeoutMs: unset,
       textSize: unset,
@@ -125,6 +135,9 @@ describe('resolveConfig', () => {
       /rowMode must be one of object, array, not map/,
     ],
     ['a socket hook that is no function', { socket: 'tunnel' as never }, /socket must be/],
+    ['an empty charset', { charset: '' }, /charset must be a non-empty string/],
+    ['a charset that is no string', { charset: 8 as never }, /charset must be a non-empty string/],
+    ['a codec that is no function', { codec: {} as never }, /codec must be a function/],
     ['types that are no object', { types: 'string' as never }, /types must be an object/],
     ['a misspelt type option', { types: { datetime: 'date' } as never }, /no option datetime/],
     [

@@ -5,7 +5,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
-import { type Charset, charsetFor, DEFAULT_CHARSET } from '../charset/index.ts';
+import type { Charset, CodecHook } from '../charset/index.ts';
 import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
@@ -37,6 +37,7 @@ import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
+import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 import { ResponseBuilder } from './response.ts';
@@ -53,6 +54,10 @@ export interface SessionConfig {
   readonly hostName: string;
   readonly hostProcess: string;
   readonly language: string;
+  /** The client charset to ask for, its ASE name in lowercase. */
+  readonly charset: string;
+  /** Codecs for charsets, asked before the driver's own. */
+  readonly codec: CodecHook | undefined;
   readonly packetSize: number;
   readonly textSize: number;
   readonly quotedIdentifier: boolean;
@@ -118,11 +123,16 @@ const CHAR_CONVERT = /\bchar_convert\b/i;
  * then the setup batch (`set textsize` and the session options, `use` for
  * `config.database`) and `config.init`. The connect timeout and `config.signal` cover all of it;
  * they reject with `ETIMEOUT` and `ECANCEL`. A refused login rejects with
- * `ELOGIN`, a failed setup with the server's error. Whatever fails, the
- * stream is closed.
+ * `ELOGIN`, a failed setup with the server's error. A client charset with
+ * no codec rejects with `ECHARSET` before anything is sent, and so does a
+ * server charset with none once the server falls back to it. Whatever
+ * fails, the stream is closed.
  */
 export async function openSession(config: SessionConfig): Promise<Session> {
   const { host, port, connectTimeoutMs, signal, passwordEncryption } = config;
+  // Before any traffic: a client charset with no codec is `ECHARSET`.
+  const charsets = charsetResolver(config.codec);
+  const clientCharset = charsets(config.charset);
   const loginMessage = (encryptPassword: boolean): Buffer =>
     encodeLoginMessage({
       user: config.user,
@@ -132,13 +142,16 @@ export async function openSession(config: SessionConfig): Promise<Session> {
       hostName: config.hostName,
       hostProcess: config.hostProcess,
       language: config.language,
-      charset: DEFAULT_CHARSET.name,
+      charset: clientCharset,
       packetSize: config.packetSize,
       byteOrder: config.byteOrder,
     });
-  // First, so a user name that can't be sent fails before any traffic.
+  // First, so a user name or password that can't be sent fails before
+  // any traffic; an encrypted password is only encoded once the server
+  // offers its key.
   const encrypt = passwordEncryption !== 'disable';
   const login = loginMessage(encrypt);
+  passwordBytes(config.password, clientCharset);
 
   const controller = new AbortController();
   const aborted = controller.signal;
@@ -159,7 +172,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
 
   const start = async (message: Buffer, encrypted: boolean): Promise<[Session, LoginResult]> => {
     const stream = await openStream({ host, port, signal: aborted }, config.socket);
-    const started = new Session(stream, config);
+    const started = new Session(stream, config, charsets);
     session = started;
     aborted.throwIfAborted();
     return [started, await started.login(message, encrypted)];
@@ -228,7 +241,12 @@ export class Session {
   private sessionSpid = 0;
   private currentDatabase = '';
   private transactionOpen = false;
-  private currentCharset: Charset = DEFAULT_CHARSET;
+  /** Codecs by ASE name, resolved once each. */
+  private readonly charsets: CharsetResolver;
+  /** The charset the login asked for, which the password is in (D24). */
+  private readonly clientCharset: Charset;
+  /** The charset text is in: the client charset unless the server says otherwise. */
+  private currentCharset: Charset;
   /** The login is done: a CHARSET ENVCHANGE from now on is a `set char_convert`. */
   private loggedIn = false;
   /**
@@ -245,13 +263,23 @@ export class Session {
   private newPacketSize: number | undefined;
   private granted: Capabilities = { request: new Set(), response: new Set() };
 
-  /** Takes over `stream`. Use {@link openSession}, which also logs in. */
-  constructor(stream: Duplex, config: SessionConfig) {
+  /**
+   * Takes over `stream`. Use {@link openSession}, which also logs in.
+   * Throws `ECHARSET` when `config.charset` has no codec.
+   */
+  constructor(
+    stream: Duplex,
+    config: SessionConfig,
+    charsets: CharsetResolver = charsetResolver(config.codec),
+  ) {
     this.config = config;
+    this.charsets = charsets;
+    this.clientCharset = charsets(config.charset);
+    this.currentCharset = this.clientCharset;
     const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
-      context: createParseContext(config.byteOrder),
+      context: { ...createParseContext(config.byteOrder), decodeText: this.currentCharset.decode },
       ...(debug !== undefined && {
         onSkip: ({ name, code, length }) => {
           const token: SkippedDebugToken = { type: name, skipped: true, code, length };
@@ -292,7 +320,11 @@ export class Session {
     return this.transactionOpen;
   }
 
-  /** The session charset's ASE name: `utf8` unless the server refused it. */
+  /**
+   * The session charset's ASE name: the client charset asked for (`utf8`
+   * unless `config.charset` says otherwise), or the server's when it
+   * refused that or `set char_convert` changed it.
+   */
   get charset(): string {
     return this.currentCharset.name;
   }
@@ -352,7 +384,7 @@ export class Session {
     const offer = readKeyOffer(negotiation.msgId, negotiation.params);
     const password = encryptWithNonce(
       offer,
-      passwordBytes(this.config.password, DEFAULT_CHARSET.name),
+      passwordBytes(this.config.password, this.clientCharset),
     );
     const symmetricKey =
       offer.msgId === MsgId.SEC_ENCRYPT4
@@ -648,15 +680,12 @@ export class Session {
     return newValue;
   }
 
-  /** Reads and writes text in the charset with this ASE name from now on. */
+  /**
+   * Reads and writes text in the charset with this ASE name from now on.
+   * Throws `ECHARSET` when there is no codec for it.
+   */
   private useCharset(name: string): void {
-    const charset = charsetFor(name);
-    if (charset === undefined) {
-      throw new AseError(
-        'ECHARSET',
-        `the session charset is ${name}, which the driver can't convert yet`,
-      );
-    }
+    const charset = this.charsets(name);
     this.currentCharset = charset;
     this.parser.context.decodeText = charset.decode;
   }

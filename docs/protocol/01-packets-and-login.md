@@ -202,7 +202,7 @@ The "spike sends" column is what the spike sent (the golden capture). It is also
 | 516 | 1 | `lhalogin` | 0 | HA and redirect bits (§4.5) |
 | 517 | 6 | `lhasessionid` | 0 | HA session id for resume |
 | 523 | 2 | `lsecspare` | 0 | |
-| 525 | 30 | `lcharset` | `iso_1` in the spike; `utf8` recommended for the driver | Requested client charset. If the length is 0, the server's charset is used (§6.3) |
+| 525 | 30 | `lcharset` | `iso_1` in the spike; the driver sends `utf8` or its `charset` option | Requested client charset. If the length is 0, the server's charset is used (§6.3) |
 | 555 | 1 | `lcharsetlen` | len | |
 | 556 | 1 | `lsetcharset` | **1** | Notify charset changes |
 | 557 | 6 | `lpacketsize` | `"2048"` in the spike | ASCII decimal (§3). The driver should default to `"512"` together with SRVPKTSIZE |
@@ -556,7 +556,7 @@ Surface these EEDs as warnings. If there is no LOGINACK, or its status is 6, the
 ### 6.3 Character sets at login (summary; the encoding is owned by the data document)
 
 - **LIVE:** requesting `utf8` works on this iso_1 server: ENVCHANGE `iso_1 → utf8` and EED 5704. That happens even though `syscharsets` lists only cp850, iso_1 and roman8. `select char(233)` came back as `c3 a9`. **Important for the data layer:** with a utf8 client charset, ASE returned `char`/`varchar` columns as **LONGCHAR (0xAF)** with larger maximum lengths, not as CHAR/VARCHAR (0x2F/0x27).
-- **LIVE:** an unknown charset gives EED 2409 "Cannot find the requested character set…" and EED 2411 "No conversions will be done", plus ENVCHANGE `iso_1 → ""`. The *old* value is the server charset, and an empty *new* value means "no conversion, so decode as the server charset".
+- **LIVE:** an unknown charset gives EED 2409 "Cannot find the requested character set…" and EED 2411 "No conversions will be done", plus ENVCHANGE `iso_1 → ""`. The *old* value is the server charset, and an empty *new* value means "no conversion, so decode as the server charset". A known charset without a conversion path gives 2401 instead, and one whose Unilib table no longer fits the server's cache 2420 (02 §5.1). The driver then reads and writes the server charset, as `conn.charset` reports, or fails with `ECHARSET` when it has no codec for it.
 - An empty `lcharset` is answered with ENVCHANGE `<server cs> → <server cs>`.
 - **Recommendation:**
   - Request `utf8`.
@@ -579,7 +579,7 @@ The password goes in `lpw`, which holds at most **30 bytes**, and is repeated as
 - **Non-ASCII passwords** (LIVE, 2026-10-26). ASE stores a password in the server charset (the SQL text of `sp_addlogin` is converted to it) and logs it in only when the client charset needs no conversion:
   - ASE 15.7, server charset utf8: with `lcharset = utf8`, the password's UTF-8 bytes log in, plaintext and ENCRYPT3; its Latin-1 bytes don't.
   - ASE 16.0, server charset iso_1: with `lcharset = utf8` **no** byte form logs in (UTF-8, Latin-1, cp850, roman8, `?` substitutes), plaintext or encrypted. SAP's isql behaves the same: `-Jutf8` fails with every form, `-Jiso_1` with the Latin-1 bytes works, plaintext and `-X`.
-  - So send the password in the client charset, as SAP's clients do (`passwordBytes()` in `src/protocol/login/login-record.ts`). A non-ASCII password on a non-utf8 server needs a client charset equal to the server's (M4.3).
+  - So send the password in the client charset, as SAP's clients do (`passwordBytes()` in `src/protocol/login/login-record.ts`). A non-ASCII password on a non-utf8 server needs a client charset equal to the server's: `charset: 'iso_1'` logs it in on the iso_1 test server, encrypted or in clear (LIVE, M4.3, `test/integration/password-encryption.test.ts`).
 - Login names are capped at 30 bytes as well: `sp_addlogin` refuses a 32-byte name (Msg 17240 "… is not a valid name"), and `syslogins.name` is 30 long. The driver refuses a longer user name rather than truncating it.
 
 ### 7.2 Encrypted password (ENCRYPT3 / ENCRYPT4) — implemented and verified live

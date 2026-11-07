@@ -40,6 +40,39 @@ await conn.query('select getdate()', [], { types: { bigint: 'string', decimal: '
 'local'`: whether the `Date`'s UTC fields (the default) or its local ones
 hold the server's time.
 
+## Character sets
+
+The driver asks for the `utf8` client charset, and ASE converts to it from
+whatever charset the server stores text in, so every character arrives as
+it is and nothing more is needed. `conn.charset` says what the session
+uses. Characters the server's charset can't hold reach it intact only in
+`unichar`, `univarchar` and `unitext` columns.
+
+The `charset` option asks for another (`iso_1`, `cp850`, `sjis`...), for
+a server that won't convert. A server that refuses it falls back to its
+own charset. The single-byte charsets are built in, with ASE's own tables
+(recorded from the server), so text reads and writes exactly as the
+server converts it. The multi-byte ones need the optional
+[`iconv-lite`](https://www.npmjs.com/package/iconv-lite) package
+(`npm install iconv-lite`), or a `codec`, which also lets you read text
+another way:
+
+```ts
+import iconv from 'iconv-lite';
+import { connect, iconvLiteCodecs } from 'sybase-ase-node';
+
+// A bundled app, where the driver can't load iconv-lite itself:
+await connect({ host, user, password, charset: 'sjis', codec: iconvLiteCodecs(iconv) });
+
+// An iso_1 server whose applications stored Windows-1252 text:
+const cp1252 = { encode: (s) => iconv.encode(s, 'cp1252'), decode: (b) => iconv.decode(b, 'cp1252') };
+await connect({ host, user, password, charset: 'iso_1', codec: (cs) => (cs === 'iso_1' ? cp1252 : undefined) });
+```
+
+Without a codec for the charset, `connect()` rejects with `ECHARSET` before
+anything is sent. A query with text the session charset can't hold, as
+ASE converts it, rejects with `ECHARSET` too, before it is sent.
+
 ## Debugging
 
 The `debug` option hears every packet, token and state change. To record a
