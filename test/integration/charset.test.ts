@@ -7,6 +7,7 @@
 // that tells. Unicode beyond the server charset is the other way round.
 
 import { afterEach, expect, it } from 'vitest';
+import { HIGH_HALVES } from '../../src/charset/ase-tables.ts';
 import { resolveConfig } from '../../src/config.ts';
 import { type Connection, connect } from '../../src/connection.ts';
 import type { DebugEvent } from '../../src/diagnostics.ts';
@@ -151,7 +152,7 @@ describeIntegration('the client charset', () => {
     expect(sent.at(-1)?.includes(Buffer.from("'\xe9'", 'latin1'))).toBe(true);
   });
 
-  it('cp850 asked for: converted by iconv-lite, and text it can’t hold is refused before it is sent', async () => {
+  it('cp850 asked for: ASE’s table, built in, and text it can’t hold refused before it is sent', async () => {
     const conn = await connection('cp850');
     expect(conn.charset).toBe('cp850');
     const server = await serverCharset(conn);
@@ -174,9 +175,9 @@ describeIntegration('the client charset', () => {
   });
 
   it('a charset with no codec: ECHARSET before anything is sent', async () => {
-    const error = await rejection(connection('greek8'));
+    const error = await rejection(connection('euccns'));
     expect(error.code).toBe('ECHARSET');
-    expect(error.message).toContain('greek8');
+    expect(error.message).toContain('euccns');
   });
 });
 
@@ -224,5 +225,50 @@ describeIntegration('text beyond the server charset (02 §5.3)', () => {
     const { rows, messages } = await conn.query("select convert(varchar(10), 'a中') as v");
     expect(rows).toEqual([{ v: server === 'utf8' ? 'a中' : 'a?' }]);
     expect(messages).toEqual([]);
+  });
+});
+
+describeIntegration('ASE’s single-byte tables, live (02 §5.4)', () => {
+  // Charsets whose tables differ from the vendor ones iconv-lite has, or
+  // are other charsets than its namesakes: each character of the upper
+  // half (but the bytes ASE has none for) and some ASCII.
+  const CHARSETS = ['cp1256', 'cp852', 'cp864', 'greek8', 'turkish8', 'mac_euro', 'kz1048'];
+  const characters = (charset: string): string =>
+    `abc ${[...(HIGH_HALVES.get(charset) ?? '')].filter((c) => c !== '\ufffd').join('')}`;
+
+  it.each(CHARSETS)('%s: what the driver sends is what the server stores', async (charset) => {
+    const conn = await connection(charset);
+    expect(conn.charset).toBe(charset);
+    const text = characters(charset);
+    // univarchar holds any character, and reaches us as UTF-16 whatever
+    // the session charset: what ASE made of the literal, exactly.
+    const { rows } = await conn.query(
+      `create table #u (u univarchar(300) null)
+       insert #u values ('${text}')
+       select u from #u`,
+    );
+    expect(rows).toEqual([{ u: text }]);
+  });
+
+  it.each(CHARSETS)('%s: what the server sends is what it holds', async (charset) => {
+    const conn = await connection(charset);
+    if ((await serverCharset(conn)) !== 'utf8') return; // only a utf8 server's varchar holds them all
+    const text = characters(charset);
+    const { rows } = await conn.query(
+      `create table #v (v varchar(900) null)
+       insert #v select convert(varchar(900), u) from (select convert(univarchar(300), '${text}') as u) t
+       select v from #v`,
+    );
+    // The one character ASE reads from a byte but doesn't send back as it:
+    // Ω (U+03A9), 0xBD in mac and mac_euro, which it sends as `?` (LIVE).
+    expect(rows).toEqual([{ v: charset === 'mac_euro' ? text.replace('Ω', '?') : text }]);
+  });
+
+  it('a character the table lacks is refused, where the vendor table would send another', async () => {
+    const conn = await connection('cp1256');
+    // Microsoft's cp1256 has ک at 0x98; ASE reads 0x98 as U+0098 (LIVE).
+    const error = await rejection(conn.query("select 'کتاب'"));
+    expect(error.code).toBe('ECHARSET');
+    expect(error.message).toBe("U+06A9 can't be sent in the session charset cp1256");
   });
 });

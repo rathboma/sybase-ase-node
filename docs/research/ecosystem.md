@@ -933,9 +933,11 @@ Recommendation:
    entries each) is a cheap later option that would remove the peer for the
    SBCS cases.
 
-Implemented in M4.3 as recommended (D34), with ascii_7 built in too and no
-`TextDecoder`; the ASE-name table and how it compares with ASE's own
-conversion are in `docs/protocol/02-datatypes.md` §5.4.
+Implemented in M4.3 (D34), with one change: every single-byte charset is
+built in, from ASE's own tables recorded on the wire (item 4), because
+vendor tables differ from ASE's in places where ASE then stores the wrong
+character without a word. iconv-lite serves the multi-byte charsets, and
+`TextDecoder` nothing. See `docs/protocol/02-datatypes.md` §5.4.
 
 ---
 

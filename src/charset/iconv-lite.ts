@@ -1,11 +1,13 @@
-// iconv-lite, the optional peer dependency for the charsets that aren't
-// built in (D13, D34). ASE names are never passed to it as they are: some
-// are iconv-lite aliases of other charsets (`greek8` is ISO 8859-7 there,
-// HP Greek-8 in ASE, 02 §5.4). Each entry below was checked against ASE's
-// own conversion (LIVE, 15.7 utf8 server): every byte of the single-byte
-// charsets, sample text and the JIS/Microsoft variants of the multi-byte
-// ones. The differences that remain are listed in 02 §5.4.
+// iconv-lite, the optional peer dependency for ASE's multi-byte charsets
+// (D13, D34); the single-byte ones are built in from ASE's own tables
+// (./single-byte.ts). ASE names are never passed to it as they are. Each
+// entry was checked against ASE's own conversion (LIVE, 15.7 utf8 server):
+// sample text, and the bytes where the JIS and Microsoft mappings differ.
+// Where iconv-lite's table is a superset of ASE's, encoding refuses the
+// codes outside ASE's, which ASE would store as U+FFFD without a word
+// (LIVE): the multi-byte checks below. Differences are in 02 §5.4.
 
+import { unrepresentable } from './errors.ts';
 import type { CodecHook } from './index.ts';
 
 /** What the driver needs of iconv-lite (0.6 and 0.7 both have it). */
@@ -14,75 +16,76 @@ export interface IconvLite {
   decode(bytes: Buffer, encoding: string, options?: { stripBOM?: boolean }): string;
 }
 
-/** ASE charset name → iconv-lite encoding name (02 §5.4). */
-export const ICONV_LITE_ENCODINGS: ReadonlyMap<string, string> = new Map([
-  // Single-byte. Byte for byte the same as ASE's tables, but for bytes
-  // one of the two has no character for (in cp1255 and cp1256 iconv-lite
-  // has Microsoft's later additions)...
-  ['cp437', 'cp437'],
-  ['cp850', 'cp850'],
-  ['cp858', 'cp858'],
-  ['cp860', 'cp860'],
-  ['cp864', 'cp864'],
-  ['cp866', 'cp866'],
-  ['cp874', 'cp874'],
-  ['cp1250', 'cp1250'],
-  ['cp1251', 'cp1251'],
-  ['cp1252', 'cp1252'],
-  ['cp1253', 'cp1253'],
-  ['cp1254', 'cp1254'],
-  ['cp1255', 'cp1255'],
-  ['cp1256', 'cp1256'],
-  ['cp1257', 'cp1257'],
-  ['cp1258', 'cp1258'],
-  ['iso15', 'iso885915'],
-  ['iso88592', 'iso88592'],
-  ['iso88595', 'iso88595'],
-  ['iso88596', 'iso88596'],
-  ['iso88597', 'iso88597'],
-  ['iso88598', 'iso88598'],
-  ['iso88599', 'iso88599'],
-  ['koi8', 'koi8r'],
-  ['mac_cyr', 'maccyrillic'],
-  ['mac_ee', 'maccenteuro'],
-  ['roman8', 'hproman8'],
-  ['tis620', 'tis620'],
-  // ...and these, which differ from ASE in a few symbols: box drawing,
-  // marks, Ω (02 §5.4).
-  ['cp852', 'cp852'],
-  ['cp855', 'cp855'],
-  ['cp857', 'cp857'],
-  ['cp869', 'cp869'],
-  ['mac', 'macintosh'],
-  ['macturk', 'macturkish'],
-  // Multi-byte. ASE's sjis is Microsoft's mapping, like iconv-lite's;
-  // ASE's cp932 is JIS's for a few symbols (02 §5.4).
-  ['sjis', 'shiftjis'],
-  ['cp932', 'cp932'],
-  ['eucjis', 'eucjp'],
-  // EUC-JP without the half-width katakana and IBM extensions.
-  ['deckanji', 'eucjp'],
-  // GB 2312 (EUC-CN), a subset of GBK.
-  ['eucgb', 'gbk'],
-  ['cp936', 'cp936'],
-  ['gb18030', 'gb18030'],
-  // iconv-lite's big5 includes HKSCS; ASE's doesn't, so decoding is fine.
-  ['big5', 'big5'],
-  ['big5hk', 'big5hkscs'],
-  ['cp950', 'cp950'],
-  // iconv-lite's euckr is UHC (cp949), a superset of ASE's.
-  ['eucksc', 'euckr'],
-  ['cp949', 'cp949'],
+/** Whether ASE's table has every code in `bytes` (iconv-lite's encoding of some text). */
+type Repertoire = (bytes: Buffer) => boolean;
+
+/** EUC with only two-byte codes in 0xA1-0xFE, and SS2 half-width katakana if `kana`. */
+function euc(kana: boolean): Repertoire {
+  return (bytes) => {
+    for (let i = 0; i < bytes.length; i++) {
+      const lead = bytes[i] ?? 0;
+      if (lead < 0x80) continue;
+      const trail = bytes[++i] ?? 0;
+      if (kana && lead === 0x8e) {
+        if (trail < 0xa1 || trail > 0xdf) return false;
+      } else if (lead < 0xa1 || lead > 0xfe || trail < 0xa1 || trail > 0xfe) {
+        return false;
+      }
+    }
+    return true;
+  };
+}
+
+/**
+ * Big5 as ASE has it (LIVE): the standard symbols and hanzi, and the euro
+ * at 0xA3E1; not the ETEN or HKSCS extensions iconv-lite adds.
+ */
+const big5: Repertoire = (bytes) => {
+  for (let i = 0; i < bytes.length; i++) {
+    const lead = bytes[i] ?? 0;
+    if (lead < 0x80) continue;
+    const code = (lead << 8) | (bytes[++i] ?? 0);
+    const standard =
+      (code >= 0xa140 && code <= 0xa3bf) ||
+      code === 0xa3e1 ||
+      (code >= 0xa440 && code <= 0xc67e) ||
+      (code >= 0xc940 && code <= 0xf9d5);
+    if (!standard) return false;
+  }
+  return true;
+};
+
+/** ASE charset name → iconv-lite encoding, and what of it ASE has when less (02 §5.4). */
+const ENCODINGS: ReadonlyMap<string, { encoding: string; repertoire?: Repertoire }> = new Map([
+  // ASE's sjis is Microsoft's mapping, NEC and IBM extensions included, as iconv-lite's.
+  ['sjis', { encoding: 'shiftjis' }],
+  // No JIS X 0212 (the three-byte 0x8F codes).
+  ['eucjis', { encoding: 'eucjp', repertoire: euc(true) }],
+  // EUC-JP without half-width katakana and extensions.
+  ['deckanji', { encoding: 'eucjp', repertoire: euc(false) }],
+  // GB 2312 (EUC-CN); iconv-lite's is GBK, which also encodes €.
+  ['eucgb', { encoding: 'gbk', repertoire: euc(false) }],
+  ['cp936', { encoding: 'cp936' }],
+  ['gb18030', { encoding: 'gb18030' }],
+  ['big5', { encoding: 'big5', repertoire: big5 }],
+  ['big5hk', { encoding: 'big5hkscs' }],
+  ['cp950', { encoding: 'cp950' }],
+  // KS X 1001 (EUC-KR); iconv-lite's is UHC, which also has 똠.
+  ['eucksc', { encoding: 'euckr', repertoire: euc(false) }],
+  ['cp949', { encoding: 'cp949' }],
 ]);
 
-/** ASE charsets iconv-lite has no codec for, though a namesake may exist: why. */
+/** ASE charset name → iconv-lite encoding name. */
+export const ICONV_LITE_ENCODINGS: ReadonlyMap<string, string> = new Map(
+  [...ENCODINGS].map(([name, { encoding }]) => [name, encoding]),
+);
+
+/** ASE charsets with neither a built-in table nor an iconv-lite codec: why. */
 export const ICONV_LITE_MISMATCHES: ReadonlyMap<string, string> = new Map([
-  ['greek8', "ASE's greek8 is HP Greek-8; iconv-lite's is ISO 8859-7"],
-  ['turkish8', "ASE's turkish8 is HP Turkish-8; iconv-lite's is ISO 8859-9"],
-  ['macgrk2', "iconv-lite's macgreek differs from ASE's macgrk2 in 42 places"],
-  ['mac_euro', "iconv-lite's macintosh has ¤ where ASE's mac_euro has €"],
-  ['roman9', 'iconv-lite has no HP Roman-9'],
-  ['kz1048', 'iconv-lite has no KZ-1048'],
+  [
+    'cp932',
+    "ASE's cp932 maps 〜 ‖ − ¬ as JIS does and reads 0x7E as ‾; iconv-lite's is Microsoft's, as ASE's sjis is",
+  ],
   ['euccns', 'iconv-lite has no EUC-TW'],
 ]);
 
@@ -94,10 +97,19 @@ export const ICONV_LITE_MISMATCHES: ReadonlyMap<string, string> = new Map([
  */
 export function iconvLiteCodecs(iconv: IconvLite): CodecHook {
   return (charset) => {
-    const encoding = ICONV_LITE_ENCODINGS.get(charset.toLowerCase());
-    if (encoding === undefined) return undefined;
+    const name = charset.toLowerCase();
+    const entry = ENCODINGS.get(name);
+    if (entry === undefined) return undefined;
+    const { encoding, repertoire } = entry;
     return {
-      encode: (text) => iconv.encode(text, encoding),
+      encode(text) {
+        const bytes = iconv.encode(text, encoding);
+        if (repertoire !== undefined && !repertoire(bytes)) {
+          const outside = [...text].find((char) => !repertoire(iconv.encode(char, encoding)));
+          throw unrepresentable(name, outside);
+        }
+        return bytes;
+      },
       // A U+FEFF that starts a value is data, not a byte-order mark.
       decode: (bytes) =>
         iconv.decode(
@@ -105,9 +117,7 @@ export function iconvLiteCodecs(iconv: IconvLite): CodecHook {
             ? bytes
             : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length),
           encoding,
-          {
-            stripBOM: false,
-          },
+          { stripBOM: false },
         ),
     };
   };

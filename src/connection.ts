@@ -82,8 +82,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
-   * The session charset's ASE name: `utf8` unless the server refused it
-   * or `set char_convert` changed it.
+   * The session charset's ASE name: the client charset asked for (`utf8`
+   * unless the `charset` option says otherwise), or the server's own when
+   * it refused that, or what `set char_convert` changed it to.
    */
   get charset(): string {
     return this.session.charset;

@@ -146,9 +146,12 @@ export async function openSession(config: SessionConfig): Promise<Session> {
       packetSize: config.packetSize,
       byteOrder: config.byteOrder,
     });
-  // First, so a user name that can't be sent fails before any traffic.
+  // First, so a user name or password that can't be sent fails before
+  // any traffic; an encrypted password is only encoded once the server
+  // offers its key.
   const encrypt = passwordEncryption !== 'disable';
   const login = loginMessage(encrypt);
+  passwordBytes(config.password, clientCharset);
 
   const controller = new AbortController();
   const aborted = controller.signal;

@@ -9,7 +9,9 @@ one-character literal (but 0x27, the quote) and reads it back as UTF-8 with
 that byte as hex code points (`"e9"`, or `"fffd 0"` when it made two); 0x00
 and 0x27 are `null`.
 
-`test/unit/charset-tables.test.ts` checks the driver's codecs against it
+The driver's single-byte codecs are these tables: `node
+tools/gen-charset-tables.mjs` writes `src/charset/ase-tables.ts` from this
+file, and `test/unit/charset-tables.test.ts` checks them against it
 (docs/protocol/02-datatypes.md §5.4). These are facts about each charset as
 ASE converts it, observed on the wire, like the captures next door.
 
@@ -24,4 +26,5 @@ ASE_PORT=5015 ASE_USER=ase_test ASE_PASSWORD=ase_test_pw1 \
   cp1257 cp1258 greek8 iso15 iso88592 iso88595 iso88596 iso88597 iso88598 iso88599 \
   koi8 kz1048 mac mac_cyr mac_ee mac_euro macgrk2 macturk roman8 roman9 tis620 \
   turkish8 > test/fixtures/charsets/ase157-single-byte.json
+node tools/gen-charset-tables.mjs && npm run format
 ```

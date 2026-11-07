@@ -1,25 +1,16 @@
-// The driver's single-byte codecs against ASE's own tables
+// The built-in single-byte charsets against ASE's own tables
 // (test/fixtures/charsets/ase157-single-byte.json, recorded from the 15.7
-// utf8 server with tools/tdsprobe/charset_tables.py): for each charset the
-// driver converts, every byte decodes to the character ASE makes of it,
-// except where one of the two tables has no character for the byte and
-// where they differ as listed here (02 §5.4). And iconv-lite's namesakes of
-// the charsets the driver leaves to the `codec` option are wrong for them.
+// utf8 server with tools/tdsprobe/charset_tables.py; src/charset/ase-tables.ts
+// is generated from it by tools/gen-charset-tables.mjs): every byte decodes
+// to the character ASE makes of it, and every character goes back as that
+// byte, so text reads and writes as the server converts it (02 §5.4).
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
-import {
-  ICONV_LITE_ENCODINGS,
-  ICONV_LITE_MISMATCHES,
-  type IconvLite,
-  iconvLiteCodecs,
-} from '../../src/charset/iconv-lite.ts';
-import { type Charset, resolveCharset } from '../../src/charset/index.ts';
-
-const iconv = createRequire(import.meta.url)('iconv-lite') as IconvLite & {
-  encodingExists(name: string): boolean;
-};
+import type { IconvLite } from '../../src/charset/iconv-lite.ts';
+import { builtInCharset } from '../../src/charset/index.ts';
+import { TABLE_CHARSETS } from '../../src/charset/single-byte.ts';
 
 interface Tables {
   readonly server: string;
@@ -31,86 +22,53 @@ const TABLES = JSON.parse(
   readFileSync(new URL('../fixtures/charsets/ase157-single-byte.json', import.meta.url), 'utf8'),
 ) as Tables;
 
-/** What ASE makes of each byte, by charset. */
-function aseTable(name: string): Map<number, string> {
-  const table = new Map<number, string>();
-  TABLES.charsets[name]?.forEach((entry, byte) => {
-    if (entry !== null) {
-      table.set(byte, String.fromCodePoint(...entry.split(' ').map((hex) => parseInt(hex, 16))));
-    }
-  });
-  return table;
+const iconv = createRequire(import.meta.url)('iconv-lite') as IconvLite;
+
+/** What ASE makes of each byte, by charset; NUL and the quote, which can't be sent in a literal, as themselves. */
+function aseTable(name: string): string[] {
+  return (TABLES.charsets[name] ?? []).map((entry, byte) =>
+    entry === null
+      ? String.fromCharCode(byte)
+      : String.fromCodePoint(...entry.split(' ').map((hex) => Number.parseInt(hex, 16))),
+  );
 }
 
-/**
- * Bytes where ASE and iconv-lite each have a character, but not the same
- * one: box drawing (ASE's heavy lines for the DOS code pages' double
- * ones), a few marks, and Ω (U+03A9 in ASE, the ohm sign in iconv-lite).
- */
-const DIFFERENCES: Record<string, readonly number[]> = {
-  cp852: [0xb9, 0xba, 0xbb, 0xbc, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xf2, 0xf7],
-  cp855: [0x95],
-  cp857: [0xb9, 0xba, 0xbb, 0xbc, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xe6, 0xee, 0xf7, 0xfa],
-  cp869: [0x8b, 0x8e, 0xb9, 0xba, 0xbb, 0xbc, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xef],
-  mac: [0xbd],
-  macturk: [0xbd],
-};
-
-const UNASSIGNED = '�';
-
-/**
- * What a table gives for a byte it has no character for: iconv-lite
- * U+FFFD; ASE U+FFFD, or the code point of the byte's own value (C1
- * controls, and Latin-1 where Microsoft has since added letters: cp1255
- * 0xCA, cp1256's 8 Urdu and Persian letters).
- */
-function aseHasNone(byte: number, char: string): boolean {
-  return char === UNASSIGNED || char.codePointAt(0) === byte;
-}
-
-const single = Object.keys(TABLES.charsets).filter(
-  (name) => ICONV_LITE_ENCODINGS.has(name) || name === 'iso_1',
-);
+const names = Object.keys(TABLES.charsets);
 
 describe('the single-byte charsets, against ASE’s own tables', () => {
-  it('cover every single-byte charset the driver converts', () => {
+  it('are built in, every one ASE has but ascii_8, ascii_7 and utf8', () => {
     expect(TABLES.server).toMatch(/^Adaptive Server Enterprise\/15\.7/);
-    expect(single).toHaveLength(35);
+    expect(names).toHaveLength(41);
+    expect([...TABLE_CHARSETS].sort()).toEqual(names.filter((n) => n !== 'iso_1').sort());
   });
 
-  it.each(single)('%s', (name) => {
-    const charset: Charset = resolveCharset(name, { iconvLite: () => iconvLiteCodecs(iconv) });
-    const differences: number[] = [];
-    for (const [byte, theirs] of aseTable(name)) {
-      const ours = charset.decode(Buffer.from([byte]));
-      if (ours === theirs) {
-        // And back: text ASE sends goes back as the same byte.
-        if (ours !== UNASSIGNED)
-          expect(charset.encode(ours), `0x${byte.toString(16)}`).toEqual(Buffer.from([byte]));
-      } else if (ours !== UNASSIGNED && !aseHasNone(byte, theirs)) {
-        differences.push(byte);
-      }
-    }
-    expect(differences).toEqual(DIFFERENCES[name] ?? []);
+  it.each(names)('%s', (name) => {
+    const charset = builtInCharset(name);
+    const table = aseTable(name);
+    expect(table).toHaveLength(256);
+    table.forEach((char, byte) => {
+      const at = `0x${byte.toString(16)}`;
+      expect(charset?.decode(Buffer.from([byte])), at).toBe(char);
+      if (char !== '�') expect(charset?.encode(char), at).toEqual(Buffer.from([byte]));
+    });
+    // A whole table at once, as a value arrives.
+    const all = Buffer.from(table.map((_, byte) => byte));
+    expect(charset?.decode(all)).toBe(table.join(''));
   });
 
-  it.each([...ICONV_LITE_MISMATCHES.keys()].filter((name) => name in TABLES.charsets))(
-    '%s: iconv-lite’s namesake would get it wrong',
-    (name) => {
-      // iconv-lite's namesake: its alias of the same name, Mac Greek, or
-      // for mac_euro the Mac Roman it extends.
-      const namesake = { macgrk2: 'macgreek', mac_euro: 'macintosh' }[name] ?? name;
-      const table = aseTable(name);
-      if (!iconv.encodingExists(namesake)) {
-        expect(name).toMatch(/^(roman9|kz1048)$/);
-        return;
-      }
-      const wrong = [...table].filter(([byte, theirs]) => {
-        const ours = iconv.decode(Buffer.from([byte]), namesake);
-        return ours !== theirs && ours !== UNASSIGNED && !aseHasNone(byte, theirs);
-      });
-      expect(wrong.length).toBeGreaterThan(0);
-      if (name === 'mac_euro') expect(table.get(0xdb)).toBe('€');
-    },
-  );
+  // Why iconv-lite isn't used for them: its tables are other charsets, or
+  // other versions, in places that matter (02 §5.4).
+  it.each([
+    ['greek8', 'greek8', 0xd1], // HP Greek-8 Π; iconv-lite's alias is ISO 8859-7, Ρ
+    ['turkish8', 'turkish8', 0xa1], // HP Turkish-8 Ç; ISO 8859-9 ¡
+    ['macgrk2', 'macgreek', 0x81], // Α; ¹
+    ['mac_euro', 'macintosh', 0xdb], // €; ¤
+    ['cp1256', 'cp1256', 0x98], // no character (U+0098); ک
+    ['cp852', 'cp852', 0xb9], // ┫; ╣
+    ['iso88597', 'iso88597', 0xa4], // no character; €
+  ])('%s differs from iconv-lite’s %s at byte %i', (name, namesake, byte) => {
+    const bytes = Buffer.from([byte]);
+    expect(builtInCharset(name)?.decode(bytes)).toBe(aseTable(name)[byte]);
+    expect(iconv.decode(bytes, namesake)).not.toBe(aseTable(name)[byte]);
+  });
 });

@@ -50,17 +50,19 @@ uses. Characters the server's charset can't hold reach it intact only in
 
 The `charset` option asks for another (`iso_1`, `cp850`, `sjis`...), for
 a server that won't convert. A server that refuses it falls back to its
-own charset. `utf8`, `iso_1`, `ascii_8` and `ascii_7` are built in. The
-others need the optional [`iconv-lite`](https://www.npmjs.com/package/iconv-lite)
-package (`npm install iconv-lite`), or a `codec`, which also lets you read
-text another way:
+own charset. The single-byte charsets are built in, with ASE's own tables
+(recorded from the server), so text reads and writes exactly as the
+server converts it. The multi-byte ones need the optional
+[`iconv-lite`](https://www.npmjs.com/package/iconv-lite) package
+(`npm install iconv-lite`), or a `codec`, which also lets you read text
+another way:
 
 ```ts
 import iconv from 'iconv-lite';
 import { connect, iconvLiteCodecs } from 'sybase-ase-node';
 
 // A bundled app, where the driver can't load iconv-lite itself:
-await connect({ host, user, password, charset: 'cp850', codec: iconvLiteCodecs(iconv) });
+await connect({ host, user, password, charset: 'sjis', codec: iconvLiteCodecs(iconv) });
 
 // An iso_1 server whose applications stored Windows-1252 text:
 const cp1252 = { encode: (s) => iconv.encode(s, 'cp1252'), decode: (b) => iconv.decode(b, 'cp1252') };
@@ -68,8 +70,8 @@ await connect({ host, user, password, charset: 'iso_1', codec: (cs) => (cs === '
 ```
 
 Without a codec for the charset, `connect()` rejects with `ECHARSET` before
-anything is sent. So does a query with text the session charset can't
-hold: nothing is ever sent as `?`.
+anything is sent. A query with text the session charset can't hold, as
+ASE converts it, rejects with `ECHARSET` too, before it is sent.
 
 ## Debugging
 

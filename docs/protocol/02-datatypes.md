@@ -658,7 +658,7 @@ Expose the raw metadata on every column: TDS token, usertype, maxlen, precision,
 ### 5.2 What the server does when charsets differ
 
 - **The server converts in both directions** ("server makes right", spec p.168). This covers SQL text, character parameters and character result data. It does not cover unichar/unitext (always UTF-16), binary, or the SQLSTATE in EED (spec p.215).
-- **Unicode conversions:** with `enable unicode conversions = 1` (the ASE 16 default, LIVE), ASE uses Unilib and converts between the server charset and any client charset it knows. This includes charsets missing from `syscharsets`: `utf8`, `sjis`, `eucjis`, `cp932`, `gb18030`, `cp936`, `big5`, `koi8`, `cp1251`, `cp1252`, `iso15`, `iso88592` and `tis620` were all accepted by the iso_1 server (LIVE), and every name in the `$SYBASE/charsets` list of §5.4 but `ascii_8` (2401) and `unicode` (2409), plus `ascii_7`, by both test servers (LIVE, M4.3), as long as the Unilib cache had room (§5.1).
+- **Unicode conversions:** with `enable unicode conversions = 1` (the ASE 16 default, LIVE), ASE uses Unilib and converts between the server charset and any client charset it knows. This includes charsets missing from `syscharsets`: `utf8`, `sjis`, `eucjis`, `cp932`, `gb18030`, `cp936`, `big5`, `koi8`, `cp1251`, `cp1252`, `iso15`, `iso88592` and `tis620` were all accepted by the iso_1 server (LIVE), and on both test servers every name in the `$SYBASE/charsets` list of §5.4 but `ascii_8` (2401) and `unicode` (2409), plus `ascii_7` (LIVE, M4.3), as long as the Unilib cache had room (§5.1; `euccns` was only tried on 15.7 with a full cache).
 - **Expansion:** `@@client_csexpansion` was 2 for every multi-byte client charset and 1 for single-byte ones. With expansion > 1, char/varchar **columns** switch to LONGCHAR (text stays TEXT), and `maxlen` is multiplied by the expansion (varchar(10) → LONGCHAR 20; varchar(300) → 600; LIVE). **Do not use maxlen as a character limit.**
 - **Lossy server → client conversion:** characters the client charset lacks become `?`, with a warning EED **2403** "Some character(s) could not be converted into client's character set" (LIVE: é¤ÿ to `sjis` gave `??????`; to `iso15`, `¤` became `?`). This is a warning, and the row still arrives.
 - **Lossy client → server conversion:** a character parameter or SQL text the server charset cannot hold is an **error**: EED **2402** "Error converting characters into server's character set", and the batch is aborted (LIVE: `'a中'` sent as VARCHAR or LONGCHAR from a utf8 session to the iso_1 server). Invalid byte sequences, such as Latin-1 bytes in a utf8 session, give the same 2402.
@@ -684,38 +684,52 @@ Expose it as `unicodeParams: 'auto' | 'always' | 'never'`, and document the poss
 
 ### 5.4 ASE charset names, the driver's codecs and ASE's own tables
 
-The driver converts a charset with a built-in codec, iconv-lite's codec through an explicit name table (`src/charset/iconv-lite.ts`), or the user's `codec` hook, which is asked first (D13, D34). **ASE names never go to iconv-lite as they are**: some are iconv-lite aliases of other charsets.
+A session charset other than utf8 has to be converted exactly as ASE converts it. Otherwise text changes without a word: a character the client encodes to a byte ASE reads as another is stored as that other, or as U+FFFD, and ASE says nothing (LIVE, 15.7: Persian `ک` sent in Microsoft's cp1256 was stored as U+0098, Korean `똠` sent in UHC through an eucksc session as U+FFFD, `╣` through cp852 as `┫`). Vendor tables (iconv-lite, `TextDecoder`) differ from ASE's in exactly such places, and some ASE names are other charsets under the same name. Also, a value should read the same whether the server converts it to utf8 or the driver converts it from the server's charset. So the driver converts the single-byte charsets with **ASE's own tables**, and checks iconv-lite's multi-byte codecs against what ASE holds (D34).
 
-Each mapping was checked against ASE's own conversion (LIVE, ASE 15.7 utf8 server, M4.3). For the single-byte charsets, every byte but 0x00 and 0x27 was sent as a literal in that client charset and read back as UTF-8 with `convert(varbinary, …)` (`tools/tdsprobe/charset_tables.py`, recorded in `test/fixtures/charsets/ase157-single-byte.json`, and held to the driver's codecs by `test/unit/charset-tables.test.ts`). For the multi-byte ones, sample text was checked: Japanese, Chinese and Korean, and the bytes on which the JIS and Microsoft mappings of Shift-JIS and EUC-JP differ. Where ASE's table has no character for a byte it gives U+FFFD, or the code point of the byte's own value (a C1 control, or Latin-1); iconv-lite gives U+FFFD. Those bytes don't count as differences below.
+**How ASE's tables were recorded** (LIVE, ASE 15.7 ESD#1 utf8 server, M4.3):
+- Every byte but 0x00 and 0x27 was sent as a literal in each single-byte client charset, and read back as UTF-8 with `convert(varbinary, …)` (`tools/tdsprobe/charset_tables.py`). The result is in `test/fixtures/charsets/ase157-single-byte.json`, and `src/charset/ase-tables.ts` is generated from it (`tools/gen-charset-tables.mjs`).
+- The other direction was checked too: each character the table has, held in a utf8 varchar and sent to that client charset, came back as its byte, in every table. The one exception is Ω (U+03A9) in `mac` and `mac_euro`: ASE reads 0xBD as U+03A9 but sends U+03A9 as `?`.
+- A character a table lacks comes back as `?`, with EED 2403.
+- Where ASE has no character for a byte it reads U+FFFD, or the code point of the byte's own value (C1 controls, and Latin-1 where Microsoft has since added letters). The driver reads such bytes the same way and never sends U+FFFD.
+- `test/unit/charset-tables.test.ts` holds the built-in codecs to every byte of the fixture. `test/integration/charset.test.ts` checks both directions live for the charsets that differ most.
 
-| ASE name | Charset | Driver | Against ASE's table (LIVE) |
-|---|---|---|---|
-| `utf8` | UTF-8 | built in (`Buffer` `utf8`) | n/a |
-| `iso_1` | ISO 8859-1 | built in (`Buffer` `latin1`, which is ISO 8859-1, not `TextDecoder('latin1')`'s windows-1252); text above U+00FF is `ECHARSET` | identical |
-| `ascii_8` | 8-bit, no conversions | built in, as `latin1` | refused as a client charset (2401) |
-| `ascii_7` | ASCII | built in: `latin1` decoding, ASCII-only encoding | accepted; ASE turns 0x80-0xFF into `U+FFFD U+0000` |
-| `cp437`, `cp850`, `cp858`, `cp860`, `cp866`, `iso15`, `iso88592`, `iso88595`, `iso88596`, `iso88598`, `iso88599`, `koi8`, `mac_cyr`, `mac_ee`, `roman8`, `tis620` | DOS, ISO 8859, KOI8-R, Mac, HP Roman-8, Thai | iconv-lite: same names, but `iso885915`, `koi8r`, `maccyrillic`, `maccenteuro`, `hproman8` | identical |
-| `cp1250`…`cp1258`, `cp864`, `cp874`, `iso88597` | Windows, DOS Arabic, Thai, Greek | iconv-lite, same names | identical but for bytes one table has nothing for: iconv-lite has Microsoft's later additions in cp1255 (0xCA) and cp1256 (8 Urdu and Persian letters where ASE has the older table), and the 2003 additions to ISO 8859-7 (€ ₯ ͺ) |
-| `cp852`, `cp855`, `cp857`, `cp869` | DOS Central European, Cyrillic, Turkish, Greek | iconv-lite, same names | box drawing: ASE has heavy single lines (┫ ┃ ┓ …) where the code pages have double ones (╣ ║ ╗ …); cp852 has ¸ and ˛ swapped at 0xF2/0xF7; cp855's Ћ at 0x95 is U+0093 in ASE; cp857 has μ/µ, —/¯, ˛/¸, ˙/· at 0xE6, 0xEE, 0xF7, 0xFA; cp869 has ‛ and — for ‘ and ― at 0x8B, 0x8E, and ´ for ΄ at 0xEF |
-| `mac`, `macturk` | Mac Roman, Mac Turkish | iconv-lite: `macintosh`, `macturkish` | Ω at 0xBD is U+03A9 in ASE, the ohm sign U+2126 in iconv-lite; ASE also maps the Apple logo |
-| `sjis` | Shift-JIS | iconv-lite: `shiftjis` | identical on the samples: ASE uses Microsoft's mapping (0x8160 is ～ U+FF5E) |
-| `cp932` | Windows-31J | iconv-lite: `cp932` | ASE uses **JIS's** mapping for 0x8160 (〜 U+301C), 0x8161 (‖), 0x817C (−) and 0x81CA (¬), and reads 0x7E as ‾ U+203E; it lacks the NEC row 13 (0x8740 ①) and the NEC-selected IBM extensions (0xED40) |
-| `eucjis` | EUC-JP | iconv-lite: `eucjp` | identical on the samples, half-width katakana included |
-| `deckanji` | DEC Kanji | iconv-lite: `eucjp` | the JIS X 0208 part: ASE's lacks half-width katakana, NEC and IBM extensions |
-| `eucgb`, `cp936`, `gb18030` | GB 2312, GBK, GB 18030 | iconv-lite: `gbk`, `cp936`, `gb18030` | identical on the samples (GB 2312 has no €, GBK encodes it) |
-| `big5`, `big5hk`, `cp950` | Big5, Big5-HKSCS | iconv-lite: `big5`, `big5hkscs`, `cp950` | identical on the samples; ASE's big5 lacks HKSCS, which iconv-lite's has |
-| `eucksc`, `cp949` | EUC-KR, UHC | iconv-lite: `euckr`, `cp949` | identical on the samples; iconv-lite's euckr is UHC, so it encodes 똠, which ASE's eucksc lacks |
-| `greek8`, `turkish8` | **HP** Greek-8, Turkish-8 | `codec` only | iconv-lite aliases `greek8` → **iso88597** and `turkish8` → **iso88599** (iconv-lite 0.6.3 `encodings/sbcs-data.js:106,114`): 67 and 95 bytes differ from ASE's |
-| `macgrk2` | Mac Greek | `codec` only | iconv-lite's `macgreek` differs in 42 places |
-| `mac_euro` | Mac Roman with € | `codec` only | iconv-lite's `macintosh` has ¤ at 0xDB where ASE has € |
-| `roman9`, `kz1048`, `euccns` | HP Roman-9, Kazakh, EUC-TW | `codec` only | not in iconv-lite; 16.0 accepts all three, 15.7 roman9 and kz1048 (euccns untested there: its Unilib cache was full) |
+| ASE name | Charset | Driver |
+|---|---|---|
+| `utf8` | UTF-8 | built in (`Buffer` `utf8`); a lone surrogate is `ECHARSET`, where Node would send U+FFFD |
+| `iso_1` | ISO 8859-1 | built in (`Buffer` `latin1`, identical to ASE's table; not `TextDecoder('latin1')`, which is windows-1252) |
+| `ascii_8` | 8-bit, no conversions | built in, as `latin1`; refused as a client charset (2401) |
+| `ascii_7` | ASCII | built in: `latin1` decoding, ASCII-only encoding; ASE turns client bytes 0x80-0xFF into `U+FFFD U+0000` |
+| `cp437`, `cp850`, `cp852`, `cp855`, `cp857`, `cp858`, `cp860`, `cp864`, `cp866`, `cp869`, `cp874`, `cp1250`…`cp1258`, `iso15`, `iso88592`, `iso88595`…`iso88599`, `koi8`, `mac`, `mac_cyr`, `mac_ee`, `mac_euro`, `macgrk2`, `macturk`, `roman8`, `roman9`, `greek8`, `turkish8`, `kz1048`, `tis620` | single-byte | built in, from ASE's table |
+| `sjis` | Shift-JIS | iconv-lite `shiftjis`. ASE's is Microsoft's mapping (0x8160 is ～ U+FF5E), NEC and IBM extensions included, as iconv-lite's |
+| `eucjis` | EUC-JP | iconv-lite `eucjp`, refusing JIS X 0212 (the 0x8F three-byte codes), which ASE lacks |
+| `deckanji` | DEC Kanji | iconv-lite `eucjp`, two-byte codes in 0xA1-0xFE only: ASE's lacks half-width katakana and the extensions |
+| `eucgb` | GB 2312 | iconv-lite `gbk`, two-byte codes in 0xA1-0xFE only (GBK also encodes €, at 0x80) |
+| `cp936`, `gb18030` | GBK, GB 18030 | iconv-lite `cp936`, `gb18030` |
+| `big5` | Big5 | iconv-lite `big5`, refusing what ASE lacks: the ETEN and HKSCS codes (ASE has 0xA140-0xA3BF, € at 0xA3E1, 0xA440-0xC67E, 0xC940-0xF9D5 of what iconv-lite has; 0xC6A1-0xC8FE, 0x8840, 0xFA40 and 0xA3C0 read as U+FFFD, 0xF9FE as ▓ where iconv-lite has ￭) |
+| `big5hk`, `cp950` | Big5-HKSCS, Big5 (Microsoft) | iconv-lite `big5hkscs`, `cp950` |
+| `eucksc` | KS X 1001 | iconv-lite `euckr`, two-byte codes in 0xA1-0xFE only (iconv-lite's is UHC: it encodes 똠, which ASE stores as U+FFFD) |
+| `cp949` | UHC | iconv-lite `cp949` |
+| `cp932` | Windows-31J | `codec` only: ASE maps 0x8160, 0x8161, 0x817C and 0x81CA the JIS way (〜 ‖ − ¬), reads 0x7E as ‾ U+203E (so `select ~1` fails with 207), and lacks NEC row 13 (0x8740 ①) and the NEC-selected IBM extensions (0xED40). iconv-lite's cp932 is Microsoft's. ASE's `sjis` is what iconv-lite calls cp932 |
+| `euccns` | EUC-TW | `codec` only: not in iconv-lite |
 
-The differences matter only where the session charset isn't utf8: a server that refuses utf8, the `charset` option, or `set char_convert`. With the server's own charset and no conversion, the bytes are whatever its applications wrote, so the vendor tables iconv-lite has are as good a reading as ASE's. Where ASE converts to the client charset, a character the two tables map differently decodes as iconv-lite's. A `codec` can always override.
+The multi-byte codecs were checked on sample text (Japanese, Chinese, Korean), the JIS/Microsoft variant bytes, and the ranges above. Their full tables weren't compared.
+
+Some single-byte tables differ from the vendor tables iconv-lite has, byte for byte (`test/unit/charset-tables.test.ts` keeps an example of each):
+- **Other charsets under the same name:** iconv-lite aliases `greek8` → ISO 8859-7 and `turkish8` → ISO 8859-9 (iconv-lite 0.6.3 `encodings/sbcs-data.js:106,114`). ASE's are HP Greek-8 and Turkish-8: 67 and 95 bytes differ. iconv-lite's `macgreek` differs from `macgrk2` in 42 places, and its `macintosh` has ¤ where `mac_euro` has €. iconv-lite has no HP Roman-9 or KZ-1048.
+- **Other versions:**
+  - ASE's cp1256 is the table from before Microsoft added 8 Urdu and Persian letters (ک at 0x98 is U+0098 in ASE).
+  - ASE's cp1255 lacks 0xCA, and ASE's iso88597 lacks the 2003 additions (€ ₯ ͺ at 0xA4, 0xA5, 0xAA).
+  - cp852, cp857 and cp869 have heavy single box-drawing lines (┫ ┃ ┓ …) where IBM has double ones (╣ ║ ╗ …).
+  - Marks differ: cp852 has ¸ and ˛ swapped at 0xF2/0xF7, and cp857 has μ, —, ˛ and ˙ for µ, ¯, ¸ and · at 0xE6, 0xEE, 0xF7 and 0xFA.
+  - cp869 has ‛, — and ´ for ‘, ― and ΄ at 0x8B, 0x8E and 0xEF.
+  - cp855's Ћ at 0x95 is U+0093 in ASE.
+  - cp864 has ٪ (U+066A) at 0x25, where ASCII has `%`, so a cp864 session can't send `%`.
+  - mac and macturk have Ω (U+03A9) at 0xBD, where iconv-lite has the ohm sign (U+2126).
+- For text stored raw in the server's own charset by other applications (no conversion), a vendor table may be the better reading, say cp1256 with Persian. The `codec` option can supply one.
 
 Facts behind it:
 
-- iconv-lite 0.6.3 and 0.7.3 have every encoding in the table and decode all of them identically (checked byte by byte, M4.3); the peer range is `^0.6.3 || ^0.7.0`.
-- iconv-lite puts `?` for text a charset can't hold, so the driver checks that an encoding decodes back to its text and fails with `ECHARSET` otherwise. `decode` keeps a leading U+FEFF (`stripBOM: false`).
+- iconv-lite 0.6.3 and 0.7.3 have every multi-byte encoding the driver uses and decode identically (checked, M4.3); the peer range is `^0.6.3 || ^0.7.0`. iconv-lite puts `?` for text a charset can't hold, so the driver checks that an encoding decodes back to its text and fails with `ECHARSET` otherwise. `decode` keeps a leading U+FEFF (`stripBOM: false`).
 - The driver uses none of Node's `TextDecoder` legacy decoders. They can't encode, `TextDecoder('latin1')` is windows-1252 under WHATWG, and `TextDecoder('iso-8859-9')` is windows-1254 (they differ at 0x80-0x9F). On Node 22.22 (ICU 77) it throws on `cp850`, `cp437`, `hp-roman8`, `cp936`, `cp949` and `cp950`, and builds with `small-icu` have no legacy decoders at all.
 - The ASE names come from the server's `$SYBASE/charsets` directory: `ascii_8 big5 big5hk cp1250…cp1258 cp437 cp850 cp852 cp855 cp857 cp858 cp860 cp864 cp866 cp869 cp874 cp932 cp936 cp949 cp950 deckanji euccns eucgb eucjis eucksc gb18030 greek8 iso15 iso88592 iso88595 iso88596 iso88597 iso88598 iso88599 iso_1 koi8 kz1048 mac mac_cyr mac_ee mac_euro macgrk2 macturk roman8 roman9 sjis tis620 turkish8 unicode utf8` (LIVE `ls /opt/sap/charsets`). ASE also accepts `ascii_7` as a client charset (LIVE). thda's name table covers a subset and maps `roman8` → `HPRoman8` (`thda_tds/charsets.go:15-56`).
 
@@ -723,8 +737,8 @@ Facts behind it:
 
 1. **Request `utf8` at login by default.** Every ASE 16 with unicode conversions enabled supports it from any server charset (LIVE). The driver then needs only `Buffer` UTF-8 and UTF-16 code, with no runtime dependency. The `charset` option asks for another.
 2. **Track ENVCHANGE type 3.** If the new value is empty, decode with the server charset (the old value). After `set char_convert`, ask `@@client_csname` (item 7, D26).
-3. **If the effective charset is not utf8** (old server, conversions disabled, a full Unilib cache, or `charset: 'cp850'`): use the built-in codec for `iso_1`, `ascii_8` or `ascii_7`, else iconv-lite's through the explicit name table (§5.4), loaded synchronously the first time a charset needs it, as an **optional peer dependency**. The user's `codec` hook is asked before either. No codec is `ECHARSET`, naming the package or the option; for the requested charset that happens before anything is sent. Nothing is guessed.
-4. **Parameters (M5):** encode strings in the session charset. Decide per value whether the **server** charset can represent it; if not, send UTF-16 (§5.3). Learn the server charset once per connection with the catalog query in §5.1, run lazily on the first non-ASCII parameter.
+3. **If the effective charset is not utf8** (old server, conversions disabled, a full Unilib cache, or `charset: 'cp850'`): convert a single-byte charset with ASE's own table, built in; a multi-byte one with iconv-lite's codec through the explicit name table, refusing what ASE's charset lacks (§5.4), loaded synchronously the first time a charset needs it, as an **optional peer dependency**. The user's `codec` hook is asked before either. No codec is `ECHARSET`, naming the package or the option; for the requested charset that happens before anything is sent. Nothing is guessed.
+4. **Parameters (M5):** encode strings in the session charset. Decide per value whether the **server** charset can represent it; if not, send UTF-16 (§5.3). Learn the server charset once per connection with the catalog query in §5.1 (or the login ENVCHANGE's old value), run lazily on the first non-ASCII parameter. A server charset the driver has no codec for (multi-byte without iconv-lite) must mean "send non-ASCII as UTF-16", not a failure: the session itself may be utf8 and need none. Only a codec that follows ASE's table answers "can the server hold it"; the built-in tables do, and iconv-lite's multi-byte codecs only as far as §5.4 checked them.
 5. **Keep binary-safe paths raw:** never decode BINARY/VARBINARY/LONGBINARY (non-34/35)/IMAGE/timestamp, and never re-encode SQL text that is already a Buffer.
 6. **Warnings:** surface EED 2403 (lossy output) as a warning message and EED 2402 as an error.
 7. **Re-sync on `set char_convert`** (§5.1 item 4): read `@@client_csname` after it.

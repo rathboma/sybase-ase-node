@@ -68,11 +68,13 @@ shape, pass `parseAllSplits` your own `(chunks) => result` function.
 EOM on every message, byte order per client).
 
 Charset tables: `test/fixtures/charsets/ase157-single-byte.json` holds what
-ASE 15.7 makes of every byte of each single-byte client charset, and
-`test/unit/charset-tables.test.ts` checks the driver's codecs (iconv-lite's,
-a dev dependency) against it, with the known differences listed (02 §5.4).
-Regenerate it with `tools/tdsprobe/charset_tables.py` (see the fixture's
-README). `test/unit/session/without-iconv-lite.test.ts` mocks the loader to
+ASE 15.7 makes of every byte of each single-byte client charset;
+`src/charset/ase-tables.ts` is generated from it
+(`node tools/gen-charset-tables.mjs`), and
+`test/unit/charset-tables.test.ts` holds the built-in codecs to every byte
+of it (02 §5.4). Regenerate it with `tools/tdsprobe/charset_tables.py` (see
+the fixture's README). iconv-lite is a dev dependency, for the multi-byte
+codecs. `test/unit/session/without-iconv-lite.test.ts` mocks the loader to
 test a missing iconv-lite.
 
 ## 2. Capture replay (no server): `npm test`

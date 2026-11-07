@@ -58,23 +58,25 @@ export interface ConnectOptions {
    * `utf8`, which ASE converts to and from any server charset, so every
    * character the database holds arrives; set it only for a server that
    * can't. A server that refuses it (EED 2401, 2409 or 2420) leaves the
-   * session in its own charset: `conn.charset` says which. Charsets other
-   * than utf8, iso_1, ascii_8 and ascii_7 need a codec: iconv-lite's when
-   * it is installed (`npm install iconv-lite`), or one from `codec`;
-   * without one, `connect()` rejects with `ECHARSET` before anything is
-   * sent.
+   * session in its own charset: `conn.charset` says which. The
+   * single-byte charsets are built in, converted with ASE's own tables;
+   * the multi-byte ones (`sjis`, `eucgb`, `big5`...) need iconv-lite
+   * (`npm install iconv-lite`), or a codec from `codec`. Without one,
+   * `connect()` rejects with `ECHARSET` before anything is sent.
    */
   readonly charset?: string | undefined;
   /**
    * Codecs for charsets, asked before the driver's own: called with a
    * charset's ASE name (`cp850`) the first time the session needs it,
    * returns `{ encode, decode }`, or `undefined` for the driver's (built
-   * in for utf8, iso_1, ascii_8 and ascii_7; iconv-lite's for the rest).
-   * For a charset the driver has no codec for, or to read text otherwise
-   * (an iso_1 database holding cp1252, say). In a bundled app, where the
-   * driver can't load iconv-lite itself, pass `iconvLiteCodecs(iconv)`.
-   * Text whose bytes don't decode back to it fails with `ECHARSET`, and
-   * so does anything the codec throws.
+   * in for utf8 and the single-byte charsets, iconv-lite's for the
+   * multi-byte ones). For a charset the driver has no codec for, or to
+   * read text otherwise (an iso_1 database holding cp1252, say). In a
+   * bundled app, where the driver can't load iconv-lite itself, pass
+   * `iconvLiteCodecs(iconv)`. Text whose bytes don't decode back to it
+   * fails with `ECHARSET`, and so does anything the codec throws; a
+   * `decode` that throws also closes the connection, as the rest of the
+   * response can't be read.
    */
   readonly codec?: CodecHook | undefined;
   /**
