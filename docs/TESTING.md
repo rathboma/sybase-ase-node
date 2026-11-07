@@ -67,6 +67,14 @@ shape, pass `parseAllSplits` your own `(chunks) => result` function.
 `test/unit/fixtures.test.ts` checks every capture's framing (header lengths,
 EOM on every message, byte order per client).
 
+Charset tables: `test/fixtures/charsets/ase157-single-byte.json` holds what
+ASE 15.7 makes of every byte of each single-byte client charset, and
+`test/unit/charset-tables.test.ts` checks the driver's codecs (iconv-lite's,
+a dev dependency) against it, with the known differences listed (02 §5.4).
+Regenerate it with `tools/tdsprobe/charset_tables.py` (see the fixture's
+README). `test/unit/session/without-iconv-lite.test.ts` mocks the loader to
+test a missing iconv-lite.
+
 ## 2. Capture replay (no server): `npm test`
 
 Golden byte streams recorded from SAP's own clients live in
@@ -190,5 +198,10 @@ pull them.
   is 1), so trust `docs/protocol/01` there.
 - `tools/tdsprobe/` sends hand-made token streams, for experiments the
   driver can't express.
+- A client charset that worked before is refused with EED 2420 ("Unicode
+  conversion cache is full"), and `conn.charset` is the server's: the
+  server has loaded too many Unilib conversion tables since it started
+  (about three multi-byte ones, 02 §5.1). Restart it: `docker restart
+  sybase-ase-node-ase` (or `-ase157`). CI's servers start fresh.
 - isql: `tools/ase.sh isql -q "<sql>"`, or `tools/ase.sh shell` for a shell
   in the container.

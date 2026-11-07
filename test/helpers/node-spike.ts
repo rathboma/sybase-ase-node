@@ -4,6 +4,7 @@
 // recorded byte for byte, which our encoders must reproduce (docs/protocol/01
 // Appendix A).
 
+import { resolveCharset } from '../../src/charset/index.ts';
 import type { Capabilities } from '../../src/protocol/capabilities.ts';
 import type { LoginRecordOptions } from '../../src/protocol/login/login-record.ts';
 
@@ -30,6 +31,6 @@ export const NODE_SPIKE_LOGIN: LoginRecordOptions = {
   programName: 'node-spike',
   programVersion: [0, 1, 0, 0],
   language: 'us_english',
-  charset: 'iso_1',
+  charset: resolveCharset('iso_1'),
   packetSize: 2048,
 };

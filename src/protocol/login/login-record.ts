@@ -2,7 +2,7 @@
 // (docs/protocol/01 §4, §5): what the client sends first, as packet type
 // 0x02 in 512-byte packets.
 
-import { charsetFor } from '../../charset/index.ts';
+import { type Charset, DEFAULT_CHARSET } from '../../charset/index.ts';
 import { version } from '../../version.ts';
 import type { ByteOrder } from '../bytes/byte-reader.ts';
 import {
@@ -73,8 +73,11 @@ export interface LoginRecordOptions {
   readonly programVersion?: readonly [number, number, number, number];
   /** Message language. Default empty: the login's default language, as CT-Lib asks. */
   readonly language?: string;
-  /** Client character set. Default `utf8` (D3). */
-  readonly charset?: string;
+  /**
+   * Client character set: its name goes in `lcharset`, and a plaintext
+   * password is encoded in it. Default `utf8` (D3).
+   */
+  readonly charset?: Charset;
   /**
    * Requested packet size, 512-65535. Default 512 which, with
    * REQ_SRVPKTSIZE, lets the server pick its default (01 §3). Asking for
@@ -87,7 +90,6 @@ export interface LoginRecordOptions {
 
 export const DEFAULT_APP_NAME = 'sybase-ase-node';
 export const DEFAULT_PROGRAM_NAME = 'ase-node';
-export const DEFAULT_CHARSET = 'utf8';
 export const DEFAULT_LOGIN_PACKET_SIZE = 512;
 
 /** The byte-order fields, `lint2` to `ldate4` (01 §4.1, §4.2). `lchar` is ASCII either way. */
@@ -199,7 +201,7 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
   u8(0); // 516 lhalogin: no HA, no redirect: we can't follow one (01 §4.5)
   at += 6; // 517 lhasessionid
   at += 2; // 523 lsecspare
-  field(exact('charset', charset, 30), 30); // 525 lcharset, 555 lcharsetlen
+  field(exact('charset', charset.name, 30), 30); // 525 lcharset, 555 lcharsetlen
   u8(1); // 556 lsetcharset: report charset changes
   field(Buffer.from(String(packetSize), 'latin1'), 6); // 557 lpacketsize, 563 lpacketsizelen
   at += 4; // 564 ldummy
@@ -211,21 +213,21 @@ const EMPTY = Buffer.alloc(0);
 
 /**
  * What the server checks of `password`: its first
- * {@link MAX_PASSWORD_LENGTH} bytes in the client charset (Latin-1 for a
- * charset the driver has no codec for), plaintext or encrypted. ASE
+ * {@link MAX_PASSWORD_LENGTH} bytes in the client charset, plaintext or
+ * encrypted. ASE
  * stores a password in its own charset and logs it in only when the
  * client's needs no conversion: a non-ASCII password works with a utf8
  * client on a utf8 server, and needs an iso_1 client on an iso_1 server, as
  * SAP's isql does (01 §7.1, LIVE). Throws a `RangeError` for a password
  * the charset can't hold.
  */
-export function passwordBytes(password: string, charset: string = DEFAULT_CHARSET): Buffer {
-  const codec = charsetFor(charset);
+export function passwordBytes(password: string, charset: Charset = DEFAULT_CHARSET): Buffer {
   let bytes: Buffer;
   try {
-    bytes = codec === undefined ? latin1('password', password) : codec.encode(password);
+    bytes = charset.encode(password);
   } catch {
-    throw new RangeError(`password has characters outside ${codec?.name ?? 'Latin-1'}`);
+    // Not the codec's message, which may quote the password.
+    throw new RangeError(`password has characters outside ${charset.name}`);
   }
   return bytes.subarray(0, MAX_PASSWORD_LENGTH);
 }

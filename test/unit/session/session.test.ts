@@ -54,6 +54,23 @@ function sqlOf(message: ClientMessage | undefined): string {
   return (message?.payload ?? Buffer.alloc(0)).subarray(6).toString('utf8');
 }
 
+/** ROWFMT with one LONGCHAR column, and a ROW with `value`. */
+function textResult(value: Buffer): Buffer[] {
+  return [
+    tokenBytes('le', TokenCode.ROWFMT, (w) => {
+      text8(w.u16(1), 'v').u8(0).i32(2).u8(DataType.LONGCHAR).u32(255);
+      text8(w, '');
+    }),
+    tokenBytes('le', TokenCode.ROW, (w) => w.u32(value.length).bytes(value)),
+  ];
+}
+
+/** The login record's `lcharset`. */
+function lcharset(login: ClientMessage | undefined): string {
+  const payload = login?.payload ?? Buffer.alloc(0);
+  return payload.subarray(525, 525 + (payload[555] ?? 0)).toString('latin1');
+}
+
 const LOGIN_OK = (order: ByteOrder): Buffer[] =>
   serverMessage([
     envChangeBytes(order, EnvChangeType.CHARSET, 'utf8', 'iso_1'),
@@ -279,6 +296,21 @@ describe('password encryption (01 §7.2)', () => {
     await session.close();
   });
 
+  it('sends the password in the client charset asked for', async () => {
+    const server = new FakeServer(
+      script('le', offer('le'), (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: LOGIN_OK('le') } : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { password: 'pässwörd', charset: 'cp850' }));
+    expect(lcharset(server.received[0])).toBe('cp850');
+    const { ciphertexts } = readReply(server.received[1]?.payload ?? Buffer.alloc(0));
+    // cp850 has ä at 0x84 and ö at 0x94.
+    const cp850 = Buffer.from('p\x84ssw\x94rd', 'latin1');
+    expect(decrypt(ciphertexts[0])).toEqual(Buffer.concat([NONCE, cp850]));
+    await session.close();
+  });
+
   it('ENCRYPT4: also a random 32-byte session key, encrypted with the nonce', async () => {
     const server = new FakeServer(
       script('le', offer('le', MsgId.SEC_ENCRYPT4), (message) =>
@@ -371,6 +403,17 @@ describe('password encryption (01 §7.2)', () => {
     await session.close();
   });
 
+  it('disable: the password in clear, in the client charset asked for', async () => {
+    const server = new FakeServer(script('le'));
+    const session = await openSession(
+      config(server, { passwordEncryption: 'disable', password: 'pässwörd', charset: 'iso_1' }),
+    );
+    const login = server.received[0]?.payload ?? Buffer.alloc(0);
+    expect(login.subarray(62, 62 + (login[92] ?? 0))).toEqual(Buffer.from('pässwörd', 'latin1'));
+    expect(lcharset(server.received[0])).toBe('iso_1');
+    await session.close();
+  });
+
   it('disable: a server that negotiates anyway fails the login with ELOGIN', async () => {
     const server = new FakeServer(script('le', offer('le')));
     const error = await rejection(openSession(config(server, { passwordEncryption: 'disable' })));
@@ -442,16 +485,108 @@ describe('login', () => {
     session.destroy();
   });
 
-  it('fails with ECHARSET in a charset it has no codec for', async () => {
+  it('fails with ECHARSET when the server falls back to a charset it has no codec for', async () => {
     const order = 'le';
     const login = serverMessage([
-      envChangeBytes(order, EnvChangeType.CHARSET, 'cp850', 'cp850'),
+      envChangeBytes(order, EnvChangeType.CHARSET, '', 'greek8'),
       loginAckBytes(order, LoginStatus.SUCCEED),
       doneBytes(order),
     ]);
-    const error = await rejection(openSession(config(new FakeServer(script(order, login)))));
+    const server = new FakeServer(script(order, login));
+    const error = await rejection(openSession(config(server)));
     expect(error.code).toBe('ECHARSET');
-    expect(error.message).toContain('cp850');
+    expect(error.message).toContain('greek8');
+    expect(server.stream.destroyed).toBe(true);
+  });
+
+  it('asks for the charset option, and reads and writes in it (cp850, by iconv-lite)', async () => {
+    const order = 'le';
+    const login = serverMessage([
+      envChangeBytes(order, EnvChangeType.CHARSET, 'cp850', 'iso_1'),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order),
+    ]);
+    // cp850 has é at 0x82.
+    const select = Buffer.from("select '\x82'", 'latin1');
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.payload.subarray(6).equals(select)
+          ? { packets: serverMessage([...textResult(Buffer.from([0x82])), doneBytes(order)]) }
+          : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { charset: 'cp850' }));
+    expect(lcharset(server.received[0])).toBe('cp850');
+    expect(session.charset).toBe('cp850');
+    const { tokens } = await session.runSql("select 'é'");
+    expect(tokens.flatMap((t) => (t.type === 'ROW' ? [t.values] : []))).toEqual([['é']]);
+    // Text cp850 can't hold fails before it is sent.
+    const error = await rejection(session.runSql("select '€'"));
+    expect(error.code).toBe('ECHARSET');
+    expect(error.message).toBe("U+20AC can't be sent in the session charset cp850");
+    expect(session.state).toBe('ready');
+    session.destroy();
+  });
+
+  it('reads text in the server charset when it refuses the charset asked for', async () => {
+    const order = 'le';
+    // No conversion between ascii_8 and the server's iso_1 (LIVE).
+    const login = serverMessage([
+      eedBytes(order, {
+        number: 2401,
+        severity: 10,
+        message: 'Character set conversion is not available',
+      }),
+      eedBytes(order, { number: 2411, severity: 10, message: 'No conversions will be done.' }),
+      envChangeBytes(order, EnvChangeType.CHARSET, '', 'iso_1'),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order),
+    ]);
+    const server = new FakeServer(script(order, login));
+    const session = await openSession(config(server, { charset: 'ascii_8' }));
+    expect(lcharset(server.received[0])).toBe('ascii_8');
+    expect(session.charset).toBe('iso_1');
+    session.destroy();
+  });
+
+  it('fails with ECHARSET before anything is sent when the charset asked for has no codec', async () => {
+    let opened = false;
+    const server = new FakeServer(script('le'));
+    const socket = (): ReturnType<typeof server.socket> => {
+      opened = true;
+      return server.socket();
+    };
+    const error = await rejection(openSession(config(server, { charset: 'greek8', socket })));
+    expect(error.code).toBe('ECHARSET');
+    expect(error.message).toContain('HP Greek-8');
+    expect(opened).toBe(false);
+  });
+
+  it('takes a codec for a charset from the codec option', async () => {
+    const order = 'le';
+    const login = serverMessage([
+      envChangeBytes(order, EnvChangeType.CHARSET, 'greek8', 'iso_1'),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order),
+    ]);
+    // HP Greek-8 has α at 0xE1.
+    const greek8 = {
+      encode: (text: string) => Buffer.from(text.replaceAll('α', '\xe1'), 'latin1'),
+      decode: (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1').replaceAll('\xe1', 'α'),
+    };
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.payload.subarray(6).equals(Buffer.from("select '\xe1'", 'latin1'))
+          ? { packets: serverMessage([...textResult(Buffer.from([0xe1])), doneBytes(order)]) }
+          : undefined,
+      ),
+    );
+    const codec = (name: string) => (name === 'greek8' ? greek8 : undefined);
+    const session = await openSession(config(server, { charset: 'greek8', codec }));
+    expect(session.charset).toBe('greek8');
+    const { tokens } = await session.runSql("select 'α'");
+    expect(tokens.flatMap((t) => (t.type === 'ROW' ? [t.values] : []))).toEqual([['α']]);
+    session.destroy();
   });
 
   it('fails with ECLOSED when the server hangs up instead of answering', async () => {
@@ -876,17 +1011,6 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     }
   }
 
-  /** ROWFMT with one LONGCHAR column, and a ROW with `value`. */
-  function textResult(value: Buffer): Buffer[] {
-    return [
-      tokenBytes('le', TokenCode.ROWFMT, (w) => {
-        text8(w.u16(1), 'v').u8(0).i32(2).u8(DataType.LONGCHAR).u32(255);
-        text8(w, '');
-      }),
-      tokenBytes('le', TokenCode.ROW, (w) => w.u32(value.length).bytes(value)),
-    ];
-  }
-
   async function rows(session: Session, sql: string): Promise<unknown[]> {
     const { tokens } = await session.runSql(sql);
     return tokens.flatMap((t) => (t.type === 'ROW' ? [t.values] : []));
@@ -943,10 +1067,20 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     session.destroy();
   });
 
+  it('another charset by name: converted by iconv-lite when it has a codec', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql('set char_convert cp850');
+    expect(session.charset).toBe('cp850');
+    await session.runSql("select 'é'");
+    expect(server.requests().at(-1)).toEqual(Buffer.from("select '\x82'", 'latin1'));
+    session.destroy();
+  });
+
   it("a charset the driver can't convert closes the session with ECHARSET", async () => {
     const server = new CharsetServer();
     const session = await openSession(config(server));
-    expect((await rejection(session.runSql('set char_convert cp850'))).code).toBe('ECHARSET');
+    expect((await rejection(session.runSql('set char_convert greek8'))).code).toBe('ECHARSET');
     expect(session.state).toBe('closed');
   });
 });

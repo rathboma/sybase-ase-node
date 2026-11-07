@@ -933,6 +933,10 @@ Recommendation:
    entries each) is a cheap later option that would remove the peer for the
    SBCS cases.
 
+Implemented in M4.3 as recommended (D34), with ascii_7 built in too and no
+`TextDecoder`; the ASE-name table and how it compares with ASE's own
+conversion are in `docs/protocol/02-datatypes.md` §5.4.
+
 ---
 
 ## 6. Licensing and clean-room policy

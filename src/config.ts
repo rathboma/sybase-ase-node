@@ -3,6 +3,7 @@
 // per request...) join as they land.
 
 import { hostname } from 'node:os';
+import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { RowMode } from './result.ts';
@@ -51,6 +52,31 @@ export interface ConnectOptions {
   readonly clientHostName?: string | undefined;
   /** Language for server messages. Default: the login's default language. */
   readonly language?: string | undefined;
+  /**
+   * The client charset to ask for, by its ASE name (`iso_1`, `cp850`,
+   * `sjis`...): what SQL text and character data travel in. Default
+   * `utf8`, which ASE converts to and from any server charset, so every
+   * character the database holds arrives; set it only for a server that
+   * can't. A server that refuses it (EED 2401, 2409 or 2420) leaves the
+   * session in its own charset: `conn.charset` says which. Charsets other
+   * than utf8, iso_1, ascii_8 and ascii_7 need a codec: iconv-lite's when
+   * it is installed (`npm install iconv-lite`), or one from `codec`;
+   * without one, `connect()` rejects with `ECHARSET` before anything is
+   * sent.
+   */
+  readonly charset?: string | undefined;
+  /**
+   * Codecs for charsets, asked before the driver's own: called with a
+   * charset's ASE name (`cp850`) the first time the session needs it,
+   * returns `{ encode, decode }`, or `undefined` for the driver's (built
+   * in for utf8, iso_1, ascii_8 and ascii_7; iconv-lite's for the rest).
+   * For a charset the driver has no codec for, or to read text otherwise
+   * (an iso_1 database holding cp1252, say). In a bundled app, where the
+   * driver can't load iconv-lite itself, pass `iconvLiteCodecs(iconv)`.
+   * Text whose bytes don't decode back to it fails with `ECHARSET`, and
+   * so does anything the codec throws.
+   */
+  readonly codec?: CodecHook | undefined;
   /**
    * Packet size to ask for, 512-65535. Default 512, which lets the server
    * pick its default network packet size. More than the server's `max
@@ -154,6 +180,13 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (options.debug !== undefined && typeof options.debug !== 'function') {
     throw new TypeError('debug must be a function');
   }
+  const charset = options.charset ?? DEFAULT_CHARSET.name;
+  if (typeof charset !== 'string' || charset === '') {
+    throw new TypeError('charset must be a non-empty string');
+  }
+  if (options.codec !== undefined && typeof options.codec !== 'function') {
+    throw new TypeError('codec must be a function from a charset name to { encode, decode }');
+  }
   return {
     host,
     port,
@@ -166,6 +199,9 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     hostName: options.clientHostName ?? hostname(),
     hostProcess: String(process.pid),
     language: options.language ?? '',
+    // ASE's names are lowercase; ENVCHANGE and @@client_csname report them so.
+    charset: charset.toLowerCase(),
+    codec: options.codec,
     packetSize,
     textSize,
     quotedIdentifier: session.quotedIdentifier ?? true,

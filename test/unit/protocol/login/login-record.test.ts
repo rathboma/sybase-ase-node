@@ -3,6 +3,7 @@
 // field against what CT-Lib, jTDS and jConnect sent in the captures.
 
 import { describe, expect, it } from 'vitest';
+import { builtInCharset, type Charset, codecCharset } from '../../../../src/charset/index.ts';
 import type { ByteOrder } from '../../../../src/protocol/bytes/byte-reader.ts';
 import {
   CANONICAL_CAPABILITIES,
@@ -92,6 +93,17 @@ function differences(ours: Buffer, theirs: Buffer): string[] {
   return Object.keys(a).filter((name) => a[name] !== b[name]);
 }
 
+/** A charset by name: a built-in one, or Latin-1 under another name. */
+function charsetNamed(name: string): Charset {
+  return (
+    builtInCharset(name) ??
+    codecCharset(name, {
+      encode: (text) => Buffer.from(text, 'latin1'),
+      decode: (bytes) => Buffer.from(bytes).toString('latin1'),
+    })
+  );
+}
+
 /** Our record for the same user, names, versions and options as a captured one. */
 function recordLike(theirs: Buffer, byteOrder: ByteOrder): Buffer {
   const encrypted = theirs[514] !== 0;
@@ -106,7 +118,7 @@ function recordLike(theirs: Buffer, byteOrder: ByteOrder): Buffer {
     programName: text(theirs, 'lprogname'),
     programVersion: [...theirs.subarray(473, 477)] as [number, number, number, number],
     language: text(theirs, 'llanguage'),
-    charset: text(theirs, 'lcharset'),
+    charset: charsetNamed(text(theirs, 'lcharset')),
     packetSize: Number(text(theirs, 'lpacketsize')),
     byteOrder,
   });
@@ -251,29 +263,43 @@ describe('encodeLoginRecord', () => {
     expect(record.subarray(62, 62 + utf8.length)).toEqual(utf8);
     expect(text(record, 'lappname')).toBe('Café');
 
-    const iso1 = encodeLoginRecord({ ...minimal, password: 'pässwörd', charset: 'iso_1' });
+    const iso1 = encodeLoginRecord({
+      ...minimal,
+      password: 'pässwörd',
+      charset: charsetNamed('iso_1'),
+    });
     expect(iso1.subarray(62, 70)).toEqual(Buffer.from('pässwörd', 'latin1'));
-    // No codec for the charset: Latin-1.
-    const roman8 = encodeLoginRecord({ ...minimal, password: 'pässwörd', charset: 'roman8' });
-    expect(roman8.subarray(62, 70)).toEqual(Buffer.from('pässwörd', 'latin1'));
+    expect(text(iso1, 'lcharset')).toBe('iso_1');
+    // Any codec: roman8 has ä at 0xCC and ö at 0xCE.
+    const roman8 = codecCharset('roman8', {
+      encode: (s) => Buffer.from(s.replace('ä', '\xcc').replace('ö', '\xce'), 'latin1'),
+      decode: (b) => Buffer.from(b).toString('latin1').replace('\xcc', 'ä').replace('\xce', 'ö'),
+    });
+    const record8 = encodeLoginRecord({ ...minimal, password: 'pässwörd', charset: roman8 });
+    expect(record8.subarray(62, 70)).toEqual(Buffer.from('p\xccssw\xcerd', 'latin1'));
+    expect(text(record8, 'lcharset')).toBe('roman8');
   });
 
   it('cuts a password to its first 30 bytes, in the client charset', () => {
     const password = `${'a'.repeat(28)}äö`;
     expect(passwordBytes(password)).toEqual(Buffer.from(password, 'utf8').subarray(0, 30));
-    expect(passwordBytes(password, 'iso_1')).toEqual(Buffer.from(password, 'latin1'));
+    expect(passwordBytes(password, charsetNamed('iso_1'))).toEqual(Buffer.from(password, 'latin1'));
   });
 
   it.each([
     ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes/],
     ['language', { language: 'l'.repeat(31) }, /language is 31 bytes/],
-    ['charset', { charset: 'c'.repeat(31) }, /charset is 31 bytes/],
+    ['charset', { charset: charsetNamed('c'.repeat(31)) }, /charset is 31 bytes/],
     ['user', { user: 'Łukasz' }, /user name has characters outside Latin-1/],
-    ['password', { password: 'pass€', charset: 'iso_1' }, /password has characters outside iso_1/],
     [
       'password',
-      { password: 'pass€', charset: 'cp850' },
-      /password has characters outside Latin-1/,
+      { password: 'pass€', charset: charsetNamed('iso_1') },
+      /password has characters outside iso_1/,
+    ],
+    [
+      'password',
+      { password: 'pass€', charset: charsetNamed('cp850') },
+      /password has characters outside cp850/,
     ],
   ] as const)('refuses a %s that would change the login', (_, options, message) => {
     expect(() => encodeLoginRecord({ ...minimal, ...options })).toThrow(message);
