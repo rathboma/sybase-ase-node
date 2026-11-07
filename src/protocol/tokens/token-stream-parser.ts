@@ -4,6 +4,7 @@
 // may straddle packets but never messages.
 
 import { AseError, type AseErrorCode } from '../../errors.ts';
+import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../../types/type-options.ts';
 import { type ByteOrder, ByteReader, isNeedMoreData } from '../bytes/byte-reader.ts';
 import type { AltFormat } from './altfmt.ts';
 import { type TokenLength, tokenLength, tokenName } from './index.ts';
@@ -22,6 +23,11 @@ export interface ParseContext {
   /** Text in the session charset to a string. utf8 unless the login negotiated another (ENVCHANGE 3). */
   decodeText: (bytes: Buffer) => string;
   /**
+   * What 64-bit integers, decimals and dates decode to: the request's
+   * choices, which the session sets before it sends the request (D33).
+   */
+  types: TypeMapping;
+  /**
    * What the PARAMS tokens after the last PARAMFMT or PARAMFMT2 hold, set
    * by those decoders. `undefined` before the first one.
    */
@@ -39,11 +45,18 @@ export interface ParseContext {
   altFormats: Map<number, AltFormat>;
 }
 
-/** A context for a session in `byteOrder` with the utf8 charset we ask for at login. */
-export function createParseContext(byteOrder: ByteOrder = 'le'): ParseContext {
+/**
+ * A context for a session in `byteOrder` with the utf8 charset we ask for
+ * at login, decoding values as `types` says.
+ */
+export function createParseContext(
+  byteOrder: ByteOrder = 'le',
+  types: TypeMapping = DEFAULT_TYPE_MAPPING,
+): ParseContext {
   return {
     byteOrder,
     decodeText: (bytes) => bytes.toString('utf8'),
+    types,
     paramFormat: undefined,
     rowFormat: undefined,
     altFormats: new Map(),

@@ -222,7 +222,7 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
     expect(rows[1]).toEqual({
       type: 'ROW',
       // numeric(4,1): sign 0, big-endian magnitude 256 at scale 1.
-      values: ['abc', null, '25.6', new Date('2026-10-12T13:14:15.123Z'), -3, null],
+      values: ['abc', null, '25.6', '2026-10-12 13:14:15.123456', -3, null],
     });
   });
 

@@ -1,17 +1,24 @@
 // The value decoders (docs/protocol/02-datatypes.md §3.2-3.15) on the
 // golden byte vectors of 02 Appendix A, plus synthetic ones for what the
-// appendix lacks, in both byte orders and at every chunk boundary, and
-// property tests for datetime ticks, bigdatetime microseconds and numeric
-// extremes. result-captures.test.ts checks the same decoders on real data.
+// appendix lacks, in both byte orders and at every chunk boundary, under
+// the default type mapping and each type option (02 §4), and property
+// tests for datetime ticks, bigdatetime microseconds and numeric extremes.
+// result-captures.test.ts checks the same decoders on real data.
 
 import fc from 'fast-check';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AseError } from '../../../src/errors.ts';
 import { type ByteOrder, ByteReader } from '../../../src/protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../../../src/protocol/bytes/byte-writer.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
-import { ticksToMs } from '../../../src/types/datetime.ts';
+import { civilDate, ticksToMs } from '../../../src/types/datetime.ts';
+import {
+  DEFAULT_TYPE_MAPPING,
+  resolveTypeMapping,
+  type TypeMapping,
+  type TypeOptions,
+} from '../../../src/types/type-options.ts';
 import { readValue, type Value, type ValueFormat } from '../../../src/types/values.ts';
 import { parseAllSplits } from '../../helpers/chunked.ts';
 
@@ -20,25 +27,38 @@ const ORDERS: readonly ByteOrder[] = ['le', 'be'];
 type Format = Omit<ValueFormat, 'status' | 'userType'> & { userType?: number };
 
 /** Reads one value written by `write`, with the input fed in every chunking. */
-function decode(order: ByteOrder, format: Format, write: (w: ByteWriter) => void): Value {
+function decode(
+  order: ByteOrder,
+  format: Format,
+  write: (w: ByteWriter) => void,
+  types: TypeMapping = DEFAULT_TYPE_MAPPING,
+): Value {
   const w = new ByteWriter(order);
   write(w);
-  return decodeBytes(order, format, w.toBuffer());
+  return decodeBytes(order, format, w.toBuffer(), types);
 }
 
-function decodeBytes(order: ByteOrder, format: Format, bytes: Buffer): Value {
+function decodeBytes(
+  order: ByteOrder,
+  format: Format,
+  bytes: Buffer,
+  types: TypeMapping = DEFAULT_TYPE_MAPPING,
+): Value {
   return parseAllSplits(bytes, (chunks) => {
     const reader = new ByteReader(order);
     for (const chunk of chunks) reader.push(chunk);
     const value = readValue(
       reader,
       { status: 0, userType: 0, ...format },
-      createParseContext(order),
+      createParseContext(order, types),
     );
     expect(reader.available()).toBe(0);
     return value;
   });
 }
+
+/** The mapping with `dateTime: 'date'`, in UTC unless said otherwise. */
+const AS_DATE = resolveTypeMapping({ dateTime: 'date' });
 
 interface Vector {
   name: string;
@@ -313,41 +333,42 @@ const VECTORS: Vector[] = [
     le: '00',
     value: null,
   },
-  // Datetime: days since 1900, then 1/300 s ticks (02 §3.6).
+  // Datetime: days since 1900, then 1/300 s ticks (02 §3.6); strings to the
+  // type's precision by default.
   {
     name: 'datetime 2026-10-12 13:14:15.996',
     format: t(DataType.DATETIME),
     write: (w) => w.i32(46305).u32(14296799),
     le: 'e1b40000df26da00',
-    value: new Date('2026-10-12T13:14:15.996Z'),
+    value: '2026-10-12 13:14:15.996',
   },
   {
     name: 'datetime 1753-01-01',
     format: t(DataType.DATETIME),
     write: (w) => w.i32(-53690).u32(0),
     le: '462effff00000000',
-    value: new Date('1753-01-01T00:00:00.000Z'),
+    value: '1753-01-01 00:00:00.000',
   },
   {
     name: 'DATETIMN(8) 1899-12-31 23:59:59.996',
     format: t(DataType.DATETIMN, 8),
     write: (w) => w.u8(8).i32(-1).u32(25919999),
     le: '08ffffffffff818b01',
-    value: new Date('1899-12-31T23:59:59.996Z'),
+    value: '1899-12-31 23:59:59.996',
   },
   {
     name: 'smalldatetime 2026-10-12 13:14',
     format: t(DataType.SHORTDATE),
     write: (w) => w.u16(46305).u16(794),
     le: 'e1b41a03',
-    value: new Date('2026-10-12T13:14:00.000Z'),
+    value: '2026-10-12 13:14:00',
   },
   {
     name: 'DATETIMN(4) 2079-06-06 23:59',
     format: t(DataType.DATETIMN, 4),
     write: (w) => w.u8(4).u16(65535).u16(1439),
     le: '04ffff9f05',
-    value: new Date('2079-06-06T23:59:00.000Z'),
+    value: '2079-06-06 23:59:00',
   },
   {
     name: 'DATETIMN NULL',
@@ -356,27 +377,27 @@ const VECTORS: Vector[] = [
     le: '00',
     value: null,
   },
-  // Date and time: days since 1900, ticks since midnight on 1900-01-01 (02 §3.6).
+  // Date and time: days since 1900, ticks since midnight (02 §3.6).
   {
     name: 'date 2026-10-12',
     format: t(DataType.DATE),
     write: (w) => w.i32(46305),
     le: 'e1b40000',
-    value: new Date('2026-10-12T00:00:00.000Z'),
+    value: '2026-10-12',
   },
   {
     name: 'date 0001-01-01',
     format: t(DataType.DATE),
     write: (w) => w.i32(-693595),
     le: 'a56af5ff',
-    value: new Date('0001-01-01T00:00:00.000Z'),
+    value: '0001-01-01',
   },
   {
     name: 'DATEN(4) 9999-12-31',
     format: t(DataType.DATEN, 4),
     write: (w) => w.u8(4).i32(2958463),
     le: '047f242d00',
-    value: new Date('9999-12-31T00:00:00.000Z'),
+    value: '9999-12-31',
   },
   {
     name: 'DATEN NULL',
@@ -390,14 +411,14 @@ const VECTORS: Vector[] = [
     format: t(DataType.TIME),
     write: (w) => w.i32(14296799),
     le: 'df26da00',
-    value: new Date('1900-01-01T13:14:15.996Z'),
+    value: '13:14:15.996',
   },
   {
     name: 'TIMEN(4) 23:59:59.996',
     format: t(DataType.TIMEN, 4),
     write: (w) => w.u8(4).i32(25919999),
     le: '04ff818b01',
-    value: new Date('1900-01-01T23:59:59.996Z'),
+    value: '23:59:59.996',
   },
   {
     name: 'TIMEN NULL',
@@ -406,27 +427,27 @@ const VECTORS: Vector[] = [
     le: '00',
     value: null,
   },
-  // BIGDATETIME: µs since 0000-01-01; BIGTIME: µs since midnight; both to the ms (02 §3.7).
+  // BIGDATETIME: µs since 0000-01-01; BIGTIME: µs since midnight (02 §3.7).
   {
     name: 'bigdatetime 2026-10-12 13:14:15.123456',
     format: { dataType: DataType.BIGDATETIMEN, length: 8, scale: 6 },
     write: (w) => w.u8(8).u64(0x00e3_3a66_229d_3a00n),
     le: '08003a9d22663ae300',
-    value: new Date('2026-10-12T13:14:15.123Z'),
+    value: '2026-10-12 13:14:15.123456',
   },
   {
     name: 'bigdatetime 0001-01-01 00:00:00.000001',
     format: { dataType: DataType.BIGDATETIMEN, length: 8, scale: 6 },
     write: (w) => w.u8(8).u64(31_622_400_000_001n),
     le: '080140eba9c21c0000',
-    value: new Date('0001-01-01T00:00:00.000Z'),
+    value: '0001-01-01 00:00:00.000001',
   },
   {
     name: 'bigdatetime 9999-12-31 23:59:59.999999',
     format: { dataType: DataType.BIGDATETIMEN, length: 8, scale: 6 },
     write: (w) => w.u8(8).u64(0x0461_20ce_758a_5fffn),
     le: '08ff5f8a75ce206104',
-    value: new Date('9999-12-31T23:59:59.999Z'),
+    value: '9999-12-31 23:59:59.999999',
   },
   {
     name: 'BIGDATETIMEN NULL',
@@ -440,7 +461,7 @@ const VECTORS: Vector[] = [
     format: { dataType: DataType.BIGTIMEN, length: 8, scale: 6 },
     write: (w) => w.u8(8).u64(0x0000_000b_1877_7a00n),
     le: '08007a77180b000000',
-    value: new Date('1900-01-01T13:14:15.123Z'),
+    value: '13:14:15.123456',
   },
   {
     name: 'BIGTIMEN NULL',
@@ -782,6 +803,190 @@ describe('golden vectors (02 Appendix A, and synthetic ones)', () => {
   });
 });
 
+/** The date and time vectors as UTC Dates (`dateTime: 'date'`): a time of day on 1900-01-01, to the ms. */
+const UTC_DATES: Readonly<Record<string, Date>> = {
+  'datetime 2026-10-12 13:14:15.996': new Date('2026-10-12T13:14:15.996Z'),
+  'datetime 1753-01-01': new Date('1753-01-01T00:00:00.000Z'),
+  'DATETIMN(8) 1899-12-31 23:59:59.996': new Date('1899-12-31T23:59:59.996Z'),
+  'smalldatetime 2026-10-12 13:14': new Date('2026-10-12T13:14:00.000Z'),
+  'DATETIMN(4) 2079-06-06 23:59': new Date('2079-06-06T23:59:00.000Z'),
+  'date 2026-10-12': new Date('2026-10-12T00:00:00.000Z'),
+  'date 0001-01-01': new Date('0001-01-01T00:00:00.000Z'),
+  'DATEN(4) 9999-12-31': new Date('9999-12-31T00:00:00.000Z'),
+  'time 13:14:15.996': new Date('1900-01-01T13:14:15.996Z'),
+  'TIMEN(4) 23:59:59.996': new Date('1900-01-01T23:59:59.996Z'),
+  'bigdatetime 2026-10-12 13:14:15.123456': new Date('2026-10-12T13:14:15.123Z'),
+  'bigdatetime 0001-01-01 00:00:00.000001': new Date('0001-01-01T00:00:00.000Z'),
+  'bigdatetime 9999-12-31 23:59:59.999999': new Date('9999-12-31T23:59:59.999Z'),
+  'bigtime 13:14:15.123456': new Date('1900-01-01T13:14:15.123Z'),
+};
+
+const DECIMALS: ReadonlySet<number> = new Set([
+  DataType.NUMN,
+  DataType.DECN,
+  DataType.MONEY,
+  DataType.SHORTMONEY,
+  DataType.MONEYN,
+]);
+
+const DATE_TIMES: ReadonlySet<number> = new Set([
+  DataType.DATETIME,
+  DataType.SHORTDATE,
+  DataType.DATETIMN,
+  DataType.DATE,
+  DataType.DATEN,
+  DataType.TIME,
+  DataType.TIMEN,
+  DataType.BIGDATETIMEN,
+  DataType.BIGTIMEN,
+]);
+
+/**
+ * The local Date of a default (string) date or time value: the same
+ * wall-clock time, a time of day on 1900-01-01, cut to the millisecond,
+ * parsed as an ISO date-time without an offset, which is local time.
+ */
+function localDate(value: string): Date {
+  let text = value;
+  if (text.length === 10) text += ' 00:00:00';
+  else if (text[2] === ':') text = `1900-01-01 ${text}`;
+  const [date, time = ''] = text.split(' ');
+  const [hms, fraction = ''] = time.split('.');
+  return new Date(`${date}T${hms}.${fraction.padEnd(3, '0').slice(0, 3)}`);
+}
+
+/** What a golden vector decodes to under `options`: only the types they name change. */
+function expectedUnder(options: TypeOptions, { name, format, value }: Vector): Value {
+  if (value === null) return null;
+  if (typeof value === 'bigint') {
+    if (options.bigint === 'string') return value.toString();
+    if (options.bigint === 'number') return Number(value);
+    return value;
+  }
+  if (DECIMALS.has(format.dataType) && options.decimal === 'number') return Number(value);
+  if (DATE_TIMES.has(format.dataType) && options.dateTime === 'date') {
+    if (options.timeZone === 'local') return localDate(value as string);
+    const date = UTC_DATES[name];
+    if (date === undefined) throw new Error(`no UTC date for ${name}`);
+    return date;
+  }
+  return value;
+}
+
+/** Runs the tests in `body` with the host's time zone set to `zone`. */
+function inTimeZone(zone: string, body: () => void): void {
+  describe(`in ${zone}`, () => {
+    let saved: string | undefined;
+    beforeAll(() => {
+      saved = process.env.TZ;
+      process.env.TZ = zone;
+    });
+    afterAll(() => {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    });
+    body();
+  });
+}
+
+describe('type options on the golden vectors', () => {
+  const OPTIONS: TypeOptions[] = [
+    { bigint: 'string' },
+    { bigint: 'number' },
+    { decimal: 'number' },
+    { dateTime: 'date' },
+    { dateTime: 'date', timeZone: 'utc' },
+    // No effect without dateTime: 'date'.
+    { timeZone: 'local' },
+    { bigint: 'string', decimal: 'number', dateTime: 'date' },
+  ];
+
+  describe.each(OPTIONS.map((o) => [JSON.stringify(o), o] as const))('%s', (_, options) => {
+    const types = resolveTypeMapping(options);
+    it.each(ORDERS)('every vector decodes as documented (%s)', (order) => {
+      for (const vector of VECTORS) {
+        expect(decode(order, vector.format, vector.write, types), vector.name).toEqual(
+          expectedUnder(options, vector),
+        );
+      }
+    });
+  });
+
+  it('bigint: string and number of the extremes', () => {
+    const value = (name: string, options: TypeOptions): Value => {
+      const vector = VECTORS.find((v) => v.name === name);
+      if (vector === undefined) throw new Error(name);
+      return decode('le', vector.format, vector.write, resolveTypeMapping(options));
+    };
+    expect(value('INTN(8) min', { bigint: 'string' })).toBe('-9223372036854775808');
+    expect(value('UINTN(8) 2^64-1', { bigint: 'string' })).toBe('18446744073709551615');
+    expect(value('INTN(8) min', { bigint: 'number' })).toBe(-(2 ** 63));
+    // The nearest double: 2^64 itself.
+    expect(value('UINTN(8) 2^64-1', { bigint: 'number' })).toBe(2 ** 64);
+    expect(value('money min', { decimal: 'number' })).toBe(-922337203685477.6);
+    expect(value('decimal(38,0) 10^38-1', { decimal: 'number' })).toBe(1e38);
+    expect(value('numeric(38,38) 1e-38', { decimal: 'number' })).toBe(1e-38);
+    expect(value('numeric(10,2) -0.01', { decimal: 'number' })).toBe(-0.01);
+  });
+
+  for (const zone of ['America/New_York', 'Asia/Kolkata']) {
+    inTimeZone(zone, () => {
+      const types = resolveTypeMapping({ dateTime: 'date', timeZone: 'local' });
+
+      it('applies', () => {
+        // Not UTC: the zone took.
+        expect(new Date('2026-07-01T00:00:00Z').getTimezoneOffset()).not.toBe(0);
+      });
+
+      it.each(ORDERS)(
+        'every vector decodes to its wall-clock time in local fields (%s)',
+        (order) => {
+          for (const vector of VECTORS) {
+            const { name, format, write } = vector;
+            const expected = expectedUnder({ dateTime: 'date', timeZone: 'local' }, vector);
+            expect(decode(order, format, write, types), name).toEqual(expected);
+          }
+        },
+      );
+
+      it('years before 100 stay themselves', () => {
+        const vector = VECTORS.find((v) => v.name === 'date 0001-01-01');
+        if (vector === undefined) throw new Error('vector');
+        const date = decode('le', vector.format, vector.write, types) as Date;
+        expect([date.getFullYear(), date.getMonth(), date.getDate(), date.getHours()]).toEqual([
+          1, 0, 1, 0,
+        ]);
+      });
+    });
+  }
+
+  inTimeZone('America/New_York', () => {
+    const types = resolveTypeMapping({ dateTime: 'date', timeZone: 'local' });
+    const DAY_MS = 86_400_000;
+    /** A datetime's bytes: days since 1900-01-01, then ticks of 1/300 s. */
+    const datetime = (date: string, hours: number, minutes: number): Value => {
+      const days = (Date.parse(`${date}T00:00:00Z`) - Date.parse('1900-01-01T00:00:00Z')) / DAY_MS;
+      const ticks = (hours * 3600 + minutes * 60) * 300;
+      return decode('le', t(DataType.DATETIME), (w) => w.i32(days).u32(ticks), types);
+    };
+
+    it('a time in the hour daylight saving skips moves on by an hour, as new Date() does', () => {
+      // 2026-03-08 02:00 EST became 03:00 EDT: 02:30 never happened.
+      const date = datetime('2026-03-08', 2, 30) as Date;
+      expect([date.getHours(), date.getMinutes()]).toEqual([3, 30]);
+      expect(date.toISOString()).toBe('2026-03-08T07:30:00.000Z');
+      expect(date).toEqual(new Date(2026, 2, 8, 2, 30));
+    });
+
+    it('a time daylight saving repeats is its first occurrence, as new Date() does', () => {
+      // 2026-11-01 02:00 EDT became 01:00 EST: 01:30 happened twice.
+      const date = datetime('2026-11-01', 1, 30) as Date;
+      expect(date.toISOString()).toBe('2026-11-01T05:30:00.000Z');
+      expect(date).toEqual(new Date(2026, 10, 1, 1, 30));
+    });
+  });
+});
+
 describe.each(ORDERS)('value decoders (%s)', (order) => {
   it('reads a BE-only numeric magnitude the same in either session order', () => {
     const bytes = Buffer.from('060000499602d2', 'hex');
@@ -881,7 +1086,7 @@ describe('datetime ticks', () => {
           const value = readValue(
             reader,
             { status: 0, userType: 12, dataType: DataType.DATETIME },
-            createParseContext(order),
+            createParseContext(order, AS_DATE),
           ) as Date;
           const msOfDay = ticksToMs(ticks);
           expect(value.getTime()).toBe((days - 25_567) * 86_400_000 + msOfDay);
@@ -889,6 +1094,64 @@ describe('datetime ticks', () => {
         },
       ),
     );
+  });
+
+  it.each(ORDERS)(
+    'every datetime string is the UTC Date of its day and tick, printed (%s)',
+    (order) => {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: -53_690, max: 2_958_463 }),
+          fc.integer({ min: 0, max: 25_919_999 }),
+          (days, ticks) => {
+            const value = decode(order, t(DataType.DATETIME), (w) => w.i32(days).u32(ticks));
+            const iso = new Date((days - 25_567) * 86_400_000 + ticksToMs(ticks)).toISOString();
+            expect(value).toBe(`${iso.slice(0, 10)} ${iso.slice(11, 23)}`);
+          },
+        ),
+      );
+    },
+  );
+
+  inTimeZone('America/New_York', () => {
+    it('every local datetime has the wall-clock time in its local fields', () => {
+      const types = resolveTypeMapping({ dateTime: 'date', timeZone: 'local' });
+      fc.assert(
+        fc.property(
+          fc.integer({ min: -53_690, max: 2_958_463 }),
+          fc.integer({ min: 0, max: 25_919_999 }),
+          (days, ticks) => {
+            const write = (w: ByteWriter): void => void w.i32(days).u32(ticks);
+            const text = decode('le', t(DataType.DATETIME), write) as string;
+            expect(decode('le', t(DataType.DATETIME), write, types)).toEqual(localDate(text));
+          },
+        ),
+      );
+    });
+  });
+});
+
+describe('civilDate', () => {
+  it('agrees with Date on every day it can hold', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: -100_000_000, max: 100_000_000 }), (days) => {
+        const date = new Date(days * 86_400_000);
+        expect(civilDate(days)).toEqual([
+          date.getUTCFullYear(),
+          date.getUTCMonth() + 1,
+          date.getUTCDate(),
+        ]);
+      }),
+    );
+  });
+
+  it('knows the leap days of the proleptic Gregorian calendar', () => {
+    const day = (iso: string): number => Date.parse(`${iso}T00:00:00Z`) / 86_400_000;
+    expect(civilDate(day('2000-02-29'))).toEqual([2000, 2, 29]);
+    expect(civilDate(day('1900-03-01') - 1)).toEqual([1900, 2, 28]);
+    expect(civilDate(day('0004-02-29'))).toEqual([4, 2, 29]);
+    expect(civilDate(day('0001-01-01'))).toEqual([1, 1, 1]);
+    expect(civilDate(0)).toEqual([1970, 1, 1]);
   });
 });
 
@@ -903,8 +1166,38 @@ describe('bigdatetime and bigtime microseconds', () => {
 
   function decodeU64(order: ByteOrder, dataType: number, us: bigint): Date {
     const bytes = new ByteWriter(order).u8(8).u64(us).toBuffer();
-    return decodeBytes(order, { dataType, length: 8, scale: 6 }, bytes) as Date;
+    return decodeBytes(order, { dataType, length: 8, scale: 6 }, bytes, AS_DATE) as Date;
   }
+
+  function decodeU64String(order: ByteOrder, dataType: number, us: bigint): string {
+    const bytes = new ByteWriter(order).u8(8).u64(us).toBuffer();
+    return decodeBytes(order, { dataType, length: 8, scale: 6 }, bytes) as string;
+  }
+
+  it.each(ORDERS)('every bigdatetime string keeps its microseconds (%s)', (order) => {
+    fc.assert(
+      fc.property(fc.bigInt({ min: MIN, max: MAX }), (us) => {
+        const unixUs = us - UNIX_EPOCH_US;
+        const iso = new Date(Number(floorDiv(unixUs, 1000n))).toISOString();
+        const fraction = (((unixUs % 1_000_000n) + 1_000_000n) % 1_000_000n).toString();
+        expect(decodeU64String(order, DataType.BIGDATETIMEN, us)).toBe(
+          `${iso.slice(0, 10)} ${iso.slice(11, 19)}.${fraction.padStart(6, '0')}`,
+        );
+      }),
+    );
+  });
+
+  it.each(ORDERS)('every bigtime string keeps its microseconds (%s)', (order) => {
+    fc.assert(
+      fc.property(fc.bigInt({ min: 0n, max: 86_399_999_999n }), (us) => {
+        const seconds = Number(us / 1_000_000n);
+        const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+        const hms = [h, m, s].map((n) => String(n).padStart(2, '0')).join(':');
+        const fraction = (us % 1_000_000n).toString().padStart(6, '0');
+        expect(decodeU64String(order, DataType.BIGTIMEN, us)).toBe(`${hms}.${fraction}`);
+      }),
+    );
+  });
 
   it.each(ORDERS)('every bigdatetime is the unix time it stands for, to the ms (%s)', (order) => {
     fc.assert(

@@ -295,7 +295,7 @@ Further facts:
 - **Encode:** send JS numbers as FLTN(8).
 - **NaN and ±Infinity:** inserting them fails with **error 3622 "Domain error occurred"** (LIVE). Reject them client-side with a clear error.
 - `-0` is accepted.
-- **Decoding FLT4:** widening a float32 to a JS number shows binary noise (1.1 becomes 1.100000023841858). Offer an option that formats FLT4 with `toPrecision(7)` (§4).
+- **Decoding FLT4:** widening a float32 to a JS number shows binary noise (1.1 becomes 1.100000023841858). A display option that formats FLT4 with `toPrecision(7)` is not implemented yet (§4).
 
 ### 3.4 BIT
 
@@ -352,7 +352,7 @@ Encoding:
   - 0000-01-01 → 1970-01-01 = 719 528 days, so **unix µs = value − 62 167 219 200 000 000n**.
 - **BIGTIME:** µs since midnight, 0 … 86 399 999 999. LIVE: 13:14:15.123456 → `0x0000000b18777a00`.
 - **Validation:** the server rejects a bigdatetime before 0001-01-01 and a bigtime ≥ 24 h with error 3814 (LIVE).
-- **Capabilities:** **both** request bits 93 (BIGDATETIME) and 94 (go-dblib name `TDS_DATA_USECS`, FreeTDS name `TDS_REQ_DATA_BIGTIME`) are needed. If either is missing, both types arrive as `DATETIMN(8)`, keeping usertypes 48/49 but losing precision to 1/300 s (LIVE).
+- **Capabilities:** **both** request bits 93 (BIGDATETIME) and 94 (go-dblib name `TDS_DATA_USECS`, FreeTDS name `TDS_REQ_DATA_BIGTIME`) are needed. If either is missing, both types arrive as datetimes, keeping usertypes 48/49 but losing precision to 1/300 s (LIVE): `DATETIMN(8)`, or `DATETIME` for a NOT NULL value (jTDS's `alltypes` capture, which asks for 71/72 but not 93/94, so its `time` still arrives as `TIME`).
 - **As a parameter**, encode as `0xBB, 08, 06` + `08` + uint64 (LIVE round trip; same as `AdoNetCore/Internal/FormatItem.cs:360-365`). Always use BigInt arithmetic: the values exceed 2⁵³.
 
 ### 3.8 NUMERIC / DECIMAL (NUMN 0x6C, DECN 0x6A)
@@ -573,53 +573,44 @@ Comparing a `univarchar` parameter with a `varchar` column, or a `bigdatetime` w
 
 ---
 
-## 4. Proposed JavaScript type mapping
+## 4. JavaScript type mapping
 
-Design principle: **lossless by default when JS has no exact native type**. Make every lossy shortcut opt-in, and provide a per-column `typeCast` hook (in the style of mysql2) as the escape hatch.
+Design principle: **lossless by default when JS has no exact native type**. Every lossy shortcut is opt-in, through the `types` option (`src/types/type-options.ts`), set on the connection (`ConnectOptions.types`) and per request (`RequestOptions.types`), the request's choices overriding the connection's one by one; a key that is no option is a `TypeError` (D29, D33). The session puts each message's mapping in the parse context as it sends it, the driver's own requests getting the defaults, and the decoders read it there, so a value is decoded once, straight to what the caller asked for. The debug hook's tokens therefore carry mapped values; its packets are the exact bytes.
 
-| ASE / TDS | Default JS | Options | Trade-offs |
+| ASE / TDS | Default JS | Option | Trade-offs |
 |---|---|---|---|
-| tinyint, smallint, int, usmallint, uint (INT1/2/4, UINT2/4, INTN ≤4, UINTN ≤4) | `number` | n/a | Exact |
-| bigint, ubigint (INT8, UINT8, INTN/UINTN 8) | `bigint` | `int64: 'bigint' \| 'number' \| 'string' \| 'auto'` (auto = number when `Number.isSafeInteger`, else bigint) | `bigint` is exact but `JSON.stringify` throws on it. GUI and JSON consumers usually prefer `'string'` |
-| real (FLT4) | `number` | `float4: 'exact' \| 'display'` (display = `Number(x.toPrecision(7))`) | Exact widening shows binary noise |
-| float (FLT8) | `number` | n/a | Exact |
-| numeric/decimal (NUMN/DECN) | `string`, canonical: `-123.4500`, scale digits kept, no exponent | `decimal: 'string' \| 'number' \| 'bigint-scaled' \| (raw) => any`, where raw = `{negative, magnitude: bigint, precision, scale}` | `number` loses digits beyond 15-17. A custom class (decimal.js) can be plugged in through the function form without adding a dependency |
-| money, smallmoney | `string` with 4 decimals | same option as decimal (`money` key) | Money × 10⁴ exceeds 2⁵³ |
+| tinyint, smallint, int, usmallint, uint (INT1/2/4, UINT2/4, INTN/UINTN ≤4) | `number` | n/a | Exact |
+| bigint, ubigint (INT8, UINT8, INTN/UINTN 8) | `bigint` | `bigint: 'bigint' \| 'string' \| 'number'` | `bigint` is exact but `JSON.stringify` throws on it, so GUI and JSON consumers may prefer `'string'`. `'number'` is the nearest double: 2⁵³ + 1 reads as 2⁵³ |
+| real (FLT4), float (FLT8) | `number` | n/a | A real widens exactly, binary noise and all (1.1 reads as 1.100000023841858) |
+| numeric/decimal (NUMN/DECN), money, smallmoney | `string`, canonical: `-123.4500`, scale digits kept (money's 4), no exponent, no `-0` | `decimal: 'string' \| 'number'` | `'number'` is `Number()` of the exact string, the correctly rounded double; it keeps 15-17 significant digits, and money × 10⁴ exceeds 2⁵³ |
 | bit | `boolean` | n/a | |
-| char, varchar, nchar, nvarchar, sysname, text, LONGCHAR, univarchar, unichar, unitext, xml | `string` | `trimChar: false \| true`: right-trim spaces for usertypes 1/24/34 | ASE pads NOT NULL char columns |
-| binary, varbinary, image, timestamp, LONGBINARY (non-unichar) | `Buffer` | `binary: 'buffer' \| 'uint8array'` | Buffer is a Uint8Array subclass and is convenient in Node |
-| datetime, smalldatetime | `Date` | `dateTimeMode: 'utc' \| 'local' \| 'string'`; default `'utc'` | See below |
-| date | `Date` at 00:00 in dateTimeMode | `date: 'date' \| 'string'` (`'YYYY-MM-DD'`) | A string avoids all time-zone surprises; offer it prominently |
-| time | `string` `'HH:MM:SS.mmm'` | `time: 'string' \| 'date'` (on 1900-01-01) \| `'ms'` (number) | JS has no time-of-day type |
-| bigdatetime | `Date` (µs truncated to ms) **plus** an option | `bigDateTime: 'date' \| 'string'` (`'YYYY-MM-DD HH:MM:SS.ffffff'`) \| `'bigint'` (unix µs) \| `'parts'` | Date silently drops µs. `'string'` is lossless and sorts correctly. When Temporal ships in Node, `Temporal.PlainDateTime` is the natural target |
-| bigtime | `string` `'HH:MM:SS.ffffff'` | `'bigint'` (µs) | |
-| BLOB 6/7/8 (locator) | `AseLobLocator` object | n/a | Opaque handle, valid only in its transaction (LIVE error 16805) |
-| INTERVAL, unknown tokens | `Buffer` (raw) | `typeCast` | Forward compatibility: **never throw on an unknown type whose length class is known** |
+| char, varchar, nchar, nvarchar, sysname, text, LONGCHAR, univarchar, unichar, unitext, xml | `string`, as sent (NOT NULL char(n) blank-padded) | n/a | |
+| binary, varbinary, image, timestamp, LONGBINARY (non-unichar) | `Buffer` | n/a | Buffer is a Uint8Array subclass |
+| datetime, smalldatetime, date, time, bigdatetime, bigtime | `string` of the wall-clock time to the type's precision (below) | `dateTime: 'string' \| 'date'`; with `'date'`, `timeZone: 'utc' \| 'local'` | The string is exactly what the server holds, with no time zone applied; a `Date` holds milliseconds, so bigdatetime and bigtime lose their microseconds |
+| BLOB 6/7/8 (locator) | `Buffer`, the opaque locator | n/a | Valid only in its transaction (LIVE error 16805); a locator API is post-1.0 |
+| INTERVAL, unknown datatypes with a known length class | `Buffer` (raw) | n/a | Forward compatibility: **never throw on an unknown type whose length class is known** |
 
-**Time zones.** ASE `datetime`/`smalldatetime`/`date`/`bigdatetime` values are wall-clock values with **no offset on the wire**. The choice of mode:
+**Date and time strings** (`dateTime: 'string'`, the default). ISO 8601 with a space between date and time, which ASE also reads as a literal; the fraction always has the type's digits:
 
-- `'utc'` (recommended default) builds the Date as if the wall-clock were UTC. `getUTC*()` returns exactly the stored fields. It round-trips, has no DST gaps or ambiguities, and is independent of the host time zone. tedious defaults to the same (`useUTC: true`).
-- `'local'` matches the intuitive "it is local time" reading, which node-postgres and mysql2 use. However, wall-clock values inside a DST gap (for example 02:30 on a spring-forward day) **do not exist** and get shifted, and a server in another zone gives wrong instants.
-- `'string'` is the safest choice for tools that only display values.
+| Type | String |
+|---|---|
+| datetime | `2026-10-12 13:14:15.996` (milliseconds as ASE renders them, `floor(ticks·10/3)`, §3.6) |
+| smalldatetime | `2026-10-12 13:14:00` |
+| date | `2026-10-12` |
+| time | `13:14:15.996` |
+| bigdatetime | `2026-10-12 13:14:15.123456` |
+| bigtime | `13:14:15.123456` |
 
-Apply the **same mode when encoding** `Date` parameters (`'utc'` uses `getUTC*()`). Document that `getdate()` returns server-local wall-clock time.
+Years are four digits, `0001` to `9999`. The calendar date comes from the day count by integer arithmetic (Hinnant's days-to-civil method), not from `Date`. The string follows the **wire type**: under the canonical capability set every date and time type arrives as itself (§6, asserted live by `test/integration/datatypes.test.ts`), but a client without caps 71/72 gets date and time as DATETIMN, and one without 93/94 bigdatetime and bigtime as DATETIME or DATETIMN (§3.6-3.7), and those would read as datetimes (`1900-01-01 03:04:05.123` for a downgraded time or bigtime).
 
-**Recommended options surface** (sketch):
+**Time zones** (`dateTime: 'date'`). ASE `datetime`/`smalldatetime`/`date`/`bigdatetime` values are wall-clock values with **no offset on the wire**. A time of day becomes a `Date` on 1900-01-01, ASE's day 0, so a time decodes the same whether it came natively or downgraded to DATETIMN (D32).
 
-```ts
-interface AseTypeOptions {
-  int64?: 'bigint' | 'number' | 'string' | 'auto';      // default 'bigint'
-  decimal?: 'string' | 'number' | 'bigint-scaled' | ((raw: RawDecimal) => unknown); // default 'string'
-  money?: same as decimal;                                 // default 'string'
-  dateTimeMode?: 'utc' | 'local' | 'string';             // default 'utc'
-  date?: 'date' | 'string';                               // default 'date'
-  time?: 'string' | 'date' | 'ms';                        // default 'string'
-  bigDateTime?: 'date' | 'string' | 'bigint' | 'parts';  // default 'date' (doc the µs loss) — revisit
-  float4?: 'exact' | 'display';                           // default 'exact'
-  trimChar?: boolean;                                     // default false
-  typeCast?: (column: ColumnMeta, raw: RawValue, next: () => unknown) => unknown;
-}
-```
+- `'utc'` (the default) builds the Date as if the wall-clock were UTC. `getUTC*()` returns exactly the stored fields. It round-trips, has no DST gaps or ambiguities, and is independent of the host time zone. tedious defaults to the same (`useUTC: true`).
+- `'local'` matches the intuitive "it is local time" reading, which node-postgres and mysql2 use: `get*()` returns the stored fields. A wall-clock time inside a DST gap (for example 02:30 on a spring-forward day) **does not exist** and moves on by the size of the gap; a time the fall-back hour repeats is its first occurrence. Both are what `new Date(y, m, d, h, ...)` does. A server in another zone gives wrong instants. Years 1-99 stay themselves (the driver doesn't go through `new Date(y, ...)`, which maps them to 1900-1999).
+
+Apply the **same mode when encoding** `Date` parameters (`'utc'` uses `getUTC*()`; M5). Document that `getdate()` returns server-local wall-clock time.
+
+**Not implemented** from the earlier proposal: a `float4: 'display'` mode (`Number(x.toPrecision(7))`), `trimChar`, a `bigint-scaled` or function form of `decimal`, separate `date`/`time`/`bigDateTime` modes (`'ms'`, `'bigint'`, `'parts'`), `binary: 'uint8array'`, and a per-column `typeCast` hook in the style of mysql2. Each can join `TypeOptions` without changing the defaults. When Temporal ships in Node, `Temporal.PlainDateTime` and friends are the natural targets for a further `dateTime` mode.
 
 Expose the raw metadata on every column: TDS token, usertype, maxlen, precision, scale, nullable, table/schema/catalog from ROWFMT2. Callers and GUI clients need it to show accurate SQL type names. The usertype → name table is in §2.3.
 

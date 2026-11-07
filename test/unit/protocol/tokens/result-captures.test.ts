@@ -75,7 +75,7 @@ describe('select1', () => {
       const [row, ...more] = rows(tokens);
       expect(more).toEqual([]);
       expect(row?.slice(0, 2)).toEqual([1, 'abc']);
-      expect(row?.[2]).toBeInstanceOf(Date);
+      expect(row?.[2]).toMatch(/^2026-10-12 \d\d:\d\d:\d\d\.\d{3}$/);
     },
   );
 
@@ -139,11 +139,9 @@ describe('alltypes', () => {
     ['nullvc', 'varchar', DataType.VARCHAR, 2, true],
   ];
 
-  // The values, the same from all three clients: as jConnect printed them,
-  // with the time types on 1900-01-01 and bigdatetime and bigtime cut to
-  // the millisecond, which is all a Date holds (02 §3.7). jTDS gets those
-  // two as DATETIME, so they arrive cut to 1/300 s, which here is the same.
-  const values: unknown[] = [
+  // The values as jConnect printed them, the date and time types as
+  // strings to their type's precision (the default, D29).
+  const values = (bigDateTime: string, bigTime: string): unknown[] => [
     255,
     -32768,
     2147483647,
@@ -156,12 +154,12 @@ describe('alltypes', () => {
     '123.45',
     '-922337203685477.5807',
     '214748.3647',
-    new Date('2026-01-02T03:04:05.123Z'),
-    new Date('2026-01-02T03:04:00.000Z'),
-    new Date('2026-01-02T00:00:00.000Z'),
-    new Date('1900-01-01T03:04:05.123Z'),
-    new Date('2026-01-02T03:04:05.123Z'),
-    new Date('1900-01-01T03:04:05.123Z'),
+    '2026-01-02 03:04:05.123',
+    '2026-01-02 03:04:00',
+    '2026-01-02',
+    '03:04:05.123',
+    bigDateTime,
+    bigTime,
     true,
     'ab   ',
     'xyz',
@@ -180,14 +178,17 @@ describe('alltypes', () => {
     expect(summary(columns ?? [])).toEqual(expected(DataType.BIGDATETIMEN, DataType.BIGTIMEN));
     expect(columns?.[8]).toMatchObject({ length: 17, precision: 38, scale: 10 });
     expect(columns?.[16]).toMatchObject({ length: 8, scale: 6 });
-    expect(rows(tokens)).toEqual([values]);
+    expect(rows(tokens)).toEqual([values('2026-01-02 03:04:05.123456', '03:04:05.123456')]);
   });
 
+  // jTDS doesn't ask for BIGDATETIME, so those two arrive as DATETIME, cut
+  // to 1/300 s, and decode as datetimes: the string follows the wire type.
+  // The driver always asks for it (02 §3.7).
   it('jtds: without the BIGDATETIME capability they arrive as DATETIME, usertype kept', () => {
     const tokens = response('jtds/alltypes', 'convert(tinyint, 255)');
     const [columns] = resultSets(tokens);
     expect(summary(columns ?? [])).toEqual(expected(DataType.DATETIME, DataType.DATETIME));
-    expect(rows(tokens)).toEqual([values]);
+    expect(rows(tokens)).toEqual([values('2026-01-02 03:04:05.123', '1900-01-01 03:04:05.123')]);
   });
 });
 

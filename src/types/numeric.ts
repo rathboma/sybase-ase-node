@@ -6,11 +6,17 @@
 
 import { AseError } from '../errors.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
-import { scaledToString } from './decimal.ts';
+import { scaledValue } from './decimal.ts';
+import type { DecimalMode } from './type-options.ts';
 
-/** The value as an exact decimal string with `scale` fraction digits. */
-export function readNumeric(reader: ByteReader, length: number, scale: number): string {
+/** The value with `scale` fraction digits: an exact string, or a number when `mode` says. */
+export function readNumeric(
+  reader: ByteReader,
+  length: number,
+  scale: number,
+  mode: DecimalMode,
+): string | number {
   const sign = reader.u8();
   if (sign > 1) throw new AseError('EPROTOCOL', `a NUMERIC value can't have sign byte ${sign}`);
-  return scaledToString(sign === 1, reader.bigUintBE(length - 1), scale);
+  return scaledValue(sign === 1, reader.bigUintBE(length - 1), scale, mode);
 }

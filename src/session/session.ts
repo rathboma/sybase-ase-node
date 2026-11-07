@@ -36,6 +36,7 @@ import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
+import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 import { ResponseBuilder } from './response.ts';
@@ -59,6 +60,8 @@ export interface SessionConfig {
   readonly ansiNull: boolean;
   readonly init: string | undefined;
   readonly rowMode: RowMode;
+  /** What values decode to, unless a request says otherwise. */
+  readonly types: TypeMapping;
   /** 0 for none. */
   readonly connectTimeoutMs: number;
   readonly signal: AbortSignal | undefined;
@@ -386,6 +389,9 @@ export class Session {
    * After SQL that mentions `char_convert`, or a response that changed the
    * charset, it asks the server which charset the session is in: ASE's
    * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
+   *
+   * For the driver's own requests: values decode by the default mapping,
+   * whatever the connection's `types`.
    */
   runSql(sql: string): Promise<SqlResponse> {
     return this.request(sql, async (payload) => {
@@ -405,12 +411,17 @@ export class Session {
    * resolves with its results. Rejects only once the whole response has
    * been read, so the session stays usable: with a `ServerError` carrying
    * the results as `partial` when the server reported an error
-   * (03 §5.7, D12). Follows `set char_convert` as {@link runSql} does.
+   * (03 §5.7, D12). Values decode as `types` says. Follows `set
+   * char_convert` as {@link runSql} does.
    */
-  query<R>(sql: string, rowMode: RowMode = this.config.rowMode): Promise<QueryResult<R>> {
+  query<R>(
+    sql: string,
+    rowMode: RowMode = this.config.rowMode,
+    types: TypeMapping = this.config.types,
+  ): Promise<QueryResult<R>> {
     return this.request(sql, async (payload) => {
       const builder = new ResponseBuilder(rowMode);
-      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token));
+      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
       return () => {
         const error = builder.error();
         if (error !== undefined) throw error;
@@ -530,14 +541,25 @@ export class Session {
 
   /**
    * Sends one message and hands each token of the response to `onToken`
-   * as it arrives. Resolves once the response has been read, up to EOM.
+   * as it arrives, its values decoded as `types` says (D33): every message
+   * sets its own, the driver's own requests the defaults, so none decodes
+   * by what a request before it asked for. Resolves once the response has
+   * been read, up to EOM.
    */
-  private send(type: number, payload: Uint8Array, onToken: (token: Token) => void): Promise<void> {
+  private send(
+    type: number,
+    payload: Uint8Array,
+    onToken: (token: Token) => void,
+    types: TypeMapping = DEFAULT_TYPE_MAPPING,
+  ): Promise<void> {
     if (this.currentState === 'closed') {
       return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
     }
     return new Promise((resolve, reject) => {
       this.pending = { onToken, last: undefined, resolve, reject };
+      // The previous response has been read to EOM: nothing is left to
+      // decode by its mapping (Rule 2).
+      this.parser.context.types = types;
       this.transport.send(type, payload);
     });
   }

@@ -1,7 +1,7 @@
 // The core value decoders against the live server (docs/protocol/02
 // §3.2-3.10): a literal and a NULL of every core type, as ASE sends them
-// to a utf8 client, and all 300 datetime ticks against ASE's own
-// milliseconds.
+// to a utf8 client and the default type mapping decodes them, and all 300
+// datetime ticks against ASE's own milliseconds.
 
 import { afterEach, expect, it } from 'vitest';
 import { resolveConfig } from '../../src/config.ts';
@@ -66,19 +66,14 @@ const CASES: [type: string, literal: string, value: Value, dataTypes: [number, n
   [
     'datetime',
     "'2026-10-12 13:14:15.996'",
-    new Date('2026-10-12T13:14:15.996Z'),
+    '2026-10-12 13:14:15.996',
     [DataType.DATETIME, DataType.DATETIMN],
   ],
-  [
-    'datetime',
-    "'1753-01-01'",
-    new Date('1753-01-01T00:00:00.000Z'),
-    [DataType.DATETIME, DataType.DATETIMN],
-  ],
+  ['datetime', "'1753-01-01'", '1753-01-01 00:00:00.000', [DataType.DATETIME, DataType.DATETIMN]],
   [
     'smalldatetime',
     "'2079-06-06 23:59'",
-    new Date('2079-06-06T23:59:00.000Z'),
+    '2079-06-06 23:59:00',
     [DataType.SHORTDATE, DataType.DATETIMN],
   ],
   [
@@ -147,8 +142,7 @@ describeIntegration('core values', () => {
     );
     expect(rows).toHaveLength(300);
     for (const [dt, ms] of rows) {
-      expect((dt as Date).getUTCMilliseconds()).toBe(ms);
-      expect((dt as Date).toISOString().slice(0, 19)).toBe('2026-01-01T00:00:00');
+      expect(dt).toBe(`2026-01-01 00:00:00.${String(ms).padStart(3, '0')}`);
     }
   });
 });
