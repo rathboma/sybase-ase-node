@@ -58,6 +58,7 @@ tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
 | `tools/jdbc-capture/Scenarios.java` | The JDBC scenarios behind the two scripts above (Java 17+). |
 | `tools/tdsprobe/` | Python raw-TDS workbench: hand-craft request tokens and capability bits for VERIFY LIVE experiments the driver can't express yet. |
 | `tools/tdsprobe/charset_tables.py <charset>...`, `tools/gen-charset-tables.mjs` | Record what ASE makes of every byte of single-byte client charsets (against the utf8 15.7 server, `test/fixtures/charsets/`), and generate the driver's built-in tables from it. |
+| `RUN_DIFFERENTIAL=1 npm run test:differential` | **Compare the driver's decoded values with jConnect's** over the corpus in `test/differential/corpus.ts`. Add a case when you touch a decoder; a difference the normalisation table (`normalise.ts`) doesn't explain is a bug. Needs Java 17+ and jConnect (below). |
 | `connect({ ..., debug })` and `captureTraffic()` from `sybase-ase-node/debug` (`src/debug.ts`) | **Record our own driver's traffic** as a capture file (capture-proxy's JSONL) for `capture-dump.mjs`, or watch each packet, token and state change as it happens. See ARCHITECTURE "Public API". |
 
 jConnect isn't on Maven Central. The scripts extract it from the

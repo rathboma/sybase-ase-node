@@ -67,6 +67,7 @@
     "format": "biome check --write .",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration --project integration-serial --passWithNoTests",
+    "test:differential": "vitest run --project differential",
     "test:watch": "vitest --project unit",
     "check:package": "npm run build && publint && attw --pack ."
   },

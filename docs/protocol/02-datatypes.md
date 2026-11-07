@@ -326,7 +326,7 @@ Further facts:
 
 Decoding:
 
-- `ms = Math.floor(ticks * 10 / 3)`. LIVE: for all 300 tick values in a second, this matched `datepart(ms, …)` and ASE's own text rendering (.000, .003, .006, .010, …, .996). Rounding mismatched 100 of them.
+- `ms = Math.floor(ticks * 10 / 3)`. LIVE: for all 300 tick values in a second, this matched `datepart(ms, …)` and ASE's own text rendering (.000, .003, .006, .010, …, .996). Rounding mismatched 100 of them. jConnect renders all 300 the same way (the differential tests, M4.4).
 - go-dblib computes `float(ticks)*1000/300` and then truncates through a float (`SAP_go-dblib/asetime/duration.go:76-78`). AdoNetCore truncates `ticks/0.3` (`AdoNetCore/Internal/StreamReadExtensions.cs:176-181`).
 - Build dates from a **day count**, not with `Date.UTC(y, m, d)`: `Date.UTC` maps years 0-99 to 1900-1999, which breaks `date '0001-01-01'`. Use `msSinceUnixEpoch = (days - 25567) * 86_400_000 + ms`. 25 567 is the number of days from 1900-01-01 to 1970-01-01.
 
@@ -394,7 +394,7 @@ Parameters:
   - **Sending:** a VARCHAR **and a LONGCHAR** parameter with length 0 both arrive as NULL (`datalength` NULL; LIVE). To send an empty string, send one space, as FreeTDS does (`FreeTDS/src/tds/data.c:1077-1085`). Document that `''` and `' '` are the same in ASE.
 - **Padding:**
   - A `char(n) NOT NULL` column arrives as CHAR or LONGCHAR, padded with blanks to n **server characters**. With utf8 the padding is still 5 spaces for char(5), not maxlen 10 (LIVE).
-  - A **nullable** char(n) arrives as VARCHAR with trailing blanks **stripped** (`ab`), unless response cap 34 `TDS_RES_NOSTRIPBLANKS` is set, in which case it is padded (`ab   `; LIVE).
+  - A **nullable** char(n) arrives as VARCHAR with trailing blanks **stripped** (`ab`), unless response cap 34 `TDS_RES_NOSTRIPBLANKS` is set, in which case it is padded (`ab   `; LIVE). jConnect sets it, so its nullable char(n), nchar(n) and unichar(n) values come padded and the driver's don't (§6); the differential tests normalise this away (`test/differential/normalise.ts`).
   - **Do not pad client-side from maxlen.**
 - **Limits for parameters:**
   - VARCHAR holds ≤255 bytes.
@@ -830,7 +830,7 @@ What OCS isql 16 requests (LIVE capture): every bit above **except** 54 OBJECT_J
 
 Run these once the driver can execute queries (and RPC/dynamic SQL where noted):
 
-1. **XML token 0xA3** on a server with XML services. Run `select xmlparse('<a/>')` and `create table x(c xml)` if supported, and check the token and usertype. Neither test server can (M4.1: XML is unlicensed on 16.0 and 15.7).
+1. **XML token 0xA3** on a server with XML services. Run `select xmlparse('<a/>')` and `create table x(c xml)` if supported, and check the token and usertype. Neither test server can (M4.1: XML is unlicensed on 16.0 and 15.7; `xmlparse` fails with error 14906 there, for jConnect too, M4.4).
 2. **TEXT/IMAGE parameters via dynamic SQL.** Prepare `insert #t values (?)` and execute with a TEXT (textptr-layout) parameter and with a BLOB parameter. Expect TEXT to behave like RPC (✓) or like language parameters (✗).
 3. **RPC TEXT parameters with request bit 95 cleared.** Repeat the RPC test from §3.12 with bit 95 off.
 4. **LONGCHAR 16 384-byte parameter cap on a 4/8/16 KiB-page server.** `select datalength(@p)` with a 20 000-byte LONGCHAR parameter.
@@ -843,7 +843,9 @@ Run these once the driver can execute queries (and RPC/dynamic SQL where noted):
 11. **Java BLOBs (BlobType 1/2)**, only if Java in the database is enabled: `select new java.lang.Integer(1)` style columns.
 12. **Output parameters (RPC RETURN)** for each type, especially NUMN with precision/scale 255 placeholders, BIGDATETIMEN, and LONGBINARY 35. Check `PARAMFMT` echo lengths.
 13. ~~**`mac_euro`, `deckanji`, `roman9`, `kz1048`, `euccns`** client charsets: whether ASE accepts them, and byte-level decode checks against tables.~~ Answered (LIVE, M4.3): ASE accepts all five; every single-byte charset was checked byte by byte against iconv-lite, and the multi-byte ones on samples (§5.4).
-14. **`@@textsize` default for non-isql clients:** the probe got 32768 without setting it, so the server default is presumably 32768. Confirm on a server with a different `sp_configure` value.
+14. **`@@textsize` default for non-isql clients:** the probe got 32768 without setting it, so the server default is presumably 32768. Confirm on a server with a different `sp_configure` value. (jConnect, like the driver, sets 2147483647 after login, D8, so neither shows the default.)
+
+The differential tests (`test/differential/corpus.ts`, M4.4) run items 1, 7 and 14 as far as a plain query on the iso_1 server asks them; the rest need parameters, RPC or dynamic SQL (M5, M9), a utf8 server, or a server option.
 
 ---
 

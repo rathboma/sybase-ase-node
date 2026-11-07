@@ -18,6 +18,15 @@ const config: ViteUserConfig = defineConfig({
         },
       },
       {
+        // jConnect against the driver over a corpus of queries (docs/TESTING.md
+        // §4): opt-in, RUN_DIFFERENTIAL=1, never part of `npm test`.
+        test: {
+          name: 'differential',
+          include: ['test/differential/**/*.test.ts'],
+          testTimeout: 60_000,
+        },
+      },
+      {
         // Tests that change server configuration (sp_configure): one file at
         // a time, after the integration project, so nothing else sees it.
         test: {

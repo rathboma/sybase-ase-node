@@ -1,0 +1,57 @@
+# Differential tests (docs/TESTING.md §4): the corpus in test/differential/
+# through SAP's jConnect and through the driver against ASE 16.0, compared
+# value by value. Nightly and on demand, never on PRs: jConnect comes out
+# of the datagrip/sybase:16.0 image, a 3.3 GB pull.
+name: Differential
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jconnect:
+    name: jConnect vs the driver (ASE 16.0 SP03 iso_1)
+    # Pinned for the same reason as ci.yml's integration job. Its image has
+    # Java 17 as the default java, which Scenarios.java needs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Only ever pull these images: they hold SAP binaries and must not be
+      # re-hosted, so jConnect is extracted from one on every run, never cached.
+      ASE_IMAGE: mirror.gcr.io/blieusong/ase-server:latest
+      JCONNECT_IMAGE: mirror.gcr.io/datagrip/sybase:16.0
+      COMPOSE: docker compose -f docker/docker-compose.yml
+      ASE_HOST: 127.0.0.1
+      RUN_DIFFERENTIAL: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Pull and start ASE 16.0
+        run: |
+          $COMPOSE pull ase || { echo "pull failed, retrying in 15 s"; sleep 15; $COMPOSE pull ase; }
+          $COMPOSE up -d ase
+      - name: Extract jConnect
+        run: |
+          java -version
+          bash -c '. tools/lib.sh && jconnect_jar'
+          docker rmi "$JCONNECT_IMAGE" || true
+      - run: npm ci
+      - name: Wait for ASE 16.0
+        run: $COMPOSE up -d --wait --wait-timeout 300 ase
+      - run: npm run test:differential
+      - name: Dump ASE container logs
+        if: failure()
+        run: |
+          $COMPOSE ps -a
+          $COMPOSE logs --no-color --timestamps --tail 500 ase
