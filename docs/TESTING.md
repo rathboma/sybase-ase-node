@@ -130,16 +130,54 @@ Rules:
 - Each feature gets at least one test that round-trips values through the
   server (insert with params → select → compare), not just reads literals.
 
-## 4. Differential tests against jConnect (optional, local or nightly)
+## 4. Differential tests against jConnect (opt-in): `npm run test:differential`
 
-`tools/jdbc-capture/Scenarios.java` can run any SQL through jConnect. The
-plan (M4) is to add an "oracle" mode that prints result sets as JSON
-(`{columns:[{name,type}], rows:[[...]]}`), and a test runner that executes
-the same SQL with our driver and compares results value by value (with
-documented, type-specific normalisation: e.g. jConnect returns `Timestamp`
-with millisecond precision). Needs Java 11+ and `jconn4.jar` (extracted from
-`datagrip/sybase:16.0` by `tools/capture-reference.sh`, or `JCONNECT_JAR`).
-Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
+SAP's own JDBC driver is the oracle: every query of a corpus runs through
+jConnect and through the driver, and the two results are compared value by
+value. It catches what replaying fixtures can't: a decoding bug in a value
+nobody wrote a golden vector for.
+
+```sh
+tools/dev-setup.sh --jconnect                  # once: extracts jconn4.jar (3.3 GB pull) into .cache/jars
+RUN_DIFFERENTIAL=1 npm run test:differential   # against ASE_HOST..., the docker defaults otherwise
+```
+
+Needs Java 17+ and jConnect (`JCONNECT_JAR`, or `.cache/jars/jconn4.jar`).
+Without `RUN_DIFFERENTIAL=1` the tests skip. The pieces, in
+`test/differential/`:
+
+- `corpus.ts`: the queries. Literals of every type at its boundaries,
+  each also through a nullable column with a NULL; every datetime tick,
+  a thousand bigdatetime microseconds and dates from 0001 to 9999; every
+  byte as an iso_1 character; Unicode beyond the BMP; LOBs up to 1 MB;
+  column metadata; batches with errors; the plain-query items of
+  02 §8. Its header lists the rules a case must follow (Latin-1 SQL text,
+  nothing session- or time-dependent, a temp table of its own, the errors
+  it expects).
+- `jconnect.ts`: runs the whole corpus through jConnect in one JVM, on one
+  connection: `tools/jdbc-capture/Scenarios.java` in its `corpus` mode, one
+  JSON line per result set (`getString()` of each value, binary as hex),
+  update count or error.
+- `normalise.ts`: **the normalisation table**, every intentional
+  difference with its reason: how jConnect's rendering of each type is
+  brought to the driver's form (Java's number formatting, `BigDecimal`
+  exponents, `Timestamp`'s trimmed fractions, nullable char and binary
+  padding...), and where jConnect names a type otherwise. The driver's
+  values are compared exactly, never adjusted. A difference the table
+  doesn't explain is a bug.
+- `jconnect.test.ts`: one test per case, comparing the result sets
+  (columns' names, types, nullability, numeric precision and scale; rows;
+  values) and the error numbers in order. A case lists the server errors
+  it expects (none by default) and jConnect must raise exactly those, so
+  a case that fails alike on both sides can't pass while comparing
+  nothing. Row counts aren't compared (JDBC gives update counts only for
+  statements without rows), nor messages below error severity.
+
+To add a case, add it to the corpus (its header lists the rules) and run
+the tests. A new difference is either a bug to fix, or, after checking the
+wire (`tools/capture-sql.sh -x` shows what jConnect got), a normalisation
+to add with its reason. The runner's own logic has unit tests
+(`test/unit/helpers/differential.test.ts`).
 
 ## Server matrix
 
@@ -161,6 +199,11 @@ Gated on `JCONNECT_JAR`/`RUN_DIFFERENTIAL=1`.
 | `check` | ubuntu, Node 22 / 24 / 26 | `npm ci`, `lint`, `typecheck`, `check:package` (builds), unit tests |
 | `unit` | macOS and Windows, Node 24 | unit tests |
 | `integration` | ubuntu: ASE 16.0 on Node 22 and 24, ASE 15.7 utf8 on Node 24 | starts the compose service, `npm run test:integration` |
+
+`.github/workflows/differential.yml` runs the differential tests against
+ASE 16.0 nightly and on demand (never on PRs): it extracts jConnect from
+`mirror.gcr.io/datagrip/sybase:16.0` on every run rather than keep an SAP
+binary in the Actions cache, and uses the runner's Java 17.
 
 The integration job pulls the images from `mirror.gcr.io` (Docker Hub
 rate-limits anonymous pulls), retrying a failed pull once, and starts the

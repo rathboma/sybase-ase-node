@@ -124,4 +124,12 @@ tools/ase.sh up            # ASE 16.0 on localhost:5000 (tools/dev-setup.sh on a
 ASE_HOST=127.0.0.1 npm run test:integration
 ```
 
+Differential tests compare the driver's values with SAP's jConnect over a
+corpus of queries (Java 17+; see [`docs/TESTING.md`](docs/TESTING.md) §4):
+
+```sh
+tools/dev-setup.sh --jconnect                  # extracts jConnect once (a 3.3 GB pull)
+RUN_DIFFERENTIAL=1 npm run test:differential
+```
+
 Contributors (human or AI) should start with [`CLAUDE.md`](CLAUDE.md).
