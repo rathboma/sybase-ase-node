@@ -7,15 +7,18 @@
 //
 // Compared, per case: the result sets (count, columns, rows, values after
 // the normalisation table in ./normalise.ts) and the error numbers, in
-// order. Not compared: row counts (JDBC gives update counts only for
-// statements without rows), messages below error severity, and column
-// lengths (ours are bytes in the client charset, jConnect's display sizes).
+// order, which must also be the ones the case expects (none, unless it
+// says): a case that failed alike on both sides would compare nothing.
+// Not compared: row counts (JDBC gives update counts only for statements
+// without rows, ours count rows too), messages below error severity, and
+// column lengths (ours are bytes in the client charset, jConnect's display
+// sizes).
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Connection, connect, ServerError } from '../../src/index.ts';
 import type { ResultSet } from '../../src/result.ts';
 import { serverConfig } from '../helpers/server.ts';
-import { CORPUS } from './corpus.ts';
+import { type Case, CORPUS } from './corpus.ts';
 import { type JdbcEvent, type JdbcResultSet, runJConnect } from './jconnect.ts';
 import { columnDifferences, normalise, type SessionFacts } from './normalise.ts';
 
@@ -90,8 +93,12 @@ function resultSetDifferences(
   return differences;
 }
 
-/** Every difference between what the driver and jConnect returned for one case. */
+/**
+ * Every difference between what the driver and jConnect returned for one
+ * case, and between jConnect's errors and the ones the case expects.
+ */
 function differences(
+  testCase: Case,
   ours: { resultSets: ResultSet<unknown[]>[]; errors: number[] },
   theirs: readonly JdbcEvent[],
   session: SessionFacts,
@@ -99,6 +106,14 @@ function differences(
   const out: string[] = [];
   const theirSets = theirs.flatMap((e) => ('resultSet' in e ? [e.resultSet] : []));
   const theirErrors = theirs.flatMap((e) => ('error' in e ? [e.error.code] : []));
+  const expected = testCase.errors ?? [];
+  if (theirErrors.join() !== expected.join()) {
+    const messages = theirs.flatMap((e) => ('error' in e ? [e.error.message] : []));
+    out.push(
+      `the case expects errors [${expected.join(', ')}], jConnect got [${theirErrors.join(', ')}]: ` +
+        messages.join(' | '),
+    );
+  }
   if (ours.errors.join() !== theirErrors.join()) {
     out.push(`errors: ours [${ours.errors.join(', ')}], jConnect [${theirErrors.join(', ')}]`);
   }
@@ -133,9 +148,9 @@ describe.skipIf(!enabled)('differential: the driver against jConnect', () => {
     await conn?.close();
   });
 
-  it.each(CORPUS.map((c, i) => [c.name, c.sql, i] as const))('%s', async (_, sql, i) => {
+  it.each(CORPUS.map((c, i) => [c.name, c, i] as const))('%s', async (_, testCase, i) => {
     if (conn === undefined) throw new Error('not connected');
-    const found = differences(await runOurs(conn, sql), oracle[i] ?? [], session);
-    expect(found).toEqual([]);
+    const ours = await runOurs(conn, testCase.sql);
+    expect(differences(testCase, ours, oracle[i] ?? [], session)).toEqual([]);
   });
 });

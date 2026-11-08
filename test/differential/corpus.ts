@@ -12,13 +12,20 @@
 //   0x2d4e)` is 中. A hex literal is bytes, so `to_unichar(0x4e2d)` is
 //   U+2D4E, the int those bytes make on the server, not 中.
 // - Nothing that depends on the session or the moment: no getdate(),
-//   @@spid, timestamp column values, `set` options left changed. Temp
-//   tables are dropped in the batch that makes them.
+//   @@spid, timestamp column values, `set` options left changed. Each temp
+//   table has a name of its own, and is dropped by the batch that makes
+//   it: a batch an error aborts leaves it behind, so no other case may
+//   use it.
+// - A case that raises server errors lists them (`errors`), and jConnect
+//   must raise exactly those: else a case that fails on both sides alike
+//   would agree while comparing nothing.
 // - No line holding only `go`: it separates the cases on jConnect's stdin.
 
 export interface Case {
   readonly name: string;
   readonly sql: string;
+  /** The numbers of the server errors it raises, in order. Default none. */
+  readonly errors?: readonly number[];
 }
 
 /** `select <expr> as c0, <expr> as c1...`: one row of literals. */
@@ -30,25 +37,40 @@ function selectAll(exprs: readonly string[]): string {
 const DIGITS = `(select 0 as d ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => `union all select ${d}`).join(' ')})`;
 const THOUSAND = `(select a.d * 100 + b.d * 10 + c.d as n from ${DIGITS} a, ${DIGITS} b, ${DIGITS} c) x`;
 
-/** Every type's literals, each as a NOT NULL expression, then NULL. */
-function typeCases(type: string, literals: readonly string[]): Case[] {
-  return [
+let tables = 0;
+
+/** A temp table name no other case uses. */
+function table(): string {
+  tables += 1;
+  return `#t${tables}`;
+}
+
+/**
+ * Every type's literals, each as a NOT NULL expression, then (unless
+ * `nullable` is false) through a nullable column, NULL included.
+ */
+function typeCases(type: string, literals: readonly string[], nullable = true): Case[] {
+  const t = table();
+  const cases: Case[] = [
     {
       name: `${type}: boundaries`,
       sql: selectAll(literals.map((l) => `convert(${type}, ${l})`)),
     },
-    {
-      // Through a nullable column, so as the "N" datatype, NULL included.
+  ];
+  if (nullable) {
+    cases.push({
+      // As the "N" datatype, or the variable-length one.
       name: `${type}: nullable column`,
       sql: [
-        `create table #v (k int, v ${type} null)`,
-        ...literals.map((l, i) => `insert #v values (${i}, ${l})`),
-        `insert #v values (${literals.length}, null)`,
-        'select v from #v order by k',
-        'drop table #v',
+        `create table ${t} (k int, v ${type} null)`,
+        ...literals.map((l, i) => `insert ${t} values (${i}, ${l})`),
+        `insert ${t} values (${literals.length}, null)`,
+        `select v from ${t} order by k`,
+        `drop table ${t}`,
       ].join('\n'),
-    },
-  ];
+    });
+  }
+  return cases;
 }
 
 /** The largest magnitude numeric(p,s) holds, as a literal. */
@@ -119,7 +141,11 @@ export const CORPUS: readonly Case[] = [
     '9007199254740993',
     '123456789.123456789',
   ]),
-  { name: 'float: negative zero', sql: 'select -0.0e0 as nz, convert(real, -0.0e0) as nzr' },
+  {
+    // A -0.0e0 literal is +0 to ASE; a string converts to -0.
+    name: 'float: negative zero',
+    sql: "select convert(float, '-0') as nz, convert(real, '-0') as nzr, -0.0e0 as pz",
+  },
 
   // Exact numerics.
   ...NUMERIC_SHAPES.flatMap(([p, s]) =>
@@ -194,7 +220,7 @@ export const CORPUS: readonly Case[] = [
   {
     name: 'bigdatetime and bigtime: a thousand microseconds',
     sql: `select n, dateadd(us, n * 997, convert(bigdatetime, '2026-01-02 03:04:05')) as bdt,
-       dateadd(us, n * 86400013, convert(bigtime, '00:00:00.000001')) as bt
+       dateadd(us, n * 13, dateadd(ms, n * 86400, convert(bigtime, '00:00:00.000001'))) as bt
      from ${THOUSAND} order by n`,
   },
   {
@@ -208,8 +234,8 @@ export const CORPUS: readonly Case[] = [
   { name: 'bit', sql: selectAll(['convert(bit, 0)', 'convert(bit, 1)', 'convert(bit, 2)']) },
   {
     name: 'bit: a column',
-    sql: `create table #b (k int, b bit) insert #b values (1, 1) insert #b values (2, 0)
-     select b from #b order by k drop table #b`,
+    sql: `create table #bit (k int, b bit) insert #bit values (1, 1) insert #bit values (2, 0)
+     select b from #bit order by k drop table #bit`,
   },
 
   // Character data.
@@ -219,7 +245,9 @@ export const CORPUS: readonly Case[] = [
   ...typeCases('char(256)', ["replicate('c', 256)", "'short'"]),
   ...typeCases('char(300)', ["replicate('c', 300)", "'short'"]),
   ...typeCases('varchar(300)', ["replicate('v', 299) + 'é'", "replicate('w', 255)"]),
-  ...typeCases('varchar(16384)', ["replicate('abcdefgh', 2048)"]),
+  // No nullable column: the row would outgrow a 2 KB page (error 511).
+  ...typeCases('varchar(16384)', ["replicate('abcdefgh', 2048)"], false),
+  ...typeCases('varchar(1900)', ["replicate('abcdefgh', 237) + 'abcd'"]),
   ...typeCases('nchar(4)', ["'ab'"]),
   ...typeCases('nvarchar(10)', ["'ab'", "'é'"]),
   ...typeCases('sysname', ["'sysobjects'"]),
@@ -236,14 +264,7 @@ export const CORPUS: readonly Case[] = [
 
   // Unicode: built from little-endian UTF-16 (see the rules above).
   ...typeCases('unichar(4)', ["'ab'", "'é'", '0x2d4e', '0x3dd800de']),
-  ...typeCases('univarchar(10)', [
-    "'uni'",
-    "''",
-    '0x2d4e8765',
-    '0x3dd800de78004e2d',
-    '0xffff',
-    '0x0000',
-  ]),
+  ...typeCases('univarchar(10)', ["'uni'", "''", '0x2d4e8765', '0x3dd800de78004e2d', '0x0000']),
   ...typeCases('univarchar(300)', [`replicate(convert(univarchar(1), 0x2d4e), 300)`]),
   {
     name: 'to_unichar()',
@@ -255,13 +276,21 @@ export const CORPUS: readonly Case[] = [
       'replicate(to_unichar(128512), 300)',
     ]),
   },
+  // ASE refuses what isn't UTF-16 (error 2432), so no case can send a
+  // lone surrogate; substring() of a pair gives NULL.
+  { name: 'univarchar: U+FFFF', sql: 'select convert(univarchar(2), 0xffff) as c', errors: [2432] },
   {
     name: 'univarchar: a lone surrogate',
-    sql: selectAll(['convert(univarchar(2), 0x3dd8)', 'convert(univarchar(2), 0x00de41004200)']),
+    sql: 'select convert(univarchar(2), 0x3dd8) as c',
+    errors: [2432],
+  },
+  {
+    name: 'univarchar: half of a pair',
+    sql: 'select substring(convert(univarchar(10), 0x3dd800de41004200), 1, 1) as c',
   },
 
   // Binary.
-  ...typeCases('binary(4)', ['0x01020304', '0x01', '0x00', '0xffffffff']),
+  ...typeCases('binary(4)', ['0x01020304', '0x01', '0x0100', '0x00', '0xffffffff']),
   ...typeCases('varbinary(8)', ['0xdeadbeef', '0x00', '0x0000', '0xff']),
   ...typeCases('binary(300)', [`0x${'0102'.repeat(150)}`]),
   ...typeCases('varbinary(300)', [`0x${'ab'.repeat(300)}`, '0x00']),
@@ -288,9 +317,8 @@ export const CORPUS: readonly Case[] = [
     })(),
   },
   {
-    name: 'text: 100 KB from a column',
-    sql: `create table #txt (t text null) insert #txt values (replicate('0123456789', 1600))
-     update #txt set t = convert(varchar(16384), t) + replicate('x', 100)
+    name: 'text: 100 KB',
+    sql: `create table #txt (t text null) insert #txt values ('${'0123456789'.repeat(10240)}')
      select datalength(t) as len, t from #txt drop table #txt`,
   },
 
@@ -323,9 +351,12 @@ export const CORPUS: readonly Case[] = [
      insert #n (a, c, e, k, m, u, z, nc) values ('a', 'c', 'e', 1, 2, 3, 4.5, 'nc')
      select * from #n drop table #n`,
   },
+  { name: 'metadata: unnamed columns', sql: "select 1, 'x', 2 as a, null" },
   {
-    name: 'metadata: unnamed and duplicate columns',
-    sql: "select 1, 'x', 2 as a, 3 as a, null",
+    // ASE refuses two columns with the same alias (error 7348), not with the same name.
+    name: 'metadata: duplicate column names',
+    sql: `select a.name, b.name, a.dbid from master..sysdatabases a, master..sysdatabases b
+     where a.dbid = 1 and b.dbid = 2`,
   },
   {
     name: 'metadata: a system table',
@@ -338,19 +369,22 @@ export const CORPUS: readonly Case[] = [
     sql: "select 1 as a select 'two' as b, 3 as c print 'hello' select name from master..sysdatabases where dbid < 3 order by dbid",
   },
   { name: 'batch: an empty result set', sql: 'select name from master..sysdatabases where 1 = 0' },
-  { name: 'error: a missing table', sql: 'select * from no_such_table' },
+  { name: 'error: a missing table', sql: 'select * from no_such_table', errors: [208] },
   {
     name: 'error: raiserror between selects',
     sql: "select 2 as two raiserror 20001 'boom' select 3 as three",
+    errors: [20001],
   },
   {
     name: 'error: divide by zero after rows',
     sql: `create table #z (k int, n int) insert #z values (1, 1) insert #z values (2, 0) insert #z values (3, 2)
      select 10 / n as q from #z order by k
      select 7 as after_it`,
+    // It ends the batch: the rows before it come back, after_it never runs.
+    errors: [3607],
   },
-  { name: 'error: conversion', sql: "select convert(int, 'x') as c" },
-  { name: 'error: arithmetic overflow', sql: 'select convert(tinyint, 256) as c' },
+  { name: 'error: conversion', sql: "select convert(int, 'x') as c", errors: [249] },
+  { name: 'error: arithmetic overflow', sql: 'select convert(tinyint, 256) as c', errors: [247] },
 
   // docs/protocol/02-datatypes.md §8, as far as a plain query asks it.
   {
@@ -362,6 +396,7 @@ export const CORPUS: readonly Case[] = [
     // Item 1: neither test server has XML services (licensed separately).
     name: '§8.1: xmlparse',
     sql: "select xmlparse('<a/>') as x",
+    errors: [14906],
   },
   {
     // Item 7 asks this of a utf8 server; on iso_1 the byte and character counts agree.

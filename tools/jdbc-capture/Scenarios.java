@@ -190,11 +190,15 @@ public class Scenarios {
   // over: a batch goes on past most errors.
   static void corpus(Connection c) throws Exception {
     String input = new String(System.in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-    String[] batches = input.split("(?m)^go[ \\t]*\\r?$\\n?", -1);
+    // UNIX_LINES: only \n ends a line, as for the JavaScript side (not U+0085).
+    String[] batches = java.util.regex.Pattern.compile("^go[ \\t]*\\r?$\\n?",
+        java.util.regex.Pattern.MULTILINE | java.util.regex.Pattern.UNIX_LINES).split(input, -1);
     int n = batches[batches.length - 1].isBlank() ? batches.length - 1 : batches.length;
     for (int i = 0; i < n; i++) {
       System.out.println("{\"case\":" + i + "}");
       try (Statement st = c.createStatement()) {
+        // The SQL as written, without JDBC escapes ({fn ...}, {d ...}) rewritten.
+        st.setEscapeProcessing(false);
         boolean started = false;
         // Bounded, should a driver repeat an error rather than move past it.
         for (int errors = 0; errors < 100; ) {

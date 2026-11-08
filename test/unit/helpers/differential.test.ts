@@ -5,14 +5,15 @@
 import { describe, expect, it } from 'vitest';
 import type { ColumnMetadata } from '../../../src/index.ts';
 import { CORPUS } from '../../differential/corpus.ts';
+import type { JdbcColumn } from '../../differential/jconnect.ts';
 import { parseCorpusOutput } from '../../differential/jconnect.ts';
 import {
   columnDifferences,
-  jdbcTypeName,
+  expectedTypeName,
+  fixFraction,
   NORMALISATIONS,
   normalise,
   plainDecimal,
-  trimFraction,
 } from '../../differential/normalise.ts';
 
 function column(overrides: Partial<ColumnMetadata>): ColumnMetadata {
@@ -54,16 +55,20 @@ describe('plainDecimal', () => {
   });
 });
 
-describe('trimFraction', () => {
+describe('fixFraction', () => {
   it.each([
-    ['2026-01-02 03:04:00.0', '2026-01-02 03:04:00'],
-    ['2026-01-02 03:04:00', '2026-01-02 03:04:00'],
-    ['2026-01-02 03:04:05.120', '2026-01-02 03:04:05.12'],
-    ['03:04:05.000001', '03:04:05.000001'],
-    ['00:00:00.000000', '00:00:00'],
-    ['2026-01-02', '2026-01-02'],
-  ])('%s is %s', (text, trimmed) => {
-    expect(trimFraction(text)).toBe(trimmed);
+    ['2026-01-02 03:04:00.0', 3, '2026-01-02 03:04:00.000'],
+    ['2026-01-02 03:04:00.0', 0, '2026-01-02 03:04:00'],
+    ['2026-01-02 03:04:00', 3, '2026-01-02 03:04:00.000'],
+    ['2026-01-02 03:04:05.12', 3, '2026-01-02 03:04:05.120'],
+    ['03:04:05.000001', 6, '03:04:05.000001'],
+    ['00:00:00.000000', 6, '00:00:00.000000'],
+    ['2026-01-02', 0, '2026-01-02'],
+    // More precise than the type: left as it is, to differ.
+    ['03:04:05.1234', 3, '03:04:05.1234'],
+    ['2026-01-02 03:04:30.5', 0, '2026-01-02 03:04:30.5'],
+  ])('%s to %i digits is %s', (text, digits, fixed) => {
+    expect(fixFraction(text, digits)).toBe(fixed);
   });
 });
 
@@ -77,6 +82,9 @@ describe('normalise', () => {
     const float = column({ type: 'float' });
     expect(normalise(float, -2.25e100, '-2.25E100')).toEqual(['-2.25e+100', '-2.25e+100']);
     expect(normalise(float, -0, '0.0')).toEqual(['-0', '0']);
+    expect(normalise(float, -0, '-0.0')).toEqual(['-0', '-0']);
+    expect(normalise(float, 1e7, '1.0E7')).toEqual(['10000000', '10000000']);
+    expect(() => normalise(float, 0, '')).toThrow(TypeError);
   });
 
   it('keeps every digit of 64-bit integers and decimals', () => {
@@ -90,34 +98,53 @@ describe('normalise', () => {
     ]);
   });
 
-  it('drops trailing zeros of a fraction, and the leading blank of a bigtime', () => {
+  it("writes jConnect's fractions to the type's digits, and checks ours exactly", () => {
     expect(
       normalise(column({ type: 'smalldatetime' }), '2026-01-02 03:04:00', '2026-01-02 03:04:00.0'),
     ).toEqual(['2026-01-02 03:04:00', '2026-01-02 03:04:00']);
+    expect(
+      normalise(column({ type: 'datetime' }), '2026-01-02 03:04:00.000', '2026-01-02 03:04:00.0'),
+    ).toEqual(['2026-01-02 03:04:00.000', '2026-01-02 03:04:00.000']);
     expect(normalise(column({ type: 'bigtime' }), '03:04:05.000001', ' 03:04:05.000001')).toEqual([
       '03:04:05.000001',
       '03:04:05.000001',
     ]);
-    // A wrong millisecond still differs.
-    const [ours, theirs] = normalise(
-      column({ type: 'datetime' }),
-      '2026-01-02 03:04:05.003',
-      '2026-01-02 03:04:05.004',
-    );
-    expect(ours).not.toBe(theirs);
+    // A wrong millisecond differs, and so does a fraction of the wrong length.
+    const differ = (type: ColumnMetadata['type'], ours: string, theirs: string): void => {
+      const [a, b] = normalise(column({ type }), ours, theirs);
+      expect(a).not.toBe(b);
+    };
+    differ('datetime', '2026-01-02 03:04:05.003', '2026-01-02 03:04:05.004');
+    differ('datetime', '2026-01-02 03:04:00', '2026-01-02 03:04:00.0');
+    differ('bigdatetime', '2026-01-02 03:04:05.120', '2026-01-02 03:04:05.12');
+    differ('time', '03:04:05.12', '03:04:05.120');
   });
 
-  it('drops trailing blanks of nullable char values only', () => {
+  it("drops trailing blanks of jConnect's nullable char values only", () => {
     const nullable = column({ type: 'char', nullable: true });
     expect(normalise(nullable, 'ab', 'ab   ')).toEqual(['ab', 'ab']);
-    expect(normalise(nullable, ' ', '     ')).toEqual(['', '']);
+    // An empty one is a single blank for the driver.
+    expect(normalise(nullable, ' ', '     ')).toEqual([' ', ' ']);
+    // Ours are checked as they are.
+    expect(normalise(nullable, 'ab ', 'ab   ')).toEqual(['ab ', 'ab']);
     const notNull = column({ type: 'char', nullable: false });
     const [ours, theirs] = normalise(notNull, 'ab', 'ab   ');
     expect(ours).not.toBe(theirs);
     // varchar keeps them.
     const varchar = column({ type: 'varchar', nullable: true });
     expect(normalise(varchar, 'a  ', 'a  ')).toEqual(['a  ', 'a  ']);
-    expect(normalise(varchar, 'a', 'a  ')[0]).not.toBe('a  ');
+    expect(normalise(varchar, 'a', 'a  ')).toEqual(['a', 'a  ']);
+  });
+
+  it("drops trailing zero bytes of jConnect's nullable binary values only", () => {
+    const nullable = column({ type: 'binary', nullable: true });
+    expect(normalise(nullable, Buffer.from([1]), '01000000')).toEqual(['01', '01']);
+    expect(normalise(nullable, Buffer.from([0]), '00000000')).toEqual(['00', '00']);
+    expect(normalise(nullable, Buffer.from([1, 0]), '01000000')).toEqual(['0100', '01']);
+    const notNull = column({ type: 'binary', nullable: false });
+    expect(normalise(notNull, Buffer.from([1]), '01000000')).toEqual(['01', '01000000']);
+    const varbinary = column({ type: 'varbinary', nullable: true });
+    expect(normalise(varbinary, Buffer.from([1]), '0100')).toEqual(['01', '0100']);
   });
 
   it('compares bytes as hex, and bits as 1 and 0', () => {
@@ -141,18 +168,38 @@ describe('normalise', () => {
 });
 
 describe('type names', () => {
+  const jdbc = (type: string, nullable = false): JdbcColumn => ({
+    name: 'c',
+    type,
+    jdbcType: 0,
+    precision: 0,
+    scale: 0,
+    nullable,
+  });
+
   it.each([
-    [column({ type: 'float' }), 'double precision'],
-    [column({ type: 'char', length: 10 }), 'char'],
-    [column({ type: 'char', length: 510 }), 'char'],
-    [column({ type: 'char', length: 512 }), 'varchar'],
-    [column({ type: 'binary', length: 255 }), 'binary'],
-    [column({ type: 'binary', length: 300 }), 'varbinary'],
-    [column({ type: 'char', userType: 24, nullable: true, length: 8 }), 'varchar'],
-    [column({ type: 'char', userType: 24, nullable: false, length: 8 }), 'char'],
-    [column({ type: 'unsigned int' }), 'unsigned int'],
-  ])('%o is %s to jConnect', (c, name) => {
-    expect(jdbcTypeName(c, utf8)).toBe(name);
+    [column({ type: 'float' }), 'double precision', 'float'],
+    [column({ type: 'char', userType: 1, length: 10 }), 'char', 'char'],
+    [column({ type: 'char', userType: 1, length: 510 }), 'char', 'char'],
+    [column({ type: 'char', userType: 1, length: 512 }), 'varchar', 'char'],
+    [column({ type: 'binary', userType: 3, length: 300 }), 'varbinary', 'binary'],
+    [column({ type: 'char', userType: 24, nullable: true, length: 8 }), 'varchar', 'char'],
+    [column({ type: 'char', userType: 24, nullable: false, length: 8 }), 'char', 'char'],
+    [column({ type: 'unsigned int' }), 'unsigned int', 'unsigned int'],
+  ])('%o, named %s by jConnect, is %s', (c, theirs, ours) => {
+    expect(expectedTypeName(c, jdbc(theirs, c.nullable), utf8)).toBe(ours);
+    expect(columnDifferences(c, jdbc(theirs, c.nullable), utf8)).toEqual([]);
+  });
+
+  it("checks the driver's own name where jConnect's differs", () => {
+    // A binary(300) the driver called varbinary, as jConnect does, is wrong (D25).
+    const wrong = column({ type: 'varbinary', userType: 3, length: 300 });
+    expect(columnDifferences(wrong, jdbc('varbinary'), utf8)).toEqual([
+      'type: ours varbinary, expected binary (jConnect varbinary)',
+    ]);
+    // A varchar of over 255 bytes is varchar to both.
+    const varchar = column({ type: 'varchar', userType: 2, length: 600 });
+    expect(columnDifferences(varchar, jdbc('varchar'), utf8)).toEqual([]);
   });
 
   it('compares precision and scale for exact numerics only', () => {
@@ -209,6 +256,17 @@ describe('the corpus', () => {
   it('has unique names, and no line that would end a case early', () => {
     expect(new Set(CORPUS.map((c) => c.name)).size).toBe(CORPUS.length);
     for (const { sql } of CORPUS) expect(sql).not.toMatch(/^go[ \t]*\r?$/m);
+  });
+
+  it('gives every temp table a name no other case uses', () => {
+    const owners = new Map<string, string>();
+    for (const { name, sql } of CORPUS) {
+      for (const [, table = ''] of sql.matchAll(/create table (#\w+)/g)) {
+        expect([table, owners.get(table) ?? name]).toEqual([table, name]);
+        owners.set(table, name);
+      }
+    }
+    expect(owners.size).toBeGreaterThan(50);
   });
 
   it('keeps to Latin-1 in its SQL text, which is all jConnect can send to iso_1', () => {

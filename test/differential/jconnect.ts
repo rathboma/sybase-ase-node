@@ -65,6 +65,7 @@ export function jconnectJar(): string {
 export async function runJConnect(
   batches: readonly string[],
   login: JdbcLogin,
+  timeoutMs = 240_000,
 ): Promise<JdbcEvent[][]> {
   for (const sql of batches) {
     if (/^go[ \t]*\r?$/m.test(sql)) throw new Error(`a line holding only "go" in: ${sql}`);
@@ -87,15 +88,23 @@ export async function runJConnect(
           ASE_USER: login.user,
           ASE_PASSWORD: login.password,
           ASE_DATABASE: login.database,
+          // The harness's own settings, which would change jConnect's session.
+          JDBC_PROPS: '',
+          JSON: '',
         },
         maxBuffer: 1 << 30,
         encoding: 'utf8',
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
       },
       (error, out, err) => {
-        if (error) reject(new Error(`jConnect failed: ${error.message}\n${err}`));
+        if (error) reject(new Error(`jConnect failed: ${error.message}\n${err}\n${out}`));
         else resolve(out);
       },
     );
+    // A JVM that exits before reading it all (no Java 17, a refused login)
+    // breaks the pipe; the exit itself is the error to report.
+    child.stdin?.on('error', () => {});
     child.stdin?.end(batches.map((sql) => `${sql}\ngo\n`).join(''));
   });
   return parseCorpusOutput(stdout, batches.length);

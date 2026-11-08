@@ -4,13 +4,16 @@
 // comparable string. Every entry says why the two differ. A difference
 // none of these explains is a bug, in the driver or (rarely) in jConnect.
 //
-// NULL is compared as is: null on both sides, never normalised.
+// Our side is only ever spelled out, never adjusted: what the driver
+// returns is compared exactly, the fixed digits of a date or the blank of
+// an empty string included. Only jConnect's rendering is brought to the
+// driver's form. NULL is compared as is.
 
 import type { AseTypeName, ColumnMetadata } from '../../src/index.ts';
 import type { JdbcColumn } from './jconnect.ts';
 
 export interface Normalisation {
-  /** Our value (never null) as the comparable string. */
+  /** Our value (never null) spelled out as a string, exactly. */
   readonly ours: (value: unknown, column: ColumnMetadata) => string;
   /** jConnect's rendering (never null) as the comparable string. */
   readonly theirs: (value: string, column: ColumnMetadata) => string;
@@ -50,9 +53,19 @@ export function plainDecimal(text: string): string {
   return `${minus}${padded.slice(0, -scale)}.${padded.slice(-scale)}`;
 }
 
-/** A date and/or time with its fraction's trailing zeros (and an empty fraction) dropped. */
-export function trimFraction(text: string): string {
-  return text.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+/**
+ * A date and time, or a time, with its fraction written to `digits`
+ * digits (none for 0): trailing zeros added or dropped, but never a
+ * nonzero digit, so a value more precise than its type stays different.
+ * A date alone is left as it is.
+ */
+export function fixFraction(text: string, digits: number): string {
+  const match = /^(.*\d\d:\d\d:\d\d)(?:\.(\d*))?$/.exec(text);
+  if (match === null) return text;
+  const [, time, fraction = ''] = match;
+  const significant = fraction.replace(/0+$/, '');
+  if (significant.length > digits) return text;
+  return digits === 0 ? `${time}` : `${time}.${significant.padEnd(digits, '0')}`;
 }
 
 const integer: Normalisation = {
@@ -69,7 +82,11 @@ const bigint: Normalisation = {
 
 const float: Normalisation = {
   ours: (v) => exactNumber(expectType(v, isNumber, 'a number')),
-  theirs: (s) => exactNumber(Number(s)),
+  theirs: (s) => {
+    // Strict: Number() would read '' as 0.
+    if (!/^-?\d+\.\d+(?:E-?\d+)?$/.test(s)) throw new TypeError(`not a Java double: ${s}`);
+    return exactNumber(Number(s));
+  },
   why:
     "Java's Double.toString writes 1.0E7 and -2.25E100 where JavaScript writes 10000000 " +
     'and -2.25e+100: compared as the double each one reads as, -0 kept apart from 0. jConnect ' +
@@ -92,14 +109,23 @@ const bit: Normalisation = {
   why: 'jConnect prints a bit as 1 or 0; the driver gives a boolean',
 };
 
+/** The digits of each date and time type's fraction in the driver's strings (02 §4). */
+const FRACTION_DIGITS: Readonly<Partial<Record<AseTypeName, number>>> = {
+  datetime: 3,
+  smalldatetime: 0,
+  time: 3,
+  bigdatetime: 6,
+  bigtime: 6,
+};
+
 const dateTime: Normalisation = {
-  ours: (v) => trimFraction(expectType(v, isString, 'a string')),
-  theirs: (s) => trimFraction(s.trim()),
+  ours: (v) => expectType(v, isString, 'a string'),
+  theirs: (s, column) => fixFraction(s.trim(), FRACTION_DIGITS[column.type] ?? 0),
   why:
     'jConnect prints a datetime or smalldatetime as java.sql.Timestamp does, its fraction cut ' +
-    'after the last nonzero digit (03:04:00.0, 03:04:05.12), and a bigtime with a leading ' +
-    'space; the driver gives the type’s digits (03:04:00, 03:04:05.120, 02 §4). Compared ' +
-    'with trailing zeros dropped from both',
+    'after the last nonzero digit (03:04:00.0, 03:04:05.12), and a bigtime after a blank; the ' +
+    'driver gives each type its fixed digits (03:04:00, 03:04:05.120, 02 §4). jConnect’s ' +
+    'fraction is written to the type’s digits',
 };
 
 const text: Normalisation = {
@@ -108,24 +134,30 @@ const text: Normalisation = {
   why: 'none: the same string',
 };
 
-/** Drops trailing blanks from a nullable char's value. */
-const stripBlanks = (s: string, column: ColumnMetadata): string =>
-  column.nullable ? s.replace(/ +$/, '') : s;
-
 const char: Normalisation = {
-  ours: (v, column) => stripBlanks(expectType(v, isString, 'a string'), column),
-  theirs: stripBlanks,
+  ours: (v) => expectType(v, isString, 'a string'),
+  theirs: (s, column) => (column.nullable ? s.replace(/ +$/, '') || ' ' : s),
   why:
-    'jConnect asks the server to blank-pad nullable char(n), nchar(n) and unichar(n) values ' +
-    '(response capability 34, NOSTRIPBLANKS); the driver leaves the capability off, so the ' +
-    'server strips their trailing blanks (02 §3.9, §6), and an empty one is a single blank. ' +
-    'Compared with trailing blanks dropped from both. NOT NULL ones come padded to both',
+    'jConnect asks the server to pad nullable char(n), nchar(n) and unichar(n) values with ' +
+    'blanks (response capability 34, NOSTRIPBLANKS); the driver leaves the capability off, so ' +
+    'the server strips their trailing blanks, leaving an empty one a single blank (02 §3.9, ' +
+    '§6). jConnect’s are stripped the same way. NOT NULL ones come padded to both',
 };
 
-const binary: Normalisation = {
+const varbinary: Normalisation = {
   ours: (v) => expectType(v, isBuffer, 'a Buffer').toString('hex'),
   theirs: (s) => s,
   why: 'the harness prints jConnect’s bytes as lowercase hex; the driver gives a Buffer',
+};
+
+const binary: Normalisation = {
+  ours: varbinary.ours,
+  theirs: (s, column) => (column.nullable ? s.replace(/(?:00)+$/, '') || '00' : s),
+  why:
+    'as for varbinary, and jConnect pads nullable binary(n) values to n bytes with zeros ' +
+    'itself; the server strips their trailing zeros, capability 34 or not, leaving an all-zero ' +
+    'one a single 00 (02 §3.10), and the driver gives what it sent. jConnect’s are stripped ' +
+    'the same way',
 };
 
 /** The normalisation of each type a column of ours can have. */
@@ -157,8 +189,8 @@ export const NORMALISATIONS: Readonly<Partial<Record<AseTypeName, Normalisation>
   text,
   unitext: text,
   binary,
-  varbinary: binary,
-  image: binary,
+  varbinary,
+  image: varbinary,
 };
 
 /** What the type-name rules need to know of our session. */
@@ -168,46 +200,59 @@ export interface SessionFacts {
 }
 
 export interface TypeNameRule {
+  /** jConnect's name. */
+  readonly jdbc: string;
+  /** Whether it covers a column, judged by what the server sent, not by the driver's name. */
   readonly applies: (column: ColumnMetadata, session: SessionFacts) => boolean;
-  /** jConnect's name for such a column. */
-  readonly name: string;
+  /** The driver's name for such a column. */
+  readonly ours: AseTypeName;
   readonly why: string;
 }
 
 /**
- * Where jConnect names a column's type otherwise than the driver, the
- * first rule that applies; every other column has the same name in both.
+ * Where jConnect names a type otherwise than the driver: the driver's
+ * name for a column jConnect calls `jdbc`. Every other column must have
+ * jConnect's name, so the driver's is always checked.
  */
 export const TYPE_NAMES: readonly TypeNameRule[] = [
   {
-    applies: (c) => c.type === 'float',
-    name: 'double precision',
+    jdbc: 'double precision',
+    applies: () => true,
+    ours: 'float',
     why: 'jConnect names float by its synonym; systypes calls it float (02 §1)',
   },
   {
-    applies: (c, session) => c.type === 'char' && (c.length ?? 0) / session.csExpansion > 255,
-    name: 'varchar',
+    jdbc: 'varchar',
+    applies: (c, session) => c.userType === 1 && (c.length ?? 0) / session.csExpansion > 255,
+    ours: 'char',
     why:
       'jConnect names a column that arrives as LONGCHAR varchar, whatever its usertype: in its ' +
-      'iso_1 session, a char longer than 255 bytes. The driver names it by its usertype, char (D25)',
+      'iso_1 session, a char longer than 255 bytes. The driver names it by its usertype (D25)',
   },
   {
-    applies: (c) => c.type === 'binary' && (c.length ?? 0) > 255,
-    name: 'varbinary',
+    jdbc: 'varbinary',
+    applies: (c) => c.userType === 3 && (c.length ?? 0) > 255,
+    ours: 'binary',
     why: 'likewise for a binary longer than 255 bytes, which arrives as LONGBINARY',
   },
   {
+    jdbc: 'varchar',
     applies: (c) => c.userType === 24 && c.nullable,
-    name: 'varchar',
+    ours: 'char',
     why:
       'jConnect names a nullable nchar varchar (it arrives as VARCHAR); the driver names it by ' +
       'its usertype, char, as jConnect does a NOT NULL one',
   },
 ];
 
-/** jConnect's name for the type of one of our columns. */
-export function jdbcTypeName(column: ColumnMetadata, session: SessionFacts): string {
-  return TYPE_NAMES.find((rule) => rule.applies(column, session))?.name ?? column.type;
+/** The driver's name for the type of a column jConnect names `theirs.type`. */
+export function expectedTypeName(
+  column: ColumnMetadata,
+  theirs: JdbcColumn,
+  session: SessionFacts,
+): string {
+  const rule = TYPE_NAMES.find((r) => r.jdbc === theirs.type && r.applies(column, session));
+  return rule?.ours ?? theirs.type;
 }
 
 /** Our value and jConnect's, each as its comparable string (or null). */
@@ -241,7 +286,10 @@ export function columnDifferences(
     if (a !== b) differences.push(`${what}: ours ${String(a)}, jConnect ${String(b)}`);
   };
   differ('name', ours.name, theirs.name);
-  differ('type', jdbcTypeName(ours, session), theirs.type);
+  const type = expectedTypeName(ours, theirs, session);
+  if (ours.type !== type) {
+    differences.push(`type: ours ${ours.type}, expected ${type} (jConnect ${theirs.type})`);
+  }
   differ('nullable', ours.nullable, theirs.nullable);
   if (ours.type === 'numeric' || ours.type === 'decimal') {
     differ('precision', ours.precision, theirs.precision);

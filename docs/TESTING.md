@@ -152,27 +152,32 @@ Without `RUN_DIFFERENTIAL=1` the tests skip. The pieces, in
   byte as an iso_1 character; Unicode beyond the BMP; LOBs up to 1 MB;
   column metadata; batches with errors; the plain-query items of
   02 §8. Its header lists the rules a case must follow (Latin-1 SQL text,
-  nothing session- or time-dependent).
+  nothing session- or time-dependent, a temp table of its own, the errors
+  it expects).
 - `jconnect.ts`: runs the whole corpus through jConnect in one JVM, on one
   connection: `tools/jdbc-capture/Scenarios.java` in its `corpus` mode, one
   JSON line per result set (`getString()` of each value, binary as hex),
   update count or error.
 - `normalise.ts`: **the normalisation table**, every intentional
-  difference with its reason: how each type's value from the driver and
-  from jConnect become one comparable string (Java's number formatting,
-  `BigDecimal` exponents, `Timestamp`'s trimmed fractions, nullable char
-  padding...), and where jConnect names a type otherwise. A difference it
+  difference with its reason: how jConnect's rendering of each type is
+  brought to the driver's form (Java's number formatting, `BigDecimal`
+  exponents, `Timestamp`'s trimmed fractions, nullable char and binary
+  padding...), and where jConnect names a type otherwise. The driver's
+  values are compared exactly, never adjusted. A difference the table
   doesn't explain is a bug.
 - `jconnect.test.ts`: one test per case, comparing the result sets
   (columns' names, types, nullability, numeric precision and scale; rows;
-  values) and the error numbers in order. Row counts aren't compared
-  (JDBC gives update counts only for statements without rows), nor
-  messages below error severity.
+  values) and the error numbers in order. A case lists the server errors
+  it expects (none by default) and jConnect must raise exactly those, so
+  a case that fails alike on both sides can't pass while comparing
+  nothing. Row counts aren't compared (JDBC gives update counts only for
+  statements without rows), nor messages below error severity.
 
-To add a case, add it to the corpus and run the tests. A new difference is
-either a bug to fix, or, after checking the wire (`tools/capture-sql.sh -x`
-shows what jConnect got), a normalisation to add with its reason. The
-runner's own logic has unit tests (`test/unit/helpers/differential.test.ts`).
+To add a case, add it to the corpus (its header lists the rules) and run
+the tests. A new difference is either a bug to fix, or, after checking the
+wire (`tools/capture-sql.sh -x` shows what jConnect got), a normalisation
+to add with its reason. The runner's own logic has unit tests
+(`test/unit/helpers/differential.test.ts`).
 
 ## Server matrix
 
