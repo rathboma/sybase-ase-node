@@ -248,7 +248,7 @@ batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
 | `?` is **not** understood in language text | error 102 "Incorrect syntax near '?'" |
 | A parameter flagged `TDS_PARAM_RETURN` is not declared at all | error 137 "Must declare variable" |
 | Can be passed to a procedure, including as `output` (`exec p @b = @n output`) | works; the output comes back as PARAMFMT2/PARAMS named after the procedure's formal parameter |
-| Number of parameters | 2049 parameters accepted in one PARAMFMT |
+| Number of parameters | 2049 accepted in one PARAMFMT, and 65 535 (the most the 2-byte count can say) in one PARAMFMT2: INTN parameters summed by 66 statements. Slow, though: the time grows faster than the count (2 000 in 0.1 s, 40 000 in 54 s, 65 535 in about 2 minutes). With one statement per parameter, 65 535 ran out of procedure cache (error 701, the batch rejected); that limit is the batch's size, not the count |
 | Both PARAMFMT and PARAMFMT2 are accepted from the client | works |
 
 Consequences for the driver:
