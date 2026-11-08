@@ -22,8 +22,8 @@ export interface Statement {
  * A value goes where an expression can: not inside a string literal, a
  * quoted or bracketed identifier or a comment (`'%${x}%'` is an `EPARAM`
  * error; write `'%' + ${x} + '%'`), and not as an identifier or keyword.
- * A `?` written in the template itself is an `EPARAM` error too, as it has
- * no value.
+ * A `?` or `:name` written in the template itself is an `EPARAM` error too,
+ * as it has no value.
  */
 export function sql(strings: TemplateStringsArray, ...values: unknown[]): Statement {
   const parts: string[] = [];
@@ -65,6 +65,13 @@ export function sql(strings: TemplateStringsArray, ...values: unknown[]): Statem
     throw new AseError(
       'EPARAM',
       `the sql template has a ? (${position(text, stray.start)}) with no value: interpolate values with \${...}`,
+    );
+  }
+  const named = scan.named[0];
+  if (named !== undefined) {
+    throw new AseError(
+      'EPARAM',
+      `the sql template has a :${named.name} placeholder (${position(text, named.start)}): interpolate values with \${...}`,
     );
   }
   return Object.freeze({ sql: text, params: Object.freeze([...values]) });

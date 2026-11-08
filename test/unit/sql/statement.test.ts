@@ -44,8 +44,8 @@ describe('sql template tag', () => {
     expect(bindParameters(statement.sql, statement.params)).toEqual({
       sql: `select @p1 as a, '?' as q /* ? */, @p2 as b`,
       params: [
-        { name: '@p1', value: 1 },
-        { name: '@p2', value: 'b' },
+        { name: '@p1', key: 0, value: 1 },
+        { name: '@p2', key: 1, value: 'b' },
       ],
     });
   });
@@ -77,6 +77,14 @@ describe('sql template tag', () => {
       // biome-ignore lint/suspicious/noTemplateCurlyInString: the message names the syntax
       'the sql template has a ? (line 1, column 8) with no value: interpolate values with ${...}',
     );
+  });
+
+  it('rejects a :name of its own', () => {
+    expect(paramError(() => sql`select :a, ${1}`).message).toBe(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: the message names the syntax
+      'the sql template has a :a placeholder (line 1, column 8): interpolate values with ${...}',
+    );
+    expect(sql`lbl: select ${1}`.sql).toBe('lbl: select ?');
   });
 
   it('rejects an invalid escape sequence', () => {

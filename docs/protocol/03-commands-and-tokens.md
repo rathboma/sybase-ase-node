@@ -278,6 +278,7 @@ How ASE 16.0 splits a batch into code, literals and comments, which the rewritin
 | `/* it's */`, `/* '*/' */` | quotes mean nothing in a comment, so the first `*/` ends the second one |
 | `select 1 /* x` | error "Missing end comment mark" |
 | `lbl:select 1` | a label, then `select 1` |
+| `select 1, :b`, `lbl :select 1`, `[lbl]:select 1`, `exec sp_who :x` | error 102 "Incorrect syntax near ':'": only a word right before it makes a `:` a label |
 
 ### 2.3 Response shape (LIVE L1)
 

@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { AseError } from '../../../src/errors.ts';
@@ -114,8 +115,8 @@ describe('bindParameters with an array', () => {
     expect(bindParameters('select ? as a, ? as b', [1, 'two'])).toEqual({
       sql: 'select @p1 as a, @p2 as b',
       params: [
-        { name: '@p1', value: 1 },
-        { name: '@p2', value: 'two' },
+        { name: '@p1', key: 0, value: 1 },
+        { name: '@p2', key: 1, value: 'two' },
       ],
     });
   });
@@ -126,9 +127,18 @@ describe('bindParameters with an array', () => {
     ).toBe(`select 'it''s ?', "?", [?] /* ? /* ? */ */ -- ?\n, @p1 from t where a = @p2`);
   });
 
-  it('leaves :name and native variables alone', () => {
-    expect(rewrite('declare @x int select @x = ?, :a, @@spid', [1])).toBe(
-      'declare @x int select @x = @p1, :a, @@spid',
+  it('leaves native variables, labels and colons that start no name alone', () => {
+    expect(rewrite('lbl: declare @x int select @x = ?, @@spid, a::b, 1:c', [1])).toBe(
+      'lbl: declare @x int select @x = @p1, @@spid, a::b, 1:c',
+    );
+  });
+
+  it('rejects a :name, which ASE would take as a syntax error (LIVE)', () => {
+    expect(paramError(() => bindParameters('select :a, ?', [1])).message).toBe(
+      'the SQL has a :a placeholder (line 1, column 8) but the values are an array: write ?, or pass the values as an object',
+    );
+    expect(paramError(() => bindParameters('select * from t where id = :id', [5])).message).toBe(
+      'the SQL has 0 ? placeholders but 1 value was given; the SQL has a :id placeholder (line 1, column 28) but the values are an array: write ?, or pass the values as an object',
     );
   });
 
@@ -189,7 +199,11 @@ describe('bindParameters with an array', () => {
     const values = Array.from({ length: MAX_PARAMETERS }, (_, k) => k);
     const bound = bindParameters(sql(MAX_PARAMETERS), values);
     expect(bound.params).toHaveLength(MAX_PARAMETERS);
-    expect(bound.params.at(-1)).toEqual({ name: `@p${MAX_PARAMETERS}`, value: MAX_PARAMETERS - 1 });
+    expect(bound.params.at(-1)).toEqual({
+      name: `@p${MAX_PARAMETERS}`,
+      key: MAX_PARAMETERS - 1,
+      value: MAX_PARAMETERS - 1,
+    });
     expect(paramError(() => bindParameters(sql(MAX_PARAMETERS + 1), [...values, 0])).message).toBe(
       `65536 parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
     );
@@ -204,8 +218,8 @@ describe('bindParameters with an object', () => {
     expect(bindParameters('select :b, :a, :b', { a: 1, b: 2 })).toEqual({
       sql: 'select @p1, @p2, @p1',
       params: [
-        { name: '@p1', value: 2 },
-        { name: '@p2', value: 1 },
+        { name: '@p1', key: 'b', value: 2 },
+        { name: '@p2', key: 'a', value: 1 },
       ],
     });
   });
@@ -268,6 +282,25 @@ describe('bindParameters with an object', () => {
     );
   });
 
+  it('says when an unused name follows a word character in code', () => {
+    // ASE reads U+00A0 as part of a word too (LIVE), so this isn't a placeholder.
+    expect(paramError(() => bindParameters('where id =\u00a0:id', { id: 1 })).message).toBe(
+      `the value "id" isn't used: the :id at line 1, column 12 isn't a placeholder, as it follows U+00A0, which ASE reads as part of a word`,
+    );
+    expect(paramError(() => bindParameters('select a::id', { id: 1 })).message).toBe(
+      `the value "id" isn't used: the :id at line 1, column 10 isn't a placeholder, as it follows another :`,
+    );
+  });
+
+  it('points at the name itself, not a longer name it starts', () => {
+    expect(paramError(() => bindParameters(`select ':qq', '%:q%'`, { q: 1 })).message).toBe(
+      `the value "q" isn't used: the SQL has no :q outside a string literal (line 1, column 17)`,
+    );
+    expect(paramError(() => bindParameters(`select ':qq'`, { q: 1 })).message).toBe(
+      `the value "q" isn't used: the SQL has no :q`,
+    );
+  });
+
   it('says when a key can never be a placeholder name', () => {
     expect(paramError(() => bindParameters('select 1', { 'a-b': 1 })).message).toBe(
       `the value "a-b" isn't used: the SQL has no :a-b, and it can't (a placeholder name is a letter or _, then letters, digits and _)`,
@@ -303,6 +336,12 @@ describe('bindParameters with an object', () => {
 });
 
 describe('bindParameters argument checks', () => {
+  it('takes a plain object from another realm', () => {
+    const params = runInNewContext('({ a: 1 })') as Record<string, unknown>;
+    expect(Object.getPrototypeOf(params)).not.toBe(Object.prototype);
+    expect(rewrite('select :a', params)).toBe('select @p1');
+  });
+
   it('takes only an array or a plain object as params', () => {
     for (const params of [new Map([['a', 1]]), new Date(0), 'abc', 1, null, new Uint8Array(1)]) {
       expect(() => bindParameters('select 1', params as unknown as Params)).toThrow(TypeError);
@@ -419,7 +458,9 @@ describe('bindParameters properties', () => {
         const values = Array.from({ length: k }, (_, i) => `v${i}`);
         const bound = bindParameters(join(fragments), values);
         expect(bound.sql).toBe(expected);
-        expect(bound.params).toEqual(values.map((value, i) => ({ name: `@p${i + 1}`, value })));
+        expect(bound.params).toEqual(
+          values.map((value, i) => ({ name: `@p${i + 1}`, key: i, value })),
+        );
       }),
       { numRuns: 2000 },
     );
@@ -440,7 +481,7 @@ describe('bindParameters properties', () => {
         const bound = bindParameters(join(fragments), values);
         expect(bound.sql).toBe(expected);
         expect(bound.params).toEqual(
-          [...numbers].map(([name, n]) => ({ name: `@p${n}`, value: `v:${name}` })),
+          [...numbers].map(([name, n]) => ({ name: `@p${n}`, key: name, value: `v:${name}` })),
         );
       }),
       { numRuns: 2000 },
@@ -503,8 +544,8 @@ describe('scanSql and bindParameters on arbitrary text', () => {
       scanSql(sql).skipped.map((s) => [s.kind, sql.slice(s.start, s.end), s.closed]);
     fc.assert(
       fc.property(text, fc.boolean(), (sql, useNames) => {
-        // Named parameters take no ?, so those go for that run.
-        const input = useNames ? sql.replaceAll('?', '') : sql;
+        // Named parameters take no ?, and an array no :name.
+        const input = useNames ? sql.replaceAll('?', '') : sql.replaceAll(':', '');
         const scan = scanSql(input);
         const bound = bindParameters(
           input,

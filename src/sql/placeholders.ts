@@ -13,7 +13,9 @@ import { AseError } from '../errors.ts';
 /**
  * Most parameters one request can carry: PARAMFMT and PARAMFMT2 count them
  * in two bytes. ASE 16.0 takes that many in one language command, though
- * slowly: its time grows faster than the count (LIVE, 03 §2.2).
+ * slowly: its time grows faster than the count (LIVE, 03 §2.2). Only
+ * PARAMFMT2 can describe them all: PARAMFMT's own length is two bytes too,
+ * which fits some 4 000 parameters.
  */
 export const MAX_PARAMETERS = 65_535;
 
@@ -27,6 +29,8 @@ export type Params = readonly unknown[] | Readonly<Record<string, unknown>>;
 export interface BoundParameter {
   /** `@p1`, `@p2`... (another prefix when the SQL has variables by those names). */
   readonly name: string;
+  /** Where the value came from, for messages: its index in the array, or its key. */
+  readonly key: number | string;
   readonly value: unknown;
 }
 
@@ -237,7 +241,8 @@ export function scanSql(text: string): SqlScan {
  * its value, checking that they match:
  *
  * - With an array, each `?` becomes the next parameter, `@p1` first; there
- *   must be as many values as `?`s. A `:name` is left as it is.
+ *   must be as many values as `?`s, and a `:name` is an error (ASE takes
+ *   none, LIVE).
  * - With an object, each `:name` becomes the parameter for `params[name]`,
  *   one parameter per name however often it appears, numbered by first
  *   appearance. Every name the SQL uses needs a value and every value must
@@ -262,19 +267,21 @@ export function bindParameters(sql: string, params: Params): BoundStatement {
   return bindNamed(sql, scan, params as Readonly<Record<string, unknown>>);
 }
 
+/** An object literal or `Object.create(null)`, from this realm or another (`vm`, an iframe). */
 function isPlainObject(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 function bindPositional(sql: string, scan: SqlScan, values: readonly unknown[]): BoundStatement {
   const placeholders = scan.positional;
   checkCount(Math.max(placeholders.length, values.length));
+  const problems: string[] = [];
   if (placeholders.length !== values.length) {
-    const problems = [
+    problems.push(
       `the SQL has ${plural(placeholders.length, '? placeholder')} but ${plural(values.length, 'value')} ${values.length === 1 ? 'was' : 'were'} given`,
-    ];
+    );
     if (values.length > placeholders.length) {
       const hidden = scan.skipped.filter((span) => sql.slice(span.start, span.end).includes('?'));
       const first = hidden[0];
@@ -283,8 +290,14 @@ function bindPositional(sql: string, scan: SqlScan, values: readonly unknown[]):
         problems.push(`a ? inside a ${first.kind} (${position(sql, at)}) isn't a placeholder`);
       }
     }
-    throw paramError(sql, scan, problems);
   }
+  const named = scan.named[0];
+  if (named !== undefined) {
+    problems.push(
+      `the SQL has a :${named.name} placeholder (${position(sql, named.start)}) but the values are an array: write ?, or pass the values as an object`,
+    );
+  }
+  if (problems.length > 0) throw paramError(sql, scan, problems);
   if (placeholders.length === 0) return { sql, params: [] };
   const prefix = parameterPrefix(scan.variables, placeholders.length);
   const params: BoundParameter[] = [];
@@ -292,7 +305,7 @@ function bindPositional(sql: string, scan: SqlScan, values: readonly unknown[]):
   for (let k = 0; k < placeholders.length; k += 1) {
     const name = `@${prefix}${k + 1}`;
     names.push(name);
-    params.push({ name, value: values[k] });
+    params.push({ name, key: k, value: values[k] });
   }
   return { sql: replace(sql, placeholders, names), params };
 }
@@ -341,7 +354,7 @@ function bindNamed(
   for (const [k, key] of order.entries()) {
     const name = `@${prefix}${k + 1}`;
     nameOf.set(key, name);
-    params.push({ name, value: values[key] });
+    params.push({ name, key, value: values[key] });
   }
   const names = scan.named.map((placeholder) => nameOf.get(placeholder.name as string) as string);
   return { sql: replace(sql, scan.named, names), params };
@@ -349,18 +362,37 @@ function bindNamed(
 
 /** Why the value for `key` isn't used, as precisely as we can tell. */
 function unusedProblem(sql: string, scan: SqlScan, key: string): string {
-  const problem = `the value ${JSON.stringify(key)} isn't used: the SQL has no :${key}`;
+  const unused = `the value ${JSON.stringify(key)} isn't used`;
+  const problem = `${unused}: the SQL has no :${key}`;
   if (!WHOLE_NAME.test(key)) {
     return `${problem}, and it can't (a placeholder name is a letter or _, then letters, digits and _)`;
   }
+  // A `:key` in the text that isn't a placeholder: inside a literal or
+  // comment, or in code after a word character or a colon.
+  const at = findName(sql, key);
+  if (at === -1) return problem;
+  const inside = scan.skipped.find((span) => span.start <= at && at < span.end);
+  if (inside !== undefined) return `${problem} outside a ${inside.kind} (${position(sql, at)})`;
+  const before = sql.charCodeAt(at - 1);
+  const what =
+    before === COLON ? 'another :' : `${describe(before)}, which ASE reads as part of a word`;
+  return `${unused}: the :${key} at ${position(sql, at)} isn't a placeholder, as it follows ${what}`;
+}
+
+/** The first `:key` in `sql` that isn't the start of a longer name. */
+function findName(sql: string, key: string): number {
   const needle = `:${key}`;
-  for (const span of scan.skipped) {
-    const at = sql.slice(span.start, span.end).indexOf(needle);
-    if (at !== -1) {
-      return `${problem} outside a ${span.kind} (${position(sql, span.start + at)})`;
-    }
+  for (let at = sql.indexOf(needle); at !== -1; at = sql.indexOf(needle, at + 1)) {
+    NAME.lastIndex = at + 1;
+    if (NAME.exec(sql)?.[0] === key) return at;
   }
-  return problem;
+  return -1;
+}
+
+/** `'x'` for printable ASCII, else `U+00A0`. */
+function describe(code: number): string {
+  if (code > 0x20 && code < 0x7f) return `'${String.fromCharCode(code)}'`;
+  return `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
 function checkCount(count: number): void {
