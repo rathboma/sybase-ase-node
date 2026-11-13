@@ -7,8 +7,11 @@ import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type { QueryResult, RequestOptions, Row } from './result.ts';
-import { openSession, type ServerInfo, type Session } from './session/session.ts';
-import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
+import { openSession, type ServerInfo, type Session, type SqlRequest } from './session/session.ts';
+import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
+import { isStatement, type Statement } from './sql/statement.ts';
+import type { ParamInput } from './types/param-encoder.ts';
+import { resolveTypeMapping } from './types/type-options.ts';
 
 export interface ConnectionEvents {
   /**
@@ -108,12 +111,23 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * finished (one at a time per connection), and resolves with every
    * result set, row count and message.
    *
+   * `params` are the values of its placeholders, sent apart from the SQL
+   * text so they never become SQL (03 §2.2): an array for `?`s, in order,
+   * or an object for `:name`s, by name. Placeholders inside string
+   * literals, quoted or bracketed identifiers and comments aren't
+   * placeholders. Each value's type is inferred (a number as int or
+   * float, a string as varchar, a Buffer as varbinary, a Date as
+   * bigdatetime...), or given as `{ type: sql.Decimal(10, 2), value }`;
+   * strings and buffers of any size work. Without `params`, the SQL is
+   * sent as it is, `?`s and all. `sql` may instead be a `Statement` from
+   * the `sql` tag, which carries its own values: then leave `params` out.
+   *
    * Rows are objects unless `options.rowMode` (or the connection's
    * `rowMode`) is `array`. With `rowMode: 'array'` in `options` the rows
    * are typed `unknown[]`; set on the connection, name the type:
    * `query<unknown[]>(sql)`. `options.types` overrides the connection's
    * `types` choice by choice: what 64-bit integers, decimals and dates
-   * decode to.
+   * decode to, and which fields of a Date parameter are its time.
    *
    * When the server reports an error (severity above 10), or that a
    * statement failed, rejects with a `ServerError` once the whole response
@@ -122,47 +136,65 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * the error, and after it when the batch went on (`raiserror` doesn't
    * stop it, a missing table does).
    *
-   * Otherwise rejects with an `AseError`: `ECHARSET` when `sql` can't be
-   * sent in the session charset (before anything is sent), or what closed
-   * the connection first: `ECLOSED`, `ESOCKET`, or `EPROTOCOL` for a
-   * response that isn't valid TDS. A `TypeError` or `RangeError` for
-   * arguments that can't be right.
-   *
-   * Parameters arrive in a later version: `params` must be left out or
-   * empty.
+   * Otherwise rejects with an `AseError`: `EPARAM` when the values don't
+   * match the placeholders or one can't be sent as its type, `ECHARSET`
+   * when `sql` or a value given a char type can't be sent in the session
+   * charset (all before anything is sent), or what closed the connection
+   * first: `ECLOSED`, `ESOCKET`, or `EPROTOCOL` for a response that isn't
+   * valid TDS. A `TypeError` or `RangeError` for arguments that can't be
+   * right.
    *
    * Traced on the `sybase-ase-node:query` diagnostics_channel tracing
    * channel ({@link QueryTraceContext}) while it has subscribers.
    */
   query<R = unknown[]>(
-    sql: string,
-    params: readonly [] | undefined,
+    sql: string | Statement,
+    params: Params | undefined,
     options: RequestOptions & { readonly rowMode: 'array' },
   ): Promise<QueryResult<R>>;
   query<R = Row>(
-    sql: string,
-    params?: readonly [],
+    sql: string | Statement,
+    params?: Params,
     options?: RequestOptions,
   ): Promise<QueryResult<R>>;
-  query<R>(sql: string, params?: readonly [], options?: RequestOptions): Promise<QueryResult<R>> {
-    if (typeof sql !== 'string') return Promise.reject(new TypeError('sql must be a string'));
-    if (params !== undefined && !(Array.isArray(params) && params.length === 0)) {
-      return Promise.reject(new TypeError('query parameters are not supported yet'));
-    }
-    let rowMode: RequestOptions['rowMode'];
-    let types: TypeMapping;
+  query<R>(
+    sql: string | Statement,
+    params?: Params,
+    options?: RequestOptions,
+  ): Promise<QueryResult<R>> {
+    let text: string;
+    let request: SqlRequest;
     try {
-      rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
-      types = resolveTypeMapping(options?.types, this.session.config.types);
+      let values: Params | undefined = params;
+      if (typeof sql === 'string') {
+        text = sql;
+      } else if (isStatement(sql)) {
+        if (params !== undefined) {
+          throw new TypeError('a Statement carries its own parameters: leave params out');
+        }
+        text = sql.sql;
+        values = sql.params;
+      } else {
+        throw new TypeError('sql must be a string, or a Statement from the sql tag');
+      }
+      const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+      const types = resolveTypeMapping(options?.types, this.session.config.types);
+      const bound = values === undefined ? undefined : bindParameters(text, values);
+      request = {
+        sql: bound?.sql ?? text,
+        params: bound?.params.map(paramInput),
+        rowMode,
+        types,
+      };
     } catch (error) {
       return Promise.reject(error);
     }
-    const run = (): Promise<QueryResult<R>> => this.session.query<R>(sql, rowMode, types);
+    const run = (): Promise<QueryResult<R>> => this.session.query<R>(request);
     if (!queryChannel.hasSubscribers) return run();
     const { session } = this;
     const { host, port, user } = session.config;
     const context: QueryTraceContext = {
-      sql,
+      sql: text,
       connection: this,
       host,
       port,
@@ -199,4 +231,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
   }
+}
+
+/** A bound parameter as the encoder takes it, named in errors by its `?` (1 first) or its `:name`. */
+function paramInput({ name, key, value }: BoundParameter): ParamInput {
+  return { name, value, label: typeof key === 'number' ? `?${key + 1}` : `:${key}` };
 }

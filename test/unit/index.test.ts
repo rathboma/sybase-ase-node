@@ -6,7 +6,7 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports connect(), the error classes, the query channel name and iconvLiteCodecs', () => {
+  it('exports connect(), the error classes, the query channel name, iconvLiteCodecs and sql', () => {
     expect(Object.keys(entry).sort()).toEqual([
       'AseError',
       'QUERY_CHANNEL',
@@ -14,9 +14,21 @@ describe('package entry point', () => {
       'connect',
       'iconvLiteCodecs',
       'isAseError',
+      'sql',
       'version',
     ]);
     expect(entry.QUERY_CHANNEL).toBe('sybase-ase-node:query');
     expect(entry.connect).toBeTypeOf('function');
+  });
+
+  it('sql is the template tag and holds the SQL types', () => {
+    const id = 7;
+    expect(entry.sql`select * from t where id = ${id}`).toEqual({
+      sql: 'select * from t where id = ?',
+      params: [7],
+    });
+    expect(entry.sql.Int).toEqual({ type: 'int' });
+    expect(entry.sql.Decimal(10, 2)).toEqual({ type: 'decimal', precision: 10, scale: 2 });
+    expect(Object.isFrozen(entry.sql)).toBe(true);
   });
 });

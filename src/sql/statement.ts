@@ -1,7 +1,10 @@
 // The `sql` tagged template: a statement and its values written in one
-// piece, each `${value}` becoming a `?` placeholder (D36).
+// piece, each `${value}` becoming a `?` placeholder (D36). It also holds
+// the SQL types a parameter can be given (`sql.Int`, `sql.VarChar(20)`,
+// src/types/param-types.ts).
 
 import { AseError } from '../errors.ts';
+import { type SqlTypes, sqlTypes } from '../types/param-types.ts';
 import { MAX_PARAMETERS, position, scanSql } from './placeholders.ts';
 
 /** SQL with `?` placeholders and their values, in order. */
@@ -11,21 +14,45 @@ export interface Statement {
 }
 
 /**
+ * Whether `value` is a {@link Statement}: an object with a string `sql`
+ * and an array `params`, as the `sql` tag makes.
+ */
+export function isStatement(value: unknown): value is Statement {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Partial<Statement>;
+  return typeof candidate.sql === 'string' && Array.isArray(candidate.params);
+}
+
+/**
+ * The `sql` tag: builds a {@link Statement} from a template literal, each
+ * interpolated value becoming a parameter, so values never become SQL
+ * text; and holds the SQL types (`sql.Int`, `sql.VarChar(20)`,
+ * `sql.Decimal(10, 2)`...) to give a parameter as `{ type, value }`.
+ */
+export interface SqlTag extends SqlTypes {
+  (strings: TemplateStringsArray, ...values: unknown[]): Statement;
+}
+
+/**
  * Builds a {@link Statement} from a template literal, each interpolated
  * value becoming a parameter, so values never become SQL text:
  *
  * ```ts
  * sql`select * from users where id = ${id} and name like ${pattern}`
  * // { sql: 'select * from users where id = ? and name like ?', params: [id, pattern] }
+ * await conn.query(sql`select * from t where id = ${id}`);
  * ```
  *
  * A value goes where an expression can: not inside a string literal, a
  * quoted or bracketed identifier or a comment (`'%${x}%'` is an `EPARAM`
  * error; write `'%' + ${x} + '%'`), and not as an identifier or keyword.
  * A `?` or `:name` written in the template itself is an `EPARAM` error too,
- * as it has no value.
+ * as it has no value. A value may give its type:
+ * `${{ type: sql.Decimal(10, 2), value: price }}`.
  */
-export function sql(strings: TemplateStringsArray, ...values: unknown[]): Statement {
+export const sql: SqlTag = Object.freeze(Object.assign(statement, sqlTypes));
+
+function statement(strings: TemplateStringsArray, ...values: unknown[]): Statement {
   const parts: string[] = [];
   const holes: number[] = [];
   let offset = 0;

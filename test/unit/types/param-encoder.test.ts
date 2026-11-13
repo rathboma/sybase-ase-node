@@ -1393,3 +1393,48 @@ describe('in another time zone', () => {
     );
   });
 });
+
+describe('the capabilities a type needs (02 §6)', () => {
+  const ALL_BUT = (...missing: number[]): Set<number> => {
+    const granted = new Set(Array.from({ length: 112 }, (_, bit) => bit));
+    for (const bit of missing) granted.delete(bit);
+    return granted;
+  };
+
+  it.each([
+    [2 ** 40, 51, 'DATA_INT8'],
+    [2n ** 63n, 64, 'DATA_UINTN'],
+    [new Date(0), 93, 'DATA_BIGDATETIME'],
+    [new Date(0), 94, 'DATA_USECS'],
+    [{ type: sql.BigTime, value: '13:14:15' }, 94, 'DATA_USECS'],
+    [{ type: sql.Date, value: '2026-01-02' }, 71, 'DATA_DATE'],
+    [{ type: sql.Time, value: '13:14:15' }, 72, 'DATA_TIME'],
+    [{ type: sql.UniVarChar, value: 'x' }, 66, 'DATA_NLBIN'],
+    [{ type: sql.UniChar, value: 'x' }, 66, 'DATA_NLBIN'],
+    [{ type: sql.Text, value: 'x' }, 55, 'OBJECT_CHAR'],
+    [{ type: sql.Image, value: Buffer.of(1) }, 57, 'OBJECT_BINARY'],
+    [{ type: sql.UniText, value: 'x' }, 84, 'REQ_BLOB_NCHAR_16'],
+  ])('%o needs request bit %i (%s)', (value, bit, name) => {
+    expect(() => encode(value, 'le', { granted: ALL_BUT(bit) })).toThrow(
+      expect.objectContaining({
+        code: 'EPARAM',
+        message: expect.stringContaining(`didn't grant request capability ${bit} (${name})`),
+      }),
+    );
+    expect(() => encode(value, 'le', { granted: ALL_BUT() })).not.toThrow();
+    // Unknown, every capability is assumed.
+    expect(() => encode(value, 'le')).not.toThrow();
+  });
+
+  it('a NULL of the type needs it too; the base types and LONGCHAR/LONGBINARY need nothing', () => {
+    expect(() => encode({ type: sql.BigInt, value: null }, 'le', { granted: new Set() })).toThrow(
+      /capability 51/,
+    );
+    for (const value of [1, 1.5, 'x', 'x'.repeat(1000), Buffer.alloc(1000), true, null]) {
+      expect(() => encode(value, 'le', { granted: new Set() })).not.toThrow();
+    }
+    expect(() =>
+      encode({ type: sql.Decimal(10, 2), value: '1.5' }, 'le', { granted: new Set() }),
+    ).not.toThrow();
+  });
+});

@@ -9,7 +9,7 @@ import type { Charset, CodecHook } from '../charset/index.ts';
 import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
-import type { Capabilities } from '../protocol/capabilities.ts';
+import { type Capabilities, RequestCapability } from '../protocol/capabilities.ts';
 import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
 import {
   encodePasswordReply,
@@ -24,7 +24,7 @@ import {
   PacketType,
 } from '../protocol/packet.ts';
 import type { Packet } from '../protocol/packet-reader.ts';
-import { encodeLanguage } from '../protocol/requests/language.ts';
+import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import { hasMore, inTransaction } from '../protocol/tokens/done.ts';
@@ -36,6 +36,7 @@ import type { QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
+import { encodeParams, type ParamInput } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
@@ -93,6 +94,18 @@ export interface ServerInfo {
 }
 
 export type SessionState = 'loggingIn' | 'ready' | 'busy' | 'closing' | 'closed';
+
+/** A SQL request: its text and parameters, and how to read its results. */
+export interface SqlRequest {
+  /** The text as sent: placeholders already rewritten to the parameters' names (`@p1`). */
+  readonly sql: string;
+  /** Named as in `sql`, each referenced there (03 §2.2). None: a plain LANGUAGE request. */
+  readonly params?: readonly ParamInput[] | undefined;
+  /** Default: the config's. */
+  readonly rowMode?: RowMode | undefined;
+  /** What values decode to, and which fields of a Date parameter are its time. Default: the config's. */
+  readonly types?: TypeMapping | undefined;
+}
 
 /** What a SQL request produced, for the requests the driver makes itself. */
 export interface SqlResponse {
@@ -243,6 +256,11 @@ export class Session {
   private transactionOpen = false;
   /** Codecs by ASE name, resolved once each. */
   private readonly charsets: CharsetResolver;
+  /**
+   * The codec for {@link serverCharset}, resolved the first time a
+   * parameter needs it: `null` until then, `undefined` when there's none.
+   */
+  private serverCodec: Charset | undefined | null = null;
   /** The charset the login asked for, which the password is in (D24). */
   private readonly clientCharset: Charset;
   /** The charset text is in: the client charset unless the server says otherwise. */
@@ -426,7 +444,7 @@ export class Session {
    * whatever the connection's `types`.
    */
   runSql(sql: string): Promise<SqlResponse> {
-    return this.request(sql, async (payload) => {
+    return this.request({ sql }, async (payload) => {
       const tokens = await this.exchange(PacketType.NORMAL, payload);
       return () => {
         const messages = serverMessages(tokens);
@@ -439,19 +457,18 @@ export class Session {
   }
 
   /**
-   * Runs `sql` as one LANGUAGE request, after any request before it, and
-   * resolves with its results. Rejects only once the whole response has
-   * been read, so the session stays usable: with a `ServerError` carrying
-   * the results as `partial` when the server reported an error
-   * (03 §5.7, D12). Values decode as `types` says. Follows `set
-   * char_convert` as {@link runSql} does.
+   * Runs `request.sql` as one LANGUAGE request, with its parameters if it
+   * has any, after any request before it, and resolves with its results.
+   * Rejects only once the whole response has been read, so the session
+   * stays usable: with a `ServerError` carrying the results as `partial`
+   * when the server reported an error (03 §5.7, D12). A parameter that
+   * can't be sent, or SQL the session charset can't hold, rejects before
+   * anything is sent (`EPARAM`, `ECHARSET`). Values decode as `types`
+   * says. Follows `set char_convert` as {@link runSql} does.
    */
-  query<R>(
-    sql: string,
-    rowMode: RowMode = this.config.rowMode,
-    types: TypeMapping = this.config.types,
-  ): Promise<QueryResult<R>> {
-    return this.request(sql, async (payload) => {
+  query<R>(request: SqlRequest): Promise<QueryResult<R>> {
+    const { rowMode = this.config.rowMode, types = this.config.types } = request;
+    return this.request(request, async (payload) => {
       const builder = new ResponseBuilder(rowMode);
       await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
       return () => {
@@ -463,26 +480,76 @@ export class Session {
   }
 
   /**
-   * Runs `sql` as a LANGUAGE request once the requests before have
-   * finished (Rule 2), the session busy meanwhile. `read` sends the
-   * payload, reads the response, and returns how to settle the request.
-   * Before settling, after SQL that mentions `char_convert` or a response
-   * that changed the charset, asks the server which charset the session is
-   * in (02 §5.1).
+   * Runs a SQL request once the requests before have finished (Rule 2),
+   * the session busy meanwhile. The message is built then, in the charset
+   * the session is in by that time; what can't be sent rejects before
+   * anything is. `read` sends the payload, reads the response, and
+   * returns how to settle the request. Before settling, after SQL that
+   * mentions `char_convert` or a response that changed the charset, asks
+   * the server which charset the session is in (02 §5.1).
    */
-  private request<T>(sql: string, read: (payload: Uint8Array) => Promise<() => T>): Promise<T> {
+  private request<T>(
+    request: SqlRequest,
+    read: (payload: Uint8Array) => Promise<() => T>,
+  ): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
       if (busy) this.setState('busy');
       try {
-        const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
-        const settle = await read(payload);
-        if (this.charsetChanged || CHAR_CONVERT.test(sql)) await this.syncCharset();
+        const settle = await read(this.encodeRequest(request));
+        if (this.charsetChanged || CHAR_CONVERT.test(request.sql)) await this.syncCharset();
         return settle();
       } finally {
         if (busy && this.currentState === 'busy') this.setState('ready');
       }
     });
+  }
+
+  /**
+   * The message for a SQL request (03 §2.1-2.2): LANGUAGE, and with
+   * parameters PARAMFMT (PARAMFMT2 when only it can describe them, if
+   * the server granted WIDETABLE) and PARAMS. The text and names are in
+   * the session charset; each value is encoded as the server can read it,
+   * knowing its charset and capabilities (src/types/param-encoder.ts).
+   */
+  private encodeRequest({ sql, params, types = this.config.types }: SqlRequest): Buffer {
+    const { byteOrder } = this.config;
+    const charset = this.currentCharset;
+    const text = charset.encode(sql);
+    if (params === undefined || params.length === 0) return encodeLanguage(text, byteOrder);
+    const granted = this.granted.request;
+    const encoded = encodeParams(params, {
+      byteOrder,
+      charset,
+      serverCharset: this.serverCodecOrUndefined(),
+      timeZone: types.timeZone,
+      granted,
+    });
+    return encodeLanguageWithParams(text, encoded, {
+      byteOrder,
+      encodeText: charset.encode,
+      allowWide: granted.has(RequestCapability.WIDETABLE),
+    });
+  }
+
+  /**
+   * The server's own charset (02 §5.1), as the parameter encoder needs it:
+   * `undefined` when the login didn't say or the driver has no codec for
+   * it, so only ASCII counts as one it holds.
+   */
+  private serverCodecOrUndefined(): Charset | undefined {
+    if (this.serverCodec === null) {
+      const name = this.serverCharset;
+      this.serverCodec = undefined;
+      if (name !== undefined) {
+        try {
+          this.serverCodec = this.charsets(name);
+        } catch (error) {
+          if (!(error instanceof AseError && error.code === 'ECHARSET')) throw error;
+        }
+      }
+    }
+    return this.serverCodec;
   }
 
   /** Sends `sql` as a LANGUAGE request, in the session charset, and resolves with the response. */
