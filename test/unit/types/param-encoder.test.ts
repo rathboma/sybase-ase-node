@@ -7,6 +7,7 @@
 // test/unit/protocol/params.test.ts holds the tokens against jConnect's
 // and jTDS's requests.
 
+import { isDeepStrictEqual } from 'node:util';
 import fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { builtInCharset, type Charset } from '../../../src/charset/index.ts';
@@ -52,15 +53,40 @@ function context(order: ByteOrder = 'le', options: Partial<ParamContext> = {}): 
 const encode = (value: unknown, order: ByteOrder = 'le', options?: Partial<ParamContext>) =>
   encodeParam('@p1', value, context(order, options));
 
-/** Reads an encoded parameter's value back with the value decoders, at every chunk boundary. */
+/**
+ * Values up to this size are read back at every chunk boundary. Beyond it
+ * that costs seconds (each split re-reads the whole value), so a large
+ * value is read whole and split at a spread of points: the framing is the
+ * same code whatever the size, and the small vectors split everywhere.
+ */
+const EVERY_SPLIT_MAX = 4096;
+const SAMPLED_SPLITS = 64;
+
+/** Reads an encoded parameter's value back with the value decoders, at every chunk boundary or a sample of them. */
 function decodeBack(param: EncodedParam, order: ByteOrder): Value {
-  return parseAllSplits(param.data, (chunks) => {
+  const read = (chunks: readonly Buffer[]): Value => {
     const reader = new ByteReader(order);
     for (const chunk of chunks) reader.push(chunk);
     const value = readValue(reader, param.format, createParseContext(order));
     expect(reader.available()).toBe(0);
     return value;
-  });
+  };
+  const { data } = param;
+  if (data.length <= EVERY_SPLIT_MAX) return parseAllSplits(data, read);
+  const whole = read([data]);
+  const step = Math.ceil(data.length / SAMPLED_SPLITS);
+  for (let at = 1; at < data.length; at += step) {
+    for (const split of [at, at + 1, at + 4]) {
+      if (split >= data.length) continue;
+      const chunks = [Buffer.from(data.subarray(0, split)), Buffer.from(data.subarray(split))];
+      const value = read(chunks);
+      // Node's comparison first: Vitest's walks a Buffer byte by byte (test/helpers/chunked.ts).
+      if (!isDeepStrictEqual(value, whole)) {
+        expect(value, `split at byte ${split} of ${data.length}`).toEqual(whole);
+      }
+    }
+  }
+  return whole;
 }
 
 function bytes(write: (w: ByteWriter) => void, order: ByteOrder): Buffer {
