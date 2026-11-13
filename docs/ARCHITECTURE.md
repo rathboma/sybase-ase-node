@@ -224,6 +224,18 @@ so each value is decoded once, straight to what was asked for (D33).
 | LOB locators (BLOB 6-8), INTERVAL | `Buffer` (opaque) | |
 | NULL | `null` | |
 
+Parameters go the other way (`src/types/param-encoder.ts`, D37): a JS
+value, or a `{ type, value }` whose type is one of the `sql.*` descriptors
+or an ASE type name (`src/types/param-types.ts`), becomes a PARAMFMT entry
+and its PARAMS bytes, checked before anything is sent (`EPARAM`). Without a
+type the value decides: numbers as INTN or FLTN, bigints as INTN, UINTN or
+NUMN, strings and buffers by their size as VARCHAR/VARBINARY, then
+LONGCHAR/LONGBINARY up to 16 KiB, then BLOB, a string the server's charset
+can't hold as UTF-16, a `Date` as BIGDATETIMEN, and NULL as VARBINARY,
+the type that converts into the most others. The token encoders
+(`encodeParamFormat`, `encodeParams` in `src/protocol/tokens/`) frame them,
+PARAMFMT2 only when PARAMFMT's length can't hold the format.
+
 Character data: the login asks for client charset **`utf8`**, or the
 `charset` option. ASE converts from the server charset (verified on an iso_1
 server), so all text is UTF-8 on the wire and Node's built-in codecs are

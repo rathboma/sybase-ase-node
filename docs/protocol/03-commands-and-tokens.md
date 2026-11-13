@@ -241,7 +241,7 @@ batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
 | Rule | LIVE result |
 |---|---|
 | Names must include the leading `@` and match the SQL text case-sensitively | `p1` or `@p1` vs `@P1` → error 3801 |
-| Unnamed parameters are rejected | error 3801 ("no host variable corresponding to … ''") |
+| Unnamed parameters bind to the batch's undeclared variables in the order they first appear | `select @p1 as a, @p0 as b` with unnamed (1, 2) gave a = 1, b = 2; a `declare`d variable is skipped. One more unnamed parameter than such variables is error 3801 ("no host variable corresponding to … ''"); so is one when the text has none (M5.2, LIVE; jConnect and jTDS send unnamed parameters) |
 | **Every** parameter sent must be referenced in the text | an extra unused `@p2` → error 3801, whole batch rejected |
 | The SQL must not `declare` the same name again | error 3801 |
 | Parameters are ordinary variables: usable in several statements, assignable (`set @p1 = 9`) | works |
@@ -250,6 +250,8 @@ batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
 | Can be passed to a procedure, including as `output` (`exec p @b = @n output`) | works; the output comes back as PARAMFMT2/PARAMS named after the procedure's formal parameter |
 | Number of parameters | 2049 accepted in one PARAMFMT, and 65 535 (the most the 2-byte count can say) in one PARAMFMT2: INTN parameters summed by 66 statements. Slow, though: the time grows faster than the count (2 000 in 0.1 s, 40 000 in 54 s, 65 535 in about 2 minutes). With one statement per parameter, 65 535 ran out of procedure cache (error 701, the batch rejected); that limit is the batch's size, not the count |
 | Both PARAMFMT and PARAMFMT2 are accepted from the client | works |
+| The declared length doesn't bound a parameter | a VARCHAR declared `maxlen 3` carrying 6 bytes arrived whole, and the variable has its value's length whatever was declared (02 §3.9) |
+| A NULL parameter keeps its type | a VARCHAR NULL can't go into a numeric column (error 257); the driver sends an untyped NULL as VARBINARY (02 §3.16) |
 
 Consequences for the driver:
 
@@ -329,6 +331,11 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   (`adonet/Internal/FormatItem.cs` writer) and matches output values back by name.
 * Parameters that have defaults may be omitted (LIVE L3: a positional call without the trailing
   `@c` used its default 7).
+* An output parameter's format bounds what comes back (LIVE, M5.2): `varchar(5)` and
+  `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5; a
+  NULL `numeric(38,0)` output assigned `1234567890.1234` is error 241 (scale) and a
+  `numeric(2,1)` one error 247 (overflow), the value then NULL. So an output parameter needs
+  the length, precision and scale of the procedure's parameter (M5.4).
 
 ### 3.3 Response (LIVE L3, proc `p_probe @a int, @b varchar(20) output, @c int = 7 output`)
 

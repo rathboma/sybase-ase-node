@@ -10,6 +10,7 @@
 
 import { decodeUtf16 } from '../charset/utf16.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
+import type { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
 
 /** Blob types (02 §3.13). */
@@ -32,6 +33,13 @@ const NATIVE = 0;
 
 /** A chunk length with this bit set has more chunks after it (02 §3.13). */
 const BLOB_MORE = 0x8000_0000;
+
+/**
+ * How much data each chunk of a BLOB the driver sends carries: even, so a
+ * chunk never splits a UTF-16 code unit. Chunk sizes are free (LIVE: 5,
+ * 40 000 and 100 000 bytes worked; jConnect sends 1 KiB or 2 KiB).
+ */
+export const BLOB_CHUNK = 32_768;
 
 /** The LOB length in a locator: an `i64` (02 §3.14). */
 const LOCATOR_LOB_LENGTH = 8;
@@ -75,4 +83,24 @@ export function readBlob(
     if (serialization === UNICHAR_UTF8) return data.toString('utf8');
   }
   return data;
+}
+
+/**
+ * Writes one BLOB value of a PARAMS token (02 §3.13): serialization 0 (the
+ * data as it is: text in the session charset, bytes, or UTF-16 in the
+ * session byte order, by the format's blob type), no sub-class id, then the
+ * data in chunks, **each with the high bit set**, and a terminating
+ * zero-length chunk: ASE ignores the data of a final chunk without the
+ * high bit (LIVE; jConnect sends the same). No chunks is NULL, and there's
+ * no empty BLOB.
+ */
+export function writeBlob(writer: ByteWriter, data: Uint8Array | null): void {
+  writer.u8(NATIVE).u16(0);
+  if (data !== null) {
+    for (let at = 0; at < data.length; at += BLOB_CHUNK) {
+      const chunk = data.subarray(at, at + BLOB_CHUNK);
+      writer.u32((BLOB_MORE | chunk.length) >>> 0).bytes(chunk);
+    }
+  }
+  writer.u32(0);
 }

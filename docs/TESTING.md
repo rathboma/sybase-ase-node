@@ -96,6 +96,11 @@ attention).
   recorded bytes for the same inputs, modulo documented differences (e.g.
   byte order when comparing against jConnect, the host name and pid in the
   login record).
+  Parameters: `test/unit/protocol/params.test.ts` encodes the values of
+  `jconnect/prepared`, `jtds/prepared` and `jconnect/params` (one parameter
+  of every type jConnect binds) and compares format and data per parameter,
+  each documented difference a named patch (jConnect's NUMN length 54, for
+  one).
 
 To add or refresh fixtures: start the test server, run
 `tools/capture-reference.sh <client> <scenario>`, review the diff, and commit
