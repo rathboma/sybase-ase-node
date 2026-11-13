@@ -125,6 +125,27 @@ interface Encoded {
 }
 
 /**
+ * A parameter's value as it is now, for a request that encodes it later
+ * (D38): a copy of what the caller could still change, a Uint8Array, a
+ * Date, a `{ type, value }` and its type object, so the request sends what
+ * the value was when it was made. Anything else is returned as it is:
+ * primitives can't change, and what the encoder refuses stays refused.
+ */
+export function snapshotParam(value: unknown): unknown {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (isTypedParam(value)) {
+    const { type } = value;
+    return {
+      ...value,
+      value: snapshotParam(value.value),
+      type: typeof type === 'object' && type !== null ? { ...type } : type,
+    };
+  }
+  return value;
+}
+
+/**
  * Encodes each parameter (see {@link encodeParam}). An error says which
  * parameter it was about, by its `label`, and keeps its code.
  */

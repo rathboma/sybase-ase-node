@@ -449,6 +449,54 @@ describe('query() with parameters', () => {
     await conn.close();
   });
 
+  it('sends each value as it was at the call, though the caller changes it before the request runs', async () => {
+    const server = scripted(() => [doneBytes('le')], granted);
+    const conn = await open(server);
+    const buffer = Buffer.alloc(4);
+    const date = new Date(Date.UTC(2026, 0, 2));
+    const typed = { type: sqlTag.Int, value: 1 };
+    const bytes = { type: sqlTag.VarBinary, value: Buffer.of(1) };
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      buffer.writeInt32BE(i);
+      pending.push(conn.query('select ?', [buffer]));
+    }
+    pending.push(conn.query('select ?, ?, ?', [date, typed, bytes]));
+    date.setUTCFullYear(1999);
+    typed.value = 999;
+    bytes.value[0] = 9;
+    await Promise.all(pending);
+    const values = server.received.slice(2).map((m) => splitParamRequest(m.payload, 'le').values);
+    expect(values).toEqual([
+      [Buffer.of(0, 0, 0, 0)],
+      [Buffer.of(0, 0, 0, 1)],
+      [Buffer.of(0, 0, 0, 2)],
+      ['2026-01-02 00:00:00.000000', 1, Buffer.of(1)],
+    ]);
+    await conn.close();
+  });
+
+  it('refuses an output parameter: a query returns none', async () => {
+    const server = scripted(() => [doneBytes('le')], granted);
+    const conn = await open(server);
+    for (const output of [true, 1]) {
+      const error = await rejection(
+        conn.query('select :x', { x: { type: sqlTag.Int, value: null, output } } as never),
+      );
+      expect(error).toMatchObject({ code: 'EPARAM' });
+      expect(error.message).toMatch(/^parameter :x: output parameters are for procedure calls/);
+    }
+    const error = await rejection(
+      conn.query('select ?, ?', [1, { type: sqlTag.Int, value: null, output: true }]),
+    );
+    expect(error).toMatchObject({ code: 'EPARAM' });
+    expect(error.message).toMatch(/^parameter \?2: output parameters are for procedure calls/);
+    expect(server.received).toHaveLength(2);
+    await conn.query('select ?', [{ type: sqlTag.Int, value: null, output: false }]);
+    expect(lastRequest(server).formats[0]?.status).toBe(0x20);
+    await conn.close();
+  });
+
   it("a string the server's charset can't hold goes as UTF-16, one it holds as varchar", async () => {
     const formats = async (login: ScriptedLogin, values: string[]) => {
       const server = scripted(() => [doneBytes('le')], login);
@@ -593,6 +641,9 @@ describe('query() with parameters', () => {
     expectTypeOf(conn.query(sqlTag`select ${1}`, undefined, { rowMode: 'array' })).toEqualTypeOf<
       Promise<QueryResult<unknown[]>>
     >();
+    // A Statement carries its values: more is a type error, as at run time.
+    // @ts-expect-error
+    await rejection(conn.query(sqlTag`select ${1}`, [1]));
     await conn.close();
   });
 });

@@ -410,6 +410,11 @@ describeIntegration('query(sql, params)', () => {
     expect(error).toBeInstanceOf(AseError);
     expect(error).toMatchObject({ code: 'EPARAM' });
     expect(error.message).toMatch(/^parameter \?2: /);
+    // An output parameter: 16.0 would read its NULL as 0 (03 §2.2).
+    const output = await rejection(
+      conn.query('select ? as v', [{ type: sql.Int, value: null, output: true }]),
+    );
+    expect(output).toMatchObject({ code: 'EPARAM' });
     expect(await selectRow(conn, 'select ? as v', [3])).toEqual({ v: 3 });
   });
 });

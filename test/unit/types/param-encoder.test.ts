@@ -26,6 +26,7 @@ import {
   encodeParams,
   LONG_PARAM_MAX,
   type ParamContext,
+  snapshotParam,
 } from '../../../src/types/param-encoder.ts';
 import { sqlTypes as sql } from '../../../src/types/param-types.ts';
 import { readValue, type Value } from '../../../src/types/values.ts';
@@ -1436,5 +1437,34 @@ describe('the capabilities a type needs (02 §6)', () => {
     expect(() =>
       encode({ type: sql.Decimal(10, 2), value: '1.5' }, 'le', { granted: new Set() }),
     ).not.toThrow();
+  });
+});
+
+describe('snapshotParam', () => {
+  it('copies what the caller could change, and keeps the rest', () => {
+    const bytes = Buffer.of(1, 2);
+    const date = new Date(0);
+    const column = { type: 'varbinary', length: 10 };
+    const typed = { type: column, value: Buffer.of(3), length: 20 };
+    const before = encode(typed);
+    const copies = [bytes, date, typed].map(snapshotParam);
+    bytes[0] = 9;
+    date.setTime(1);
+    typed.value[0] = 9;
+    column.length = 99;
+    typed.length = 99;
+    expect(copies).toEqual([
+      Uint8Array.of(1, 2),
+      new Date(0),
+      { type: { type: 'varbinary', length: 10 }, value: Uint8Array.of(3), length: 20 },
+    ]);
+    // Still a typed parameter, encoded as the original was at the time.
+    expect(encode(copies[2])).toEqual(before);
+    for (const value of [1, 1n, 'x', true, null, undefined, Symbol.for('x'), [1]]) {
+      expect(snapshotParam(value)).toBe(value);
+    }
+    const factory = { type: sql.VarChar, value: 'x' };
+    expect(snapshotParam(factory)).toEqual(factory);
+    expect(encode(snapshotParam(factory))).toEqual(encode(factory));
   });
 });

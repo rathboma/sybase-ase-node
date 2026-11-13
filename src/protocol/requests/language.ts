@@ -63,7 +63,8 @@ export function encodeLanguageWithParams(
     encodeText,
     allowWide,
   );
-  // One copy of each value, however large: PARAMS has no length to fill in.
+  // Concatenated in one go: PARAMS has no length to fill in, so no
+  // intermediate PARAMS buffer is needed.
   return Buffer.concat([
     encodeLanguage(text, byteOrder, LanguageStatus.PARAMS),
     format,

@@ -10,7 +10,8 @@ import type { QueryResult, RequestOptions, Row } from './result.ts';
 import { openSession, type ServerInfo, type Session, type SqlRequest } from './session/session.ts';
 import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
-import type { ParamInput } from './types/param-encoder.ts';
+import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
+import { isTypedParam } from './types/param-types.ts';
 import { resolveTypeMapping } from './types/type-options.ts';
 
 export interface ConnectionEvents {
@@ -118,9 +119,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * placeholders. Each value's type is inferred (a number as int or
    * float, a string as varchar, a Buffer as varbinary, a Date as
    * bigdatetime...), or given as `{ type: sql.Decimal(10, 2), value }`;
-   * strings and buffers of any size work. Without `params`, the SQL is
-   * sent as it is, `?`s and all. `sql` may instead be a `Statement` from
-   * the `sql` tag, which carries its own values: then leave `params` out.
+   * strings and buffers of any size work. The values are taken as they
+   * are at the call: a Buffer changed after it doesn't change what is
+   * sent. Without `params`, the SQL is sent as it is, `?`s and all. `sql`
+   * may instead be a `Statement` from the `sql` tag, which carries its own
+   * values: then leave `params` out. Output parameters are for procedure
+   * calls: `{ ..., output: true }` is `EPARAM` here.
    *
    * Rows are objects unless `options.rowMode` (or the connection's
    * `rowMode`) is `array`. With `rowMode: 'array'` in `options` the rows
@@ -148,13 +152,19 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * channel ({@link QueryTraceContext}) while it has subscribers.
    */
   query<R = unknown[]>(
-    sql: string | Statement,
+    sql: string,
     params: Params | undefined,
     options: RequestOptions & { readonly rowMode: 'array' },
   ): Promise<QueryResult<R>>;
+  query<R = Row>(sql: string, params?: Params, options?: RequestOptions): Promise<QueryResult<R>>;
+  query<R = unknown[]>(
+    sql: Statement,
+    params: undefined,
+    options: RequestOptions & { readonly rowMode: 'array' },
+  ): Promise<QueryResult<R>>;
   query<R = Row>(
-    sql: string | Statement,
-    params?: Params,
+    sql: Statement,
+    params?: undefined,
     options?: RequestOptions,
   ): Promise<QueryResult<R>>;
   query<R>(
@@ -233,7 +243,20 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 }
 
-/** A bound parameter as the encoder takes it, named in errors by its `?` (1 first) or its `:name`. */
+/**
+ * A bound parameter as the encoder takes it, named in errors by its `?` (1
+ * first) or its `:name`, its value as it is now ({@link snapshotParam}):
+ * the request may encode it only once those before it are done. An
+ * output parameter is `EPARAM`: a language command returns none, and ASE
+ * 16.0 reads a NULL flagged so as 0 (03 §2.2, LIVE).
+ */
 function paramInput({ name, key, value }: BoundParameter): ParamInput {
-  return { name, value, label: typeof key === 'number' ? `?${key + 1}` : `:${key}` };
+  const label = typeof key === 'number' ? `?${key + 1}` : `:${key}`;
+  if (isTypedParam(value) && value.output !== undefined && value.output !== false) {
+    throw new AseError(
+      'EPARAM',
+      `parameter ${label}: output parameters are for procedure calls; a query returns none (assign the value to a variable and select it)`,
+    );
+  }
+  return { name, value: snapshotParam(value), label };
 }
