@@ -165,7 +165,7 @@ messages). Rules:
 | API | Message |
 |---|---|
 | `query(sql)` | `TDS_LANGUAGE` (0x21) |
-| `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` for wide/long names) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p0...` (see `src/sql/`) |
+| `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` for wide/long names) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p1...` (see `src/sql/`, D36) |
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for long names, + `PARAMFMT` + `PARAMS` |
 | `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |

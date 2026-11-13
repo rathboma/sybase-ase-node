@@ -248,7 +248,7 @@ batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
 | `?` is **not** understood in language text | error 102 "Incorrect syntax near '?'" |
 | A parameter flagged `TDS_PARAM_RETURN` is not declared at all | error 137 "Must declare variable" |
 | Can be passed to a procedure, including as `output` (`exec p @b = @n output`) | works; the output comes back as PARAMFMT2/PARAMS named after the procedure's formal parameter |
-| Number of parameters | 2049 parameters accepted in one PARAMFMT |
+| Number of parameters | 2049 accepted in one PARAMFMT, and 65 535 (the most the 2-byte count can say) in one PARAMFMT2: INTN parameters summed by 66 statements. Slow, though: the time grows faster than the count (2 000 in 0.1 s, 40 000 in 54 s, 65 535 in about 2 minutes). With one statement per parameter, 65 535 ran out of procedure cache (error 701, the batch rejected); that limit is the batch's size, not the count |
 | Both PARAMFMT and PARAMFMT2 are accepted from the client | works |
 
 Consequences for the driver:
@@ -256,12 +256,29 @@ Consequences for the driver:
 * Rewrite `?` to `@p1…@pN` outside string literals, quoted identifiers and comments (FreeTDS
   does the same with `@P1…` at `freetds/src/tds/query.c:224-268`; AdoNetCore with `@p0…` at
   `adonet/Internal/NamedParametersExtensions.cs:131-162`; jConnect with `@p0…`, CAP-jconnect).
-* When the user passes named parameters, send only those referenced in the text, or the
-  server rejects the request.
+  The driver does it in `src/sql/placeholders.ts` (D36), `:name` too.
+* Every parameter sent must be referenced. The driver rejects a named value the text doesn't
+  use (`EPARAM`) rather than dropping it: it is mostly a placeholder written inside a literal.
 * Parameter types are chosen by the client (no server-side inference) — the type mapping
   (including the type to declare for a `null` value) lives in the datatypes document.
 * No output parameters through language params; use `exec … output` with a procedure (values
   come back as PARAMFMT/PARAMS), or DBRPC.
+
+How ASE 16.0 splits a batch into code, literals and comments, which the rewriting has to match
+(LIVE, isql and the driver):
+
+| Text | ASE reads it as |
+|---|---|
+| `'it''s'` | a string; `''` is a quote. A backslash escapes nothing: `'a\'` is `a\` |
+| `"x""y"` | a string (`quoted_identifier` off) or an identifier (on); `""` is a double quote |
+| `[a]]b]` | the identifier `a]b`, whatever `quoted_identifier` says; `'` and `--` inside are part of it |
+| `select 1--2` | `select 1`: `--` starts a comment with or without a space after it |
+| `-- c` + `\r` + `select 2` | one comment: only `\n` ends it (and a form feed doesn't) |
+| `/* a /* b */ c */` | one comment: block comments nest |
+| `/* it's */`, `/* '*/' */` | quotes mean nothing in a comment, so the first `*/` ends the second one |
+| `select 1 /* x` | error "Missing end comment mark" |
+| `lbl:select 1` | a label, then `select 1` |
+| `select 1, :b`, `lbl :select 1`, `[lbl]:select 1`, `exec sp_who :x` | error 102 "Incorrect syntax near ':'": only a word right before it makes a `:` a label |
 
 ### 2.3 Response shape (LIVE L1)
 

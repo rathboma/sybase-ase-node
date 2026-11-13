@@ -19,7 +19,9 @@ import type { QueryResult } from './result.ts';
  * - `EPROTOCOL`: the server sent bytes that aren't valid TDS, or uses a
  *   feature the driver doesn't support.
  * - `ECHARSET`: text couldn't be converted to or from the session character set.
- * - `EPARAM`: a parameter value can't be sent as the requested type.
+ * - `EPARAM`: the parameters can't be sent: the SQL's placeholders and the
+ *   values don't match, there are too many, or a value can't be sent as
+ *   the requested type.
  * - `ESERVER`: the server reported an error (see {@link ServerError}).
  * - `EPOOL_TIMEOUT`: no pooled connection became free in time.
  */
