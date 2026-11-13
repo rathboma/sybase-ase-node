@@ -20,3 +20,18 @@ export function decodeUtf16(bytes: Buffer, order: ByteOrder): string {
   // A copy, as the bytes may be a view of a received packet.
   return Buffer.from(bytes).swap16().toString('utf16le');
 }
+
+/**
+ * `text` as UTF-16 code units in `order`, surrogate pairs as they are. A
+ * lone surrogate is `ECHARSET`, as in utf8: it's no character, and ASE
+ * refuses to make one (LIVE).
+ */
+export function encodeUtf16(text: string, order: ByteOrder): Buffer {
+  if (!text.isWellFormed()) {
+    const at = text.search(/\p{Surrogate}/u);
+    const code = text.charCodeAt(at).toString(16).toUpperCase();
+    throw new AseError('ECHARSET', `U+${code}, a lone surrogate, can't be sent as UTF-16`);
+  }
+  const bytes = Buffer.from(text, 'utf16le');
+  return order === 'le' ? bytes : bytes.swap16();
+}

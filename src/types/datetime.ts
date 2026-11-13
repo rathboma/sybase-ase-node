@@ -25,7 +25,7 @@ import type { TimeZoneMode, TypeMapping } from './type-options.ts';
 export type DateTimeValue = string | Date;
 
 /** Days from 1900-01-01, ASE's day 0, to 1970-01-01. */
-const UNIX_EPOCH_DAY = 25_567;
+export const UNIX_EPOCH_DAY = 25_567;
 /** 1900-01-01 counted from 1970-01-01: the day a time of day is on. */
 const DAY_ZERO = -UNIX_EPOCH_DAY;
 
@@ -33,13 +33,17 @@ const DAY_ZERO = -UNIX_EPOCH_DAY;
  * Days from 0000-01-01, BIGDATETIME's day 0 in the proleptic Gregorian
  * calendar (year 0 is a leap year), to 1970-01-01 (02 §3.7).
  */
-const BIG_DATETIME_UNIX_DAY = 719_528;
+export const BIG_DATETIME_UNIX_DAY = 719_528;
 
 const MS_PER_DAY = 86_400_000;
 const US_PER_MS = 1000;
 const US_PER_SECOND = 1_000_000;
-const US_PER_MINUTE = 60_000_000;
+export const US_PER_MINUTE = 60_000_000;
 const US_PER_DAY = 86_400_000_000n;
+/** Microseconds in a day, as a number: 8.64e10 is well inside 2^53. */
+export const US_PER_DAY_NUMBER = 86_400_000_000;
+/** Ticks of 1/300 s in a second. */
+const TICKS_PER_SECOND = 300;
 
 /** How many fraction digits a type's string has: its precision. */
 type Digits = 0 | 3 | 6;
@@ -77,6 +81,105 @@ export function civilDate(days: number): [year: number, month: number, day: numb
   const day = dayOfYear - Math.floor((153 * m + 2) / 5) + 1;
   const month = m < 10 ? m + 3 : m - 9;
   return [era * 400 + yearOfEra + (month <= 2 ? 1 : 0), month, day];
+}
+
+/**
+ * Days since 1970-01-01 of a proleptic Gregorian date, month 1-12: the
+ * inverse of {@link civilDate}, by Hinnant's days-from-civil method (the
+ * same shifted epoch and 400-year eras).
+ */
+export function civilDays(year: number, month: number, day: number): number {
+  const y = month <= 2 ? year - 1 : year;
+  const era = Math.floor(y / 400);
+  const yearOfEra = y - era * 400;
+  // Months from March, 0-11.
+  const m = month > 2 ? month - 3 : month + 9;
+  const dayOfYear = Math.floor((153 * m + 2) / 5) + day - 1;
+  const dayOfEra =
+    yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+  return era * 146_097 + dayOfEra - 719_468;
+}
+
+/**
+ * The ticks of 1/300 s since midnight of a time of day in microseconds, as
+ * ASE converts a string or a bigdatetime to datetime (LIVE): cut to the
+ * millisecond, then rounded half up to a tick, but never past the
+ * second's last tick, so `.999` is `.996` and never the next second
+ * (`.001` → `.000`, `.002` → `.003`, `.005` → `.006`). Every millisecond
+ * {@link ticksToMs} gives comes back as its own tick.
+ */
+export function ticksOfDay(us: number): number {
+  const ms = Math.floor(us / US_PER_MS);
+  const second = Math.floor(ms / 1000);
+  const ticks = Math.min(TICKS_PER_SECOND - 1, Math.round(((ms - second * 1000) * 3) / 10));
+  return second * TICKS_PER_SECOND + ticks;
+}
+
+/** A wall-clock time with no time zone: days since 1970-01-01 and microseconds since midnight. */
+export interface WallClock {
+  readonly days: number;
+  readonly us: number;
+}
+
+/**
+ * The wall-clock time of a Date: its UTC fields (`utc`) or its local
+ * fields (`local`), the same reading the decoders give a Date (D33).
+ * `undefined` for an invalid Date.
+ */
+export function wallClockOf(date: Date, timeZone: TimeZoneMode): WallClock | undefined {
+  const time = date.getTime();
+  if (Number.isNaN(time)) return undefined;
+  if (timeZone === 'utc') {
+    const days = Math.floor(time / MS_PER_DAY);
+    return { days, us: (time - days * MS_PER_DAY) * US_PER_MS };
+  }
+  const days = civilDays(date.getFullYear(), date.getMonth() + 1, date.getDate());
+  const ms =
+    ((date.getHours() * 60 + date.getMinutes()) * 60 + date.getSeconds()) * 1000 +
+    date.getMilliseconds();
+  return { days, us: ms * US_PER_MS };
+}
+
+/** `HH:MM`, then optionally `:SS` and up to six fraction digits. */
+const TIME = '(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,6}))?)?';
+/** `YYYY-MM-DD`, then optionally a space or `T` and a time: what the decoders write, and ISO 8601 with no offset. */
+const DATE_TIME = new RegExp(`^(\\d{4})-(\\d{2})-(\\d{2})(?:[ T]${TIME})?$`);
+const TIME_ONLY = new RegExp(`^${TIME}$`);
+
+/** Microseconds since midnight of parsed time fields, or `undefined` when one is out of range. */
+function timeOfDay(hours = '0', minutes = '0', seconds = '0', fraction = ''): number | undefined {
+  const h = Number(hours);
+  const m = Number(minutes);
+  const s = Number(seconds);
+  if (h > 23 || m > 59 || s > 59) return undefined;
+  return ((h * 60 + m) * 60 + s) * US_PER_SECOND + Number(fraction.padEnd(6, '0'));
+}
+
+/**
+ * The wall-clock time a string names: `YYYY-MM-DD`, optionally followed by
+ * a space or `T` and `HH:MM[:SS[.ffffff]]`, the form the decoders give
+ * (D29). `undefined` for anything else, a time zone included, or a field
+ * out of range (month 13, February 30, hour 24).
+ */
+export function parseDateTime(text: string): WallClock | undefined {
+  const match = DATE_TIME.exec(text);
+  if (match === null) return undefined;
+  const [, y = '', mo = '', d = '', ...time] = match;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  if (month < 1 || month > 12 || day < 1) return undefined;
+  const days = civilDays(year, month, day);
+  // A day past the month's end lands in the next month.
+  if (civilDate(days)[1] !== month) return undefined;
+  const us = timeOfDay(...time);
+  return us === undefined ? undefined : { days, us };
+}
+
+/** Microseconds since midnight of `HH:MM[:SS[.ffffff]]`, or `undefined`. */
+export function parseTime(text: string): number | undefined {
+  const match = TIME_ONLY.exec(text);
+  return match === null ? undefined : timeOfDay(...match.slice(1));
 }
 
 const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n));

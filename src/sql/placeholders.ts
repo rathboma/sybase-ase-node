@@ -9,15 +9,9 @@
 // text and names the parameters itself.
 
 import { AseError } from '../errors.ts';
+import { MAX_PARAMETERS } from '../protocol/tokens/paramfmt.ts';
 
-/**
- * Most parameters one request can carry: PARAMFMT and PARAMFMT2 count them
- * in two bytes. ASE 16.0 takes that many in one language command, though
- * slowly: its time grows faster than the count (LIVE, 03 §2.2). Only
- * PARAMFMT2 can describe them all: PARAMFMT's own length is two bytes too,
- * which fits some 4 000 parameters.
- */
-export const MAX_PARAMETERS = 65_535;
+export { MAX_PARAMETERS };
 
 /**
  * Values for a statement's placeholders: an array for `?` placeholders, in

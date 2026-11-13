@@ -8,6 +8,7 @@
 
 import { AseError } from '../errors.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
+import type { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
 import { isUnichar, readText, readUnicode } from './character.ts';
 import { DataType, dataTypeName, FIXED_LENGTHS, layoutOf, type TypeInfo } from './datatypes.ts';
@@ -36,7 +37,7 @@ import {
   readUInt8,
   readUIntN,
 } from './integer.ts';
-import { readBlob } from './lob.ts';
+import { readBlob, writeBlob } from './lob.ts';
 import { readMoney, readMoneyN, readShortMoney } from './money.ts';
 import { readNumeric } from './numeric.ts';
 
@@ -205,4 +206,59 @@ function noFraming(format: ValueFormat): AseError {
     'EPROTOCOL',
     `no known value layout for datatype ${dataTypeName(format.dataType)} (usertype ${format.userType})`,
   );
+}
+
+/**
+ * Writes one value of a PARAMS token as `info` describes it: the
+ * counterpart of {@link readValue}'s framing, for data already encoded
+ * (02 §3.16). `data` is `null` for NULL: a length of 0 (02 §0.3), or for a
+ * BLOB no chunks (02 §3.13). A fixed-length type has no NULL, and its data
+ * must be exactly its size; a value too long for its length prefix is
+ * refused, as the server would read the rest as tokens. TEXT, IMAGE,
+ * UNITEXT and XML values are never sent (02 §3.12: BLOB instead).
+ */
+export function writeValue(writer: ByteWriter, info: TypeInfo, data: Uint8Array | null): void {
+  const { dataType } = info;
+  switch (layoutOf(dataType)) {
+    case 'fixed': {
+      const fixed = FIXED_LENGTHS.get(dataType);
+      if (data === null || data.length !== fixed) {
+        throw new RangeError(
+          `a ${dataTypeName(dataType)} value is ${fixed} bytes, not ${data === null ? 'NULL' : data.length}`,
+        );
+      }
+      writer.bytes(data);
+      return;
+    }
+    case 'length1':
+    case 'numeric':
+    case 'bigdatetime':
+      if (data === null) {
+        writer.u8(0);
+        return;
+      }
+      if (data.length === 0 || data.length > 0xff) {
+        throw new RangeError(
+          `a ${dataTypeName(dataType)} value can't be ${data.length} bytes long`,
+        );
+      }
+      writer.u8(data.length).bytes(data);
+      return;
+    case 'length4':
+      if (data === null) {
+        writer.u32(0);
+        return;
+      }
+      if (data.length === 0) {
+        throw new RangeError(`a ${dataTypeName(dataType)} value can't be 0 bytes long`);
+      }
+      writer.u32(data.length).bytes(data);
+      return;
+    case 'blob':
+      writeBlob(writer, data);
+      return;
+    case 'textptr':
+    case undefined:
+      throw new RangeError(`the driver doesn't send ${dataTypeName(dataType)} values`);
+  }
 }

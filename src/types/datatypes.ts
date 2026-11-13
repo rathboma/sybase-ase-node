@@ -6,6 +6,7 @@
 
 import { AseError } from '../errors.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
+import type { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
 
 /** Datatype tokens (02 §2.2), including the ones ASE 16 never sends. */
@@ -223,6 +224,61 @@ export function readTypeInfo(reader: ByteReader, dataType: number, ctx: ParseCon
     case undefined:
       throw new AseError(
         'EPROTOCOL',
+        `no known type information layout for datatype ${dataTypeName(dataType)}`,
+      );
+  }
+}
+
+/**
+ * Writes the length information that follows the datatype byte in a
+ * format: the counterpart of {@link readTypeInfo}, for PARAMFMT and
+ * PARAMFMT2 (02 §2.1). `encodeText` encodes a TEXT/IMAGE table name or a
+ * BLOB class id in the session charset. A field the layout needs and
+ * `info` lacks is written as 0, and a datatype outside the master table
+ * throws: the driver never sends one.
+ */
+export function writeTypeInfo(
+  writer: ByteWriter,
+  info: TypeInfo,
+  encodeText: (text: string) => Uint8Array,
+): void {
+  const { dataType } = info;
+  switch (LAYOUTS.get(dataType)) {
+    case 'fixed':
+      return;
+    case 'length1':
+      writer.u8(info.length ?? 0);
+      return;
+    case 'numeric':
+      writer
+        .u8(info.length ?? 0)
+        .u8(info.precision ?? 0)
+        .u8(info.scale ?? 0);
+      return;
+    case 'bigdatetime':
+      writer.u8(info.length ?? 0).u8(info.scale ?? 0);
+      return;
+    case 'length4':
+      writer.u32(info.length ?? 0);
+      return;
+    case 'textptr': {
+      const table = encodeText(info.tableName ?? '');
+      writer
+        .u32(info.length ?? 0)
+        .u16(table.length)
+        .bytes(table);
+      return;
+    }
+    case 'blob': {
+      const classId = encodeText(info.classId ?? '');
+      writer
+        .u8(info.blobType ?? 0)
+        .u16(classId.length)
+        .bytes(classId);
+      return;
+    }
+    case undefined:
+      throw new RangeError(
         `no known type information layout for datatype ${dataTypeName(dataType)}`,
       );
   }
