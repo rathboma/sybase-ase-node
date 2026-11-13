@@ -13,7 +13,7 @@ import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import {
   encodeParamFormat,
-  MAX_PARAMS,
+  MAX_PARAMETERS,
   type ParamFormat,
   type ParamFormatToken,
 } from '../../../src/protocol/tokens/paramfmt.ts';
@@ -190,7 +190,7 @@ describe('encodeParamFormat and encodeParams', () => {
   it('refuses more than 65 535 parameters, and a name over 255 bytes', () => {
     const [one] = encodeAll([1], 'le');
     if (one === undefined) throw new Error('no parameter');
-    const many = Array.from({ length: MAX_PARAMS + 1 }, () => one.format);
+    const many = Array.from({ length: MAX_PARAMETERS + 1 }, () => one.format);
     expect(() => encodeParamFormat(many, 'le', encodeText, true)).toThrow(
       expect.objectContaining({ code: 'EPARAM', message: expect.stringContaining('65535') }),
     );

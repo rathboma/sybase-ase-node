@@ -63,8 +63,14 @@ function decoder(type: ParamFormatToken['type']): TokenDecoder<ParamFormatToken>
 export const decodeParamFmt: TokenDecoder<ParamFormatToken> = decoder('PARAMFMT');
 export const decodeParamFmt2: TokenDecoder<ParamFormatToken> = decoder('PARAMFMT2');
 
-/** The most parameters a format holds: its count is a `u16`. */
-export const MAX_PARAMS = 0xffff;
+/**
+ * Most parameters one request can carry: PARAMFMT and PARAMFMT2 count them
+ * in two bytes. ASE 16.0 takes that many in one language command, though
+ * slowly: its time grows faster than the count (LIVE, 03 §2.2). Only
+ * PARAMFMT2 can describe them all: PARAMFMT's own length is two bytes too,
+ * which fits some 4 000 parameters.
+ */
+export const MAX_PARAMETERS = 65_535;
 
 /**
  * The PARAMFMT token for `params`, or PARAMFMT2 when PARAMFMT's `u16`
@@ -82,10 +88,10 @@ export function encodeParamFormat(
   encodeText: (text: string) => Uint8Array,
   allowWide: boolean,
 ): Buffer {
-  if (params.length > MAX_PARAMS) {
+  if (params.length > MAX_PARAMETERS) {
     throw new AseError(
       'EPARAM',
-      `${params.length} parameters is too many: a request carries at most ${MAX_PARAMS}`,
+      `${params.length} parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
     );
   }
   const narrow = encodeFormat('PARAMFMT', params, byteOrder, encodeText);
