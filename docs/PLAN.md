@@ -11,7 +11,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | # | Milestone | Status | Issues |
 |---|---|---|---|
 | DD | Due diligence: research, spike, captures, tools, plan | ✅ done | |
-| M0 | Project foundation: toolchain, CI, test harness | 🟨 in progress | #1 (#2-#5) |
+| M0 | Project foundation: toolchain, CI, test harness | ✅ done | #1 (#2-#5) |
 | M1 | Bytes and packet framing | ✅ done | #6 (#7-#8) |
 | M2 | Token parser core and login (plaintext + encrypted password) | ✅ done | #9 (#10-#14) |
 | M3 | Language queries and core data types (public API v0) | ✅ done | #15 (#16-#19) |
@@ -68,7 +68,7 @@ milestone's checkboxes in the same commit as the work.
 
 ---
 
-## M0: Project foundation
+## M0: Project foundation ✅
 
 **Goal:** an empty-but-real TypeScript library with a test harness, CI with
 a live ASE, and helpers every later milestone uses.
