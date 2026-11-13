@@ -2,7 +2,7 @@
 // §3.16, ecosystem.md §4.3 `TypedParam`): the `sql.Int`, `sql.VarChar(20)`,
 // `sql.Decimal(10, 2)`... descriptors, and the `{ type, value }` objects
 // that give a parameter's type instead of leaving it to the driver
-// (./param-encoder.ts). M5.3 puts the descriptors on the `sql` tag.
+// (./param-encoder.ts). The `sql` tag holds the descriptors (src/sql/statement.ts).
 
 import { AseError } from '../errors.ts';
 import type { AseTypeName } from './column-metadata.ts';

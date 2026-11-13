@@ -7,11 +7,12 @@ speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
 bridge and no ODBC/FreeTDS.
 
 > **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
-> by default) and sets the session up, `conn.query(sql)` runs a batch and
-> returns its result sets, row counts and messages, and `close()` logs
-> out. A `debug` hook and diagnostics_channel tracing show what goes on.
-> Parameters, streaming and cancel come in later milestones. Nothing is
-> published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> by default) and sets the session up, `conn.query(sql, params)` runs a
+> batch with its parameters and returns its result sets, row counts and
+> messages, and `close()` logs out. A `debug` hook and diagnostics_channel
+> tracing show what goes on. Stored procedure calls, streaming and cancel
+> come in later milestones. Nothing is published yet. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -20,6 +21,29 @@ FreeTDS bindings, or ODBC. Those are awkward to install (especially in
 Electron apps like [Beekeeper Studio](https://www.beekeeperstudio.io)) and
 hard to debug. A protocol-level TypeScript driver installs anywhere Node
 runs.
+
+## Parameters
+
+Values go apart from the SQL text, so they never become SQL: `?`
+placeholders take an array, `:name` placeholders an object, and the `sql`
+tag writes both in one piece. Placeholders inside string literals, quoted
+identifiers and comments are left alone.
+
+```ts
+import { connect, sql } from 'sybase-ase-node';
+
+await conn.query('select * from users where id = ? and status = ?', [42, 'active']);
+await conn.query('update users set name = :name where id = :id', { id: 42, name: "O'Brien" });
+await conn.query(sql`select * from orders where total > ${{ type: sql.Decimal(10, 2), value: '99.95' }}`);
+```
+
+The driver picks each value's type: a number as `int` or `float`, a
+`bigint` as `bigint`, a string as `varchar` (as `univarchar` when the
+server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
+`bigdatetime`, a boolean as `bit`; strings and buffers of any size go
+whole. Give a type with `{ type, value }`, the type being one of `sql.Int`,
+`sql.VarChar(20)`, `sql.Decimal(10, 2)`... or an ASE type name. A value
+that can't be sent is an `EPARAM` error, before anything is sent.
 
 ## Values
 

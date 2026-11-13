@@ -248,7 +248,7 @@ batch, named exactly as in PARAMFMT. LIVE L4 established the rules:
 | `?` is **not** understood in language text | error 102 "Incorrect syntax near '?'" |
 | A parameter flagged `TDS_PARAM_RETURN` is not declared at all | error 137 "Must declare variable" |
 | Can be passed to a procedure, including as `output` (`exec p @b = @n output`) | works; the output comes back as PARAMFMT2/PARAMS named after the procedure's formal parameter |
-| Number of parameters | 2049 accepted in one PARAMFMT, and 65 535 (the most the 2-byte count can say) in one PARAMFMT2: INTN parameters summed by 66 statements. Slow, though: the time grows faster than the count (2 000 in 0.1 s, 40 000 in 54 s, 65 535 in about 2 minutes). With one statement per parameter, 65 535 ran out of procedure cache (error 701, the batch rejected); that limit is the batch's size, not the count |
+| Number of parameters | 2049 accepted in one PARAMFMT, and 65 535 (the most the 2-byte count can say) in one PARAMFMT2: INTN parameters summed by 66 statements. Slow, though: the time grows faster than the count (2 000 in 0.1 s, 40 000 in 54 s, 65 535 in about 2 minutes). With one statement per parameter, 65 535 ran out of procedure cache (error 701, the batch rejected); that limit is the batch's size, not the count. One expression of many terms runs out of stack ("used too much stack space"): 1 000 `@pN` summed in one `select` fail on 15.7 and work on 16.0, which fails at 5 000; 100 to a statement, 5 000 work on both (M5.3) |
 | Both PARAMFMT and PARAMFMT2 are accepted from the client | works |
 | The declared length doesn't bound a parameter | a VARCHAR declared `maxlen 3` carrying 6 bytes arrived whole, and the variable has its value's length whatever was declared (02 §3.9) |
 | A NULL parameter keeps its type | a VARCHAR NULL can't go into a numeric column (error 257); the driver sends an untyped NULL as VARBINARY (02 §3.16) |
@@ -1053,7 +1053,7 @@ back-pressure by pausing socket reads, and do not expect real-time `print` outpu
 | V6 | Behaviour of `TDS_DYNAMIC_SUPPRESS_FMT` with `TDS_RES_SUPPRESS_FMT` (62) and `TDS_DYNAMIC_SUPPRESS_PARAMFMT` (104) | prepare, execute twice with the bits set, check whether ROWFMT2 is omitted / PARAMFMT may be omitted (jConnect does the latter) |
 | V7 | Attention while the client is still *sending* a large request (multi-packet LANGUAGE) | send half of a 100 KB request, then ATTN with EOM; FS p.22 says the server reads to EOM first |
 | V8 | Statement-cache interaction: are parameterized language batches with different literal types cached separately? | `sp_configure 'statement cache size'`, run the same parameterized text twice, check `sp_monitorconfig 'statement cache size'` / `monCachedStatement` |
-| V9 | Whether `PARAMFMT` (narrow) from the client is enough for long strings (>255) or PARAMFMT2 is required | send a LONGCHAR parameter > 64 KB with both forms |
+| V9 | ~~Whether `PARAMFMT` (narrow) from the client is enough for long strings (>255) or PARAMFMT2 is required~~ | **Answered (LIVE, M5.3, 16.0 and 15.7):** PARAMFMT is enough. A LONGCHAR or LONGBINARY parameter is cut to 16 384 bytes under either format (70 000 bytes sent in each), so values past that go as BLOB, which PARAMFMT describes too (02 §3.9, §3.13) |
 | V10 | Exact meaning of `0x10` (UPDATABLE) on ordinary ROWFMT2 columns | compare with a read-only view and an updatable cursor |
 
 ---
