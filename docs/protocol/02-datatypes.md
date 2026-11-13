@@ -405,7 +405,8 @@ Parameters:
   - VARCHAR holds ≤255 bytes.
   - LONGCHAR is accepted, but values are **truncated to 16 384 bytes** with no error. LIVE: `datalength(@p)` was 16384 for a 100 000-byte parameter, both when selected and when inserted into a text column.
   - Use BLOB BlobType 3 for longer strings (§3.13). **VERIFY LIVE** whether the 16 KiB cap depends on page size (on a 16 KiB-page server: `select datalength(@p)` with a 20 000-byte LONGCHAR parameter).
-  - jConnect switches at exactly that size (LIVE capture): VARCHAR (maxlen 255) up to 255 bytes, LONGCHAR (maxlen 2³¹-1) up to 16 384, BLOB 3 from 16 385; the same for binaries (VARBINARY, LONGBINARY, BLOB 4) and `setNString` (LONGBINARY usertype 35, maxlen 2³¹-1). The driver does the same (D37).
+  - The 16 384 bytes are counted **in the server's charset, after conversion** (LIVE, M5.2): from an iso_1 session to the utf8 15.7 server, `'é' × 10000` (10 000 bytes sent) arrived as 16 384 bytes, 8 192 characters; from a utf8 session to the iso_1 16.0 server, `'é' × 10000` (20 000 bytes sent) arrived whole. A VARCHAR that converts to more than 255 bytes isn't cut.
+  - jConnect switches at exactly that size (LIVE capture): VARCHAR (maxlen 255) up to 255 bytes, LONGCHAR (maxlen 2³¹-1) up to 16 384, BLOB 3 from 16 385; the same for binaries (VARBINARY, LONGBINARY, BLOB 4) and `setNString` (LONGBINARY usertype 35, maxlen 2³¹-1). Its session charset is the server's, so it never meets the two facts above or BLOB 3's (§3.13). The driver counts the server's bytes (D37).
 - **The declared maxlen** doesn't bound a language parameter: a VARCHAR parameter declared `maxlen 3` with 6 bytes of data arrived whole, and the batch variable has the value's length whatever was declared (`select @p1 = @p1 + 'xyz'` leaves `'abc'` unchanged under maxlen 3, 255 or 2³¹-1; LIVE). It does bound an **RPC output** parameter: a `varchar(5)` output parameter got `'xxxxx'` from a procedure that set 60 characters (LIVE).
 - **A CHAR (0x2F) parameter** with a shorter value is not padded by the server (LIVE: echo `CHAR maxlen 2`).
 
@@ -518,6 +519,8 @@ Chunk termination: the spec says a final DataLen with the high bit clear **may**
 
 **So always emit `0x80000000|n` + data for every chunk, then a `00000000` terminator.** jConnect does exactly this (LIVE capture: 1 KiB chunks for strings, 2 KiB for binaries, then the terminator), as does AdoNetCore (`AdoNetCore/Internal/StreamWriteExtensions.cs:125-137`). Chunk sizes are free (LIVE: 5, 40 000, 30 000 and 100 000 bytes all worked); 32 KiB or the packet payload size are both fine. For BlobType 5, keep chunks an even number of bytes so no UTF-16 code unit is split (not tested whether the server requires this).
 
+**BlobType 3 is not converted** (LIVE, M5.2): the server takes its data as it is, in **its own charset**, whatever the session's. From a utf8 session to the iso_1 server, `'café'` as UTF-8 bytes was stored as `cafÃ©`; from an iso_1 session to the utf8 15.7 server, it was stored as the byte `e9`, which isn't UTF-8. So BlobType 3 data must be encoded in the server's charset, and text the client can't put in it goes as BlobType 5 (UTF-16), which the server converts, or refuses with 2402 where it's stored (LIVE: a unitext parameter `'a中'` into a text column on the iso_1 server).
+
 NULL and empty:
 
 - A BLOB with **no data chunks** (just the terminator) arrives as **NULL** (LIVE: `datalength` NULL, and NULL after insert into a text column). There is no way to send an empty LOB, which matches ASE's no-empty-string semantics.
@@ -562,7 +565,7 @@ With no type given:
 
 | JS value | TDS sent | Notes |
 |---|---|---|
-| `null`/`undefined` | `VARBINARY maxlen 255`, data len 0, status `0x20` | VARBINARY NULL converts implicitly into every column type but text (error 206) and is jConnect's `setNull(VARBINARY)`. A VARCHAR NULL can't go into an int, numeric, float, money or bit column, or be compared with one (error 257, LIVE); an INTN NULL can't go into a varchar or datetime one. `isnull(@p1, 'x')` is then varbinary: give a type for such uses |
+| `null`/`undefined` | `VARBINARY maxlen 255`, data len 0, status `0x20` | VARBINARY NULL converts implicitly into every column type but text (error 206 on 16.0; 15.7 takes it) and is jConnect's `setNull(VARBINARY)`. A VARCHAR NULL can't go into an int, numeric, float, money or bit column, or be compared with one (error 257, LIVE); an INTN NULL can't go into a varchar or datetime one. `isnull(@p1, 'x')` is then varbinary: give a type for such uses |
 | `boolean` | `BIT` | A typed NULL bit is `INTN(1)` len 0 |
 | `number`, integer in int32 range | `INTN(4)` | |
 | `number`, other safe integer | `INTN(8)` | Needs request bit 51 |
@@ -570,8 +573,8 @@ With no type given:
 | `bigint` in int64 | `INTN(8)` | |
 | `bigint` in uint64 | `UINTN(8)` | |
 | `bigint`, larger | `NUMN(p,0)` (p ≤ 38) | Else `EPARAM` |
-| `string`, held by the session charset and the server's (§5.3) | `VARCHAR maxlen 255` ≤255 bytes / `LONGCHAR maxlen 2³¹-1` ≤16 384 / `BLOB 3` beyond | In the **session** charset. `''` is sent as `' '`, what ASE stores (§3.9) |
-| `string`, not held by one of them | `LONGBINARY ut 35 maxlen 2³¹-1` ≤16 384 bytes / `BLOB 5 ser 0` beyond | UTF-16 in session byte order |
+| `string`, held by the session charset and the server's (§5.3) | `VARCHAR maxlen 255` ≤255 bytes / `LONGCHAR maxlen 2³¹-1` ≤16 384 bytes **in the server's charset** / `BLOB 3` beyond | VARCHAR and LONGCHAR in the **session** charset, BLOB 3 in the **server's** (§3.9, §3.13). `''` is sent as `' '`, what ASE stores (§3.9). With the server's charset unknown, only ASCII counts as held |
+| `string`, not held by one of them, or with a U+0000 the server would convert | `LONGBINARY ut 35 maxlen 2³¹-1` ≤16 384 bytes / `BLOB 5 ser 0` beyond | UTF-16 in session byte order. The server cuts a string at U+0000 when it converts its charset (§5.2) |
 | `Uint8Array`/`Buffer` | `VARBINARY maxlen 255` ≤255 / `LONGBINARY ut 0 maxlen 2³¹-1` ≤16 384 / `BLOB 4` | An empty one is sent as `0x00`, what ASE stores (§3.10) |
 | `Date` | `BIGDATETIMEN` (`08 06`) | As jConnect sends a `Timestamp`. Its wall-clock time by `types.timeZone` (UTC fields by default, §4). Exact to the ms; ASE rounds it into a datetime column as in §3.6 |
 | anything else | `EPARAM` | |
@@ -584,21 +587,21 @@ With a type given, `{ type, value }` with `type` an `sql.*` descriptor or an ASE
 | unsigned smallint/int/bigint | `UINTN(2/4/8)` | the same |
 | real, float | `FLTN(4/8)` | number, bigint, numeric string; finite |
 | bit | `BIT`, NULL as `INTN(1)` | boolean, 0, 1 |
-| numeric(p,s), decimal(p,s) | `NUMN`/`DECN`, precision-based length (§3.8) | number (the decimal it prints as), bigint, decimal string (exponent allowed); rounded half away from zero to a declared scale; p and s from the value when not declared |
+| numeric(p,s), decimal(p,s) | `NUMN`/`DECN`, precision-based length (§3.8) | number (the decimal it prints as), bigint, decimal string (exponent allowed); rounded half away from zero to a declared scale; numeric(p) is numeric(p, 0), as in SQL; p and s from the value when neither is declared |
 | money, smallmoney | `MONEYN(8/4)` | the same, rounded to 4 places as ASE rounds (§3.5); range-checked |
 | datetime, smalldatetime | `DATETIMN(8/4)` | Date or `YYYY-MM-DD[ HH:MM[:SS[.ffffff]]]` (also with `T`; no zone); rounded as ASE rounds (§3.6); range-checked (1753-01-01, 1900-01-01-2079-06-06) |
 | date, time | `DATEN`, `TIMEN` | the date, or the time of day, of a Date or string |
 | bigdatetime, bigtime | `BIGDATETIMEN`, `BIGTIMEN` (`08 06`) | the same, to the µs |
-| char(n), varchar(n) | `CHAR`/`VARCHAR` ≤255 bytes / `LONGCHAR` ≤16 384 / `BLOB 3` | string, in the session charset (`ECHARSET` if it can't hold it) |
+| char(n), varchar(n) | `CHAR`/`VARCHAR` ≤255 bytes / `LONGCHAR` ≤16 384 in the server's charset / `BLOB 3` in the server's charset | string, in the session charset (`ECHARSET` if it can't hold it). Past LONGCHAR, one the server's charset can't hold, or that can't be measured in it (unknown, and more than 4 096 code units), goes as `BLOB 5`. `EPARAM` for a U+0000 the conversion would cut |
 | unichar(n), univarchar(n) | `LONGBINARY ut 34/35` ≤16 384 bytes / `BLOB 5` | string, as UTF-16 |
 | binary(n), varbinary(n) | `BINARY`/`VARBINARY` / `LONGBINARY` / `BLOB 4` | Uint8Array |
-| text, unitext, image | `BLOB 3/5/4` whatever the size | as above. TEXT/IMAGE/UNITEXT tokens are never sent (§3.12) |
+| text, unitext, image | `BLOB 3/5/4` whatever the size | as above; text in the server's charset, or `BLOB 5` when the driver can't put it in it. TEXT/IMAGE/UNITEXT tokens are never sent (§3.12) |
 
-`n` declares the length (bytes; characters for unichar/univarchar): a floor, not a limit. A longer value is sent whole, which ASE takes (§3.9); the length makes room in an RPC output parameter, which it bounds. A typed NULL is the type's token with length 0 (no chunks for a BLOB) and status `0x20` (`TDS_PARAM_NULLALLOWED`, as jConnect sets it). A value its type can't hold is `EPARAM`, before anything is sent.
+A type is an `sql.*` descriptor, an ASE type name in any case, or a type object such as a column's metadata, whose length, precision and scale count only where its type takes them. `n` declares the length (bytes; characters for unichar/univarchar): a floor, not a limit. A longer value is sent whole, which ASE takes (§3.9); the length makes room in an RPC output parameter, which it bounds. A typed NULL is the type's token with length 0 (no chunks for a BLOB) and status `0x20` (`TDS_PARAM_NULLALLOWED`, as jConnect sets it). A value its type can't hold is `EPARAM`, before anything is sent.
 
 The format: PARAMFMT, as jConnect and jTDS send, or PARAMFMT2 when PARAMFMT's `u16` length can't hold the format (some 4 000 parameters; LIVE, 5 000 parameters in a PARAMFMT2). Locale always empty, usertype 0 but for unichar (34) and univarchar (35).
 
-**Index use** (LIVE, `set showplan on`, 2 000 rows with an index on each column): a **univarchar parameter compared with a varchar column scans the table**; a bigdatetime parameter with a datetime column, INTN(8), FLTN(8) and NUMN parameters with int and numeric columns all use the index. So strings go as UTF-16 only when the server's charset can't hold them, and that test (`serverHolds`) should know the server charset rather than guess "non-ASCII".
+**Index use** (LIVE, `set showplan on`, 2 000 rows with an index on each column): a **univarchar parameter compared with a varchar column scans the table**; a bigdatetime parameter with a datetime column, INTN(8), FLTN(8) and NUMN parameters with int and numeric columns all use the index. So strings go as UTF-16 only when the server's charset can't hold them, and the driver should know the server charset rather than guess "non-ASCII".
 
 ---
 
@@ -690,6 +693,7 @@ Expose the raw metadata on every column: TDS token, usertype, maxlen, precision,
 - **Unicode conversions:** with `enable unicode conversions = 1` (the ASE 16 default, LIVE), ASE uses Unilib and converts between the server charset and any client charset it knows. This includes charsets missing from `syscharsets`: `utf8`, `sjis`, `eucjis`, `cp932`, `gb18030`, `cp936`, `big5`, `koi8`, `cp1251`, `cp1252`, `iso15`, `iso88592` and `tis620` were all accepted by the iso_1 server (LIVE), and on both test servers every name in the `$SYBASE/charsets` list of §5.4 but `ascii_8` (2401) and `unicode` (2409), plus `ascii_7` (LIVE, M4.3), as long as the Unilib cache had room (§5.1; `euccns` was only tried on 15.7 with a full cache).
 - **Expansion:** `@@client_csexpansion` was 2 for every multi-byte client charset and 1 for single-byte ones. With expansion > 1, char/varchar **columns** switch to LONGCHAR (text stays TEXT), and `maxlen` is multiplied by the expansion (varchar(10) → LONGCHAR 20; varchar(300) → 600; LIVE). **Do not use maxlen as a character limit.**
 - **Lossy server → client conversion:** characters the client charset lacks become `?`, with a warning EED **2403** "Some character(s) could not be converted into client's character set" (LIVE: é¤ÿ to `sjis` gave `??????`; to `iso15`, `¤` became `?`). This is a warning, and the row still arrives.
+- **U+0000 ends a converted string** (LIVE, M5.2, 16.0 and 15.7): `'a\0b'` sent as VARCHAR or LONGCHAR arrives as `'a'` when the server converts it (utf8 session on the iso_1 server, iso_1 session on the utf8 one), and whole when it doesn't (the session charset is the server's). As UTF-16 or BlobType 3 it arrives whole, but a univarchar converted to varchar in SQL, or the reverse, is cut too. No message either way.
 - **Lossy client → server conversion:** a character parameter or SQL text the server charset cannot hold is an **error**: EED **2402** "Error converting characters into server's character set", and the batch is aborted (LIVE: `'a中'` sent as VARCHAR or LONGCHAR from a utf8 session to the iso_1 server). Invalid byte sequences, such as Latin-1 bytes in a utf8 session, give the same 2402.
 
 ### 5.3 Getting full Unicode through a non-Unicode server
@@ -767,7 +771,7 @@ Facts behind it:
 1. **Request `utf8` at login by default.** Every ASE 16 with unicode conversions enabled supports it from any server charset (LIVE). The driver then needs only `Buffer` UTF-8 and UTF-16 code, with no runtime dependency. The `charset` option asks for another.
 2. **Track ENVCHANGE type 3.** If the new value is empty, decode with the server charset (the old value). After `set char_convert`, ask `@@client_csname` (item 7, D26).
 3. **If the effective charset is not utf8** (old server, conversions disabled, a full Unilib cache, or `charset: 'cp850'`): convert a single-byte charset with ASE's own table, built in; a multi-byte one with iconv-lite's codec through the explicit name table, refusing what ASE's charset lacks (§5.4), loaded synchronously the first time a charset needs it, as an **optional peer dependency**. The user's `codec` hook is asked before either. No codec is `ECHARSET`, naming the package or the option; for the requested charset that happens before anything is sent. Nothing is guessed.
-4. **Parameters (M5):** encode strings in the session charset. Decide per value whether the **server** charset can represent it; if not, send UTF-16 (§5.3). The encoder takes that test as a function; `serverHolds(charset, text)` (`src/types/param-encoder.ts`) is the one described here, and M5.3 gives it the server charset. Learn the server charset once per connection with the catalog query in §5.1 (or the login ENVCHANGE's old value), run lazily on the first non-ASCII parameter. A server charset the driver has no codec for (multi-byte without iconv-lite) must mean "send non-ASCII as UTF-16", not a failure: the session itself may be utf8 and need none. Only a codec that follows ASE's table answers "can the server hold it"; the built-in tables do, and iconv-lite's multi-byte codecs only as far as §5.4 checked them.
+4. **Parameters (M5):** encode strings in the session charset. Decide per value whether the **server** charset can represent it; if not, send UTF-16 (§5.3). The encoder takes the server's charset (`ParamContext.serverCharset`, `src/types/param-encoder.ts`), `undefined` for one it has no codec for, and also needs it for LONGCHAR's cap and BlobType 3's bytes (§3.9, §3.13). M5.3 gives it. Learn the server charset once per connection with the catalog query in §5.1 (or the login ENVCHANGE's old value), run lazily on the first non-ASCII parameter. A server charset the driver has no codec for (multi-byte without iconv-lite) must mean "send non-ASCII as UTF-16", not a failure: the session itself may be utf8 and need none. Only a codec that follows ASE's table answers "can the server hold it"; the built-in tables do, and iconv-lite's multi-byte codecs only as far as §5.4 checked them.
 5. **Keep binary-safe paths raw:** never decode BINARY/VARBINARY/LONGBINARY (non-34/35)/IMAGE/timestamp, and never re-encode SQL text that is already a Buffer.
 6. **Warnings:** surface EED 2403 (lossy output) as a warning message and EED 2402 as an error.
 7. **Re-sync on `set char_convert`** (§5.1 item 4): read `@@client_csname` after it.

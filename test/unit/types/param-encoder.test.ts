@@ -13,8 +13,10 @@ import { builtInCharset, type Charset } from '../../../src/charset/index.ts';
 import { AseError } from '../../../src/errors.ts';
 import { type ByteOrder, ByteReader } from '../../../src/protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../../../src/protocol/bytes/byte-writer.ts';
-import { ParamStatus } from '../../../src/protocol/tokens/paramfmt.ts';
+import { type ParamFormat, ParamStatus } from '../../../src/protocol/tokens/paramfmt.ts';
+import type { ColumnFormat } from '../../../src/protocol/tokens/rowfmt.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
+import { type ColumnMetadata, columnMetadata } from '../../../src/types/column-metadata.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import { BLOB_CHUNK } from '../../../src/types/lob.ts';
 import {
@@ -23,7 +25,6 @@ import {
   encodeParams,
   LONG_PARAM_MAX,
   type ParamContext,
-  serverHolds,
 } from '../../../src/types/param-encoder.ts';
 import { sqlTypes as sql } from '../../../src/types/param-types.ts';
 import { readValue, type Value } from '../../../src/types/values.ts';
@@ -39,11 +40,10 @@ function charset(name: string): Charset {
 
 /** A utf8 session on an iso_1 server, as the test server runs. */
 function context(order: ByteOrder = 'le', options: Partial<ParamContext> = {}): ParamContext {
-  const server = charset('iso_1');
   return {
     byteOrder: order,
     charset: charset('utf8'),
-    serverHolds: (text) => serverHolds(server, text),
+    serverCharset: charset('iso_1'),
     timeZone: 'utc',
     ...options,
   };
@@ -750,22 +750,26 @@ describe.each([
 describe('inference', () => {
   it('sends a string the session charset lacks as UTF-16, whatever the server holds', () => {
     // An iso_1 session (the server refused utf8, say): no 中 to send.
-    const param = encode('中', 'le', { charset: charset('iso_1'), serverHolds: () => true });
+    // An iso_1 session on a utf8 server (charset: 'iso_1'): no 中 to send.
+    const param = encode('中', 'le', { charset: charset('iso_1'), serverCharset: charset('utf8') });
     expect(param.format).toMatchObject({ dataType: DataType.LONGBINARY, userType: 35 });
     expect(decodeBack(param, 'le')).toBe('中');
   });
 
   it('sends a string as VARCHAR in the session charset when the server holds it', () => {
-    const param = encode('é', 'le', { charset: charset('cp850'), serverHolds: () => true });
+    const param = encode('é', 'le', { charset: charset('cp850') });
     expect(param.format).toMatchObject({ dataType: DataType.VARCHAR });
     expect(param.data).toEqual(Buffer.from([1, 0x82]));
   });
 
-  it('asks serverHolds about the string as written', () => {
-    const asked: string[] = [];
-    encode('', 'le', { serverHolds: (text) => asked.push(text) > 0 });
-    encode('x', 'le', { serverHolds: (text) => asked.push(text) > 0 });
-    expect(asked).toEqual(['', 'x']);
+  it('sends a string the server charset lacks as UTF-16, ASCII only when it is unknown', () => {
+    const unknown = { serverCharset: undefined };
+    expect(encode('€').format).toMatchObject({ dataType: DataType.LONGBINARY, userType: 35 });
+    expect(encode('é', 'le', unknown).format).toMatchObject({ userType: 35 });
+    expect(encode('abc ~', 'le', unknown).format).toMatchObject({ dataType: DataType.VARCHAR });
+    expect(encode('中😀', 'le', { serverCharset: charset('utf8') }).format.dataType).toBe(
+      DataType.VARCHAR,
+    );
   });
 
   it('sends a Date by its local fields under timeZone local', () => {
@@ -880,6 +884,18 @@ describe('rounding, as ASE rounds (LIVE)', () => {
     expect(read({ type: sql.Numeric(3, 0), value: -2.5 })).toBe('-3');
     expect(read({ type: sql.Numeric(3, 1), value: '-0.04' })).toBe('0.0');
     expect(read({ type: sql.Decimal(10, 2), value: 0.1 + 0.2 })).toBe('0.30');
+  });
+
+  it('numeric(p) is numeric(p, 0), as in SQL', () => {
+    expect(read({ type: sql.Numeric(10), value: 1.5 })).toBe('2');
+    expect(read({ type: 'numeric', precision: 5, value: '0.000001' })).toBe('0');
+    const param = encode({ type: sql.Decimal(5), value: '12.5' });
+    expect(param.format).toMatchObject({ precision: 5, scale: 0 });
+  });
+
+  it('a float takes any exponent', () => {
+    expect(read({ type: sql.Float, value: '1e-400' })).toBe(0);
+    expect(read({ type: sql.Float, value: '-2.5E3' })).toBe(-2500);
   });
 
   it('numbers become the decimal they print as, exponent or not', () => {
@@ -1018,20 +1034,141 @@ describe('encodeParams', () => {
   });
 });
 
-describe('serverHolds', () => {
-  it('utf8 holds everything', () => {
-    expect(serverHolds(charset('utf8'), '中😀')).toBe(true);
+describe('char data and the server charset (LIVE)', () => {
+  const utf8OnIso1 = context('le');
+  const iso1OnUtf8 = context('le', { charset: charset('iso_1'), serverCharset: charset('utf8') });
+  const sameCharset = context('le', { charset: charset('iso_1') });
+  const unknownServer = context('le', { serverCharset: undefined });
+  const latin1 = (text: string) => Buffer.from(text, 'latin1');
+  /** A BLOB value's data, chunks joined. */
+  const blobBytes = (param: EncodedParam): Buffer => {
+    const reader = new ByteReader('le');
+    reader.push(param.data);
+    reader.skip(3);
+    const parts: Buffer[] = [];
+    for (let header = reader.u32(); header !== 0; header = reader.u32()) {
+      parts.push(reader.bytes(header & 0x7fff_ffff));
+    }
+    return Buffer.concat(parts);
+  };
+
+  it('counts LONGCHAR’s 16 384 bytes in the server charset, where the server cuts it', () => {
+    // 20 000 bytes of UTF-8, 10 000 of iso_1: it fits.
+    const fits = encodeParam('@p1', 'é'.repeat(10_000), utf8OnIso1);
+    expect(fits.format).toMatchObject({ dataType: DataType.LONGCHAR });
+    expect(decodeBack(fits, 'le')).toBe('é'.repeat(10_000));
+    // 10 000 bytes of iso_1, 20 000 of UTF-8: it doesn't (LIVE: cut to 8 192 characters).
+    const long = encodeParam('@p1', 'é'.repeat(10_000), iso1OnUtf8);
+    expect(long.format).toMatchObject({ dataType: DataType.BLOB, blobType: 3 });
+    expect(blobBytes(long)).toEqual(Buffer.from('é'.repeat(10_000), 'utf8'));
   });
 
-  it('a charset with a codec holds what it encodes', () => {
-    expect(serverHolds(charset('iso_1'), 'café ÿ')).toBe(true);
-    expect(serverHolds(charset('iso_1'), '€')).toBe(false);
-    expect(serverHolds(charset('cp1252'), '€')).toBe(true);
+  it('sends BLOB 3 data in the server charset, which the server doesn’t convert', () => {
+    const inferred = encodeParam('@p1', 'é'.repeat(20_000), utf8OnIso1);
+    expect(inferred.format).toMatchObject({ dataType: DataType.BLOB, blobType: 3 });
+    expect(blobBytes(inferred)).toEqual(latin1('é'.repeat(20_000)));
+    const text = encodeParam('@p1', { type: sql.Text, value: 'café' }, utf8OnIso1);
+    expect(text.format).toMatchObject({ blobType: 3 });
+    expect(blobBytes(text)).toEqual(latin1('café'));
+    const typed = encodeParam('@p1', { type: sql.VarChar, value: 'é'.repeat(20_000) }, utf8OnIso1);
+    expect(blobBytes(typed)).toEqual(latin1('é'.repeat(20_000)));
   });
 
-  it('an unknown charset holds only ASCII', () => {
-    expect(serverHolds(undefined, 'abc ~')).toBe(true);
-    expect(serverHolds(undefined, 'é')).toBe(false);
+  it('sends text the driver can’t put in the server charset as UTF-16, which the server converts', () => {
+    const lacks = encodeParam('@p1', { type: sql.Text, value: 'a中' }, utf8OnIso1);
+    expect(lacks.format).toMatchObject({ blobType: 5 });
+    expect(decodeBack(lacks, 'le')).toBe('a中');
+    const unknown = encodeParam('@p1', { type: sql.Text, value: 'é' }, unknownServer);
+    expect(unknown.format).toMatchObject({ blobType: 5 });
+    const ascii = encodeParam('@p1', { type: sql.Text, value: 'abc' }, unknownServer);
+    expect(blobBytes(ascii)).toEqual(Buffer.from('abc'));
+    // A long varchar the server can't hold, or can't be measured for, too.
+    const typed = (value: string, ctx: ParamContext) =>
+      encodeParam('@p1', { type: sql.VarChar, value }, ctx).format;
+    expect(typed('中'.repeat(100), utf8OnIso1)).toMatchObject({ dataType: DataType.LONGCHAR });
+    expect(typed('中'.repeat(10_000), utf8OnIso1)).toMatchObject({ blobType: 5 });
+    expect(typed('é'.repeat(4096), unknownServer)).toMatchObject({ dataType: DataType.LONGCHAR });
+    expect(typed('é'.repeat(4097), unknownServer)).toMatchObject({ blobType: 5 });
+  });
+
+  it('keeps a U+0000 from the conversion that would cut the string there', () => {
+    expect(encodeParam('@p1', 'a\0b', utf8OnIso1).format).toMatchObject({ userType: 35 });
+    expect(decodeBack(encodeParam('@p1', 'a\0b', utf8OnIso1), 'le')).toBe('a\0b');
+    expect(encodeParam('@p1', 'a\0b', sameCharset).format.dataType).toBe(DataType.VARCHAR);
+    expect(() => encodeParam('@p1', { type: sql.VarChar, value: 'a\0b' }, utf8OnIso1)).toThrow(
+      expect.objectContaining({ code: 'EPARAM', message: expect.stringContaining('U+0000') }),
+    );
+    expect(
+      encodeParam('@p1', { type: sql.VarChar, value: 'a\0b' }, sameCharset).format.dataType,
+    ).toBe(DataType.VARCHAR);
+    expect(blobBytes(encodeParam('@p1', { type: sql.Text, value: 'a\0b' }, utf8OnIso1))).toEqual(
+      Buffer.from('a\0b'),
+    );
+  });
+});
+
+describe('types given as objects', () => {
+  /** A column's metadata, as a result set gives it. */
+  const column = (format: Partial<ColumnFormat> & { dataType: number; userType: number }) =>
+    columnMetadata({ label: 'c', status: 0x20, locale: '', ...format }, 0);
+
+  it('take a column’s metadata, its length, precision and scale where they apply', () => {
+    const cases: [ColumnMetadata, unknown, Partial<ParamFormat>][] = [
+      [
+        column({ dataType: DataType.INTN, length: 4, userType: 7 }),
+        5,
+        { dataType: DataType.INTN, length: 4 },
+      ],
+      [
+        column({ dataType: DataType.NUMN, length: 6, precision: 10, scale: 2, userType: 10 }),
+        '1.235',
+        { dataType: DataType.NUMN, length: 6, precision: 10, scale: 2 },
+      ],
+      [
+        column({ dataType: DataType.DATETIMN, length: 8, userType: 12 }),
+        '2026-01-01',
+        { dataType: DataType.DATETIMN },
+      ],
+      [
+        column({ dataType: DataType.BIGDATETIMEN, length: 8, scale: 6, userType: 48 }),
+        '2026-01-01',
+        { dataType: DataType.BIGDATETIMEN, scale: 6 },
+      ],
+      [
+        column({ dataType: DataType.TEXT, length: 32768, tableName: 't', userType: 19 }),
+        'x',
+        { dataType: DataType.BLOB, blobType: 3 },
+      ],
+      [
+        column({ dataType: DataType.LONGCHAR, length: 20, userType: 2 }),
+        'x',
+        { dataType: DataType.VARCHAR, length: 20 },
+      ],
+      [
+        column({ dataType: DataType.LONGBINARY, length: 20, userType: 35 }),
+        'x',
+        { dataType: DataType.LONGBINARY, userType: 35 },
+      ],
+      [column({ dataType: DataType.BIT, userType: 16 }), true, { dataType: DataType.BIT }],
+    ];
+    for (const [type, value, format] of cases) {
+      expect(encode({ type, value }).format, type.type).toMatchObject(format);
+    }
+    expect(decodeBack(encode({ type: cases[1]?.[0], value: '1.235' }), 'le')).toBe('1.24');
+  });
+
+  it('still check the parameter’s own fields, and its keys', () => {
+    expect(() => encode({ type: 'int', length: 4, value: 1 })).toThrow('int takes no length');
+    expect(() => encode({ type: 'varchar', lenght: 4, value: 'a' })).toThrow(
+      'a typed parameter has no lenght',
+    );
+  });
+
+  it('take type names in any case', () => {
+    expect(encode({ type: 'INT', value: 1 }).format.dataType).toBe(DataType.INTN);
+    expect(encode({ type: { type: 'Unsigned Int' }, value: 1 }).format.dataType).toBe(
+      DataType.UINTN,
+    );
   });
 });
 

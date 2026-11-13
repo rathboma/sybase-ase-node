@@ -230,9 +230,12 @@ or an ASE type name (`src/types/param-types.ts`), becomes a PARAMFMT entry
 and its PARAMS bytes, checked before anything is sent (`EPARAM`). Without a
 type the value decides: numbers as INTN or FLTN, bigints as INTN, UINTN or
 NUMN, strings and buffers by their size as VARCHAR/VARBINARY, then
-LONGCHAR/LONGBINARY up to 16 KiB, then BLOB, a string the server's charset
-can't hold as UTF-16, a `Date` as BIGDATETIMEN, and NULL as VARBINARY,
-the type that converts into the most others. The token encoders
+LONGCHAR/LONGBINARY up to 16 KiB (counted in the server's charset), then
+BLOB (in the server's charset, which the server doesn't convert), a
+string the server's charset can't hold as UTF-16, a `Date` as
+BIGDATETIMEN, and NULL as VARBINARY, the type that converts into the most
+others. So the encoder knows the server's charset as well as the
+session's. The token encoders
 (`encodeParamFormat`, `encodeParams` in `src/protocol/tokens/`) frame them,
 PARAMFMT2 only when PARAMFMT's length can't hold the format.
 

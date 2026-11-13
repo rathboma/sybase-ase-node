@@ -43,6 +43,12 @@ export interface Decimal {
  */
 const DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
 
+/** Whether `text` is a decimal literal, whatever its exponent (a float takes `1e-400`, as 0). */
+export function isDecimalLiteral(text: string): boolean {
+  const match = DECIMAL.exec(text);
+  return match !== null && (match[2] !== '' || (match[3] ?? '') !== '');
+}
+
 /**
  * The most digits a decimal may shift by its exponent: far beyond ASE's 38
  * digits, so nothing that could fit is refused, and nothing absurd

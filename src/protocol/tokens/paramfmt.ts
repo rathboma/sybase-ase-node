@@ -80,7 +80,7 @@ export function encodeParamFormat(
   params: readonly ParamFormat[],
   byteOrder: ByteOrder,
   encodeText: (text: string) => Uint8Array,
-  allowWide = true,
+  allowWide: boolean,
 ): Buffer {
   if (params.length > MAX_PARAMS) {
     throw new AseError(

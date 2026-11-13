@@ -107,7 +107,8 @@ export interface SqlType {
   /**
    * numeric and decimal: the digits after the point, up to the precision.
    * A value with more is rounded half away from zero, as ASE rounds a
-   * string it converts. Without it, the value's own.
+   * string it converts. Without it, 0 when a precision is given
+   * (`numeric(10)` is `numeric(10, 0)`, as in SQL), else the value's own.
    */
   readonly scale?: number;
 }
@@ -121,7 +122,8 @@ export type SqlTypeFactory = (...args: never[]) => SqlType;
  * ```ts
  * { type: sql.Decimal(10, 2), value: '19.99' }
  * { type: 'decimal', precision: 10, scale: 2, value: '19.99' }
- * { type: column.type, value: edited }        // a GUI writing back a cell
+ * { type: column, value: edited }             // a GUI writing back a cell
+ * { type: column.type, value: edited }
  * ```
  *
  * `length`, `precision` and `scale` here override the type's. `value`
@@ -157,33 +159,94 @@ export function isTypedParam(value: unknown): value is TypedParam {
   return plain && Object.hasOwn(value, 'type');
 }
 
+/** What a typed parameter may say. Anything else is a mistake (`lenght`), refused. */
+const PARAM_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'value',
+  'length',
+  'precision',
+  'scale',
+  'output',
+]);
+
 /**
- * The type a {@link TypedParam} asks for, its overrides applied. Throws
- * `EPARAM` for a type that isn't one, a length on a type that takes none,
- * and a length, precision or scale out of range.
+ * The type a {@link TypedParam} asks for, its overrides applied. A type
+ * name is ASE's, whatever its case. A type object's length, precision and
+ * scale count only where its type takes them and they're in range: a
+ * column's metadata has a length for every type (its bytes on the wire).
+ * The parameter's own must fit its type. Throws `EPARAM` for a type that
+ * isn't one, a key a typed parameter doesn't have, and a length,
+ * precision or scale of the parameter's that doesn't fit.
  */
 export function resolveType(param: TypedParam): ResolvedType {
+  for (const key of Object.keys(param)) {
+    if (!PARAM_KEYS.has(key)) {
+      throw new AseError(
+        'EPARAM',
+        `a typed parameter has no ${key}: it takes ${[...PARAM_KEYS].join(', ')}`,
+      );
+    }
+  }
   let { type } = param;
   if (typeof type === 'function' && FACTORIES.has(type)) type = type();
-  let base: SqlType;
+  let name: string;
+  let fromType: SqlType | undefined;
   if (typeof type === 'string') {
-    base = { type: type as ParamTypeName };
+    name = type;
   } else if (typeof type === 'object' && type !== null && typeof type.type === 'string') {
-    base = type;
+    name = type.type;
+    fromType = type;
   } else {
     throw new AseError('EPARAM', `${describe(type)} is no SQL type: use sql.Int, 'int'...`);
   }
-  if (!PARAM_TYPES.has(base.type)) {
-    throw new AseError('EPARAM', `${base.type} isn't a type the driver can send a parameter as`);
+  name = name.toLowerCase();
+  if (!PARAM_TYPES.has(name)) {
+    throw new AseError('EPARAM', `${name} isn't a type the driver can send a parameter as`);
   }
+  const paramType = name as ParamTypeName;
+  const own = {
+    type: paramType,
+    length: param.length,
+    precision: param.precision,
+    scale: param.scale,
+  };
+  check(own, (message) => new AseError('EPARAM', message));
+  const base = fromType === undefined ? {} : applicable(paramType, fromType);
   const resolved = {
-    type: base.type,
-    length: param.length ?? base.length,
-    precision: param.precision ?? base.precision,
-    scale: param.scale ?? base.scale,
+    type: paramType,
+    length: own.length ?? base.length,
+    precision: own.precision ?? base.precision,
+    scale: own.scale ?? base.scale,
   };
   check(resolved, (message) => new AseError('EPARAM', message));
   return withoutUndefined(resolved);
+}
+
+/** A type object's length, precision and scale that `type` takes and that are in range. */
+function applicable(
+  type: ParamTypeName,
+  object: SqlType,
+): { length?: number; precision?: number; scale?: number } {
+  const valid = (fields: {
+    length?: number | undefined;
+    precision?: number | undefined;
+    scale?: number | undefined;
+  }): boolean => {
+    try {
+      check({ type, ...fields }, (message) => new RangeError(message));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const { length, precision, scale } = object;
+  const sized = SIZED.has(type) && length !== undefined && valid({ length });
+  const exact = DECIMAL.has(type) && valid({ precision, scale });
+  return {
+    ...(sized && { length }),
+    ...(exact && precision !== undefined && { precision }),
+    ...(exact && scale !== undefined && { scale }),
+  };
 }
 
 /** Checks a type's length, precision and scale, failing with what `fail` makes of the problem. */

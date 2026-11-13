@@ -7,9 +7,12 @@
 //
 // The choices, from the live server and what jConnect sends (02 §3.16):
 // strings and binaries by their size, VARCHAR/VARBINARY up to 255 bytes,
-// LONGCHAR/LONGBINARY up to 16 384 (longer would be cut there, silently),
-// BLOB beyond; a string the server's charset can't hold as UTF-16
-// (univarchar), so it isn't refused with error 2402; integers as INTN, a
+// LONGCHAR/LONGBINARY up to 16 384 (longer would be cut there, silently;
+// for LONGCHAR, bytes in the server's charset), BLOB beyond (blob type 3
+// in the server's charset, as the server doesn't convert it); a string
+// the server's charset can't hold as UTF-16 (univarchar), so it isn't
+// refused with error 2402, and one with a U+0000 the server's conversion
+// would cut there; integers as INTN, a
 // Date as BIGDATETIMEN; an untyped NULL as VARBINARY, which converts
 // implicitly to every type but text (a VARCHAR NULL can't go into a
 // numeric column: error 257). Nothing is sent as SINT1 (it drops the
@@ -34,7 +37,14 @@ import {
   type WallClock,
   wallClockOf,
 } from './datetime.ts';
-import { type Decimal, digitCount, numberToDecimal, parseDecimal, rescale } from './decimal.ts';
+import {
+  type Decimal,
+  digitCount,
+  isDecimalLiteral,
+  numberToDecimal,
+  parseDecimal,
+  rescale,
+} from './decimal.ts';
 import { BlobType } from './lob.ts';
 import { MONEY_SCALE, writeMoney, writeShortMoney } from './money.ts';
 import { MAX_PRECISION, numericLength, writeNumeric } from './numeric.ts';
@@ -46,16 +56,23 @@ import { writeValue } from './values.ts';
 export interface ParamContext {
   /** The session byte order: numbers and UTF-16 go in it. */
   readonly byteOrder: ByteOrder;
-  /** The session charset, which char data and names are sent in. */
+  /**
+   * The session charset, which VARCHAR and LONGCHAR data and names are
+   * sent in, and which the server converts from.
+   */
   readonly charset: Charset;
   /**
-   * Whether the server's own charset holds every character of `text`. A
-   * string it can't hold goes as UTF-16 when no type is given (02 §5.3):
-   * as VARCHAR the server would refuse it with error 2402. UTF-16 costs a
-   * varchar index (LIVE: a table scan), so this should be exact; see
-   * {@link serverHolds}.
+   * The server's own charset, or `undefined` when the driver has no codec
+   * for it (02 §5.5). It decides three things (LIVE, 02 §3.9, §3.13):
+   * whether the server holds a string (one it can't hold goes as UTF-16
+   * when no type is given, as VARCHAR would be refused with error 2402);
+   * how long a string is where LONGCHAR's 16 384-byte cap counts it, after
+   * conversion; and the bytes of a BLOB of blob type 3, which the server
+   * takes as they are, in its own charset. Unknown, only ASCII counts as
+   * held. UTF-16 costs a varchar index (LIVE: a table scan), so it should
+   * be known.
    */
-  readonly serverHolds: (text: string) => boolean;
+  readonly serverCharset: Charset | undefined;
   /** Which fields of a Date are its wall-clock time (D33): the same reading the decoders give. */
   readonly timeZone: TimeZoneMode;
 }
@@ -129,7 +146,7 @@ export function encodeParams(params: readonly ParamInput[], ctx: ParamContext): 
  * | integer number in int32 / beyond | INTN(4) / INTN(8), or FLTN(8) past 2^53 |
  * | other number | FLTN(8); NaN and ±Infinity are `EPARAM` |
  * | bigint in int64 / uint64 / beyond | INTN(8) / UINTN(8) / NUMN(p, 0), up to 38 digits |
- * | string | VARCHAR, LONGCHAR, BLOB 3; UTF-16 (univarchar, BLOB 5) when the server's charset can't hold it |
+ * | string | VARCHAR, LONGCHAR, BLOB 3; UTF-16 (univarchar, BLOB 5) when the session's or the server's charset can't hold it |
  * | Uint8Array (Buffer) | VARBINARY, LONGBINARY, BLOB 4 |
  * | Date | BIGDATETIMEN, its wall-clock time as `ctx.timeZone` reads it |
  *
@@ -155,25 +172,47 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
   };
 }
 
+const ASCII = /^[\0-\x7f]*$/;
+
 /**
- * A string, as `serverHolds` should test it for a server charset (02
- * §5.5): utf8 holds everything, a charset with a codec what it encodes,
- * and one the driver has no codec for (or doesn't know) only ASCII, so
- * the rest goes as UTF-16 rather than fail.
+ * `text` in `charset`, or `undefined` when the charset can't hold it.
+ * Anything but `ECHARSET` (a codec that fails) is thrown.
  */
-export function serverHolds(serverCharset: Charset | undefined, text: string): boolean {
-  if (serverCharset === undefined) return ASCII.test(text);
-  if (serverCharset.name === 'utf8') return true;
+function tryEncode(charset: Charset, text: string): Buffer | undefined {
   try {
-    serverCharset.encode(text);
-    return true;
+    return charset.encode(text);
   } catch (error) {
-    if (error instanceof AseError && error.code === 'ECHARSET') return false;
+    if (error instanceof AseError && error.code === 'ECHARSET') return undefined;
     throw error;
   }
 }
 
-const ASCII = /^[\0-\x7f]*$/;
+/**
+ * `text` in the server's own charset: as a BLOB of blob type 3 carries it,
+ * and as long as LONGCHAR's cap counts it. `undefined` when the server's
+ * charset can't hold it, or is unknown and `text` isn't ASCII, which every
+ * ASE charset holds as ASCII.
+ */
+function serverBytes(text: string, ctx: ParamContext): Buffer | undefined {
+  const { serverCharset } = ctx;
+  if (serverCharset === undefined)
+    return ASCII.test(text) ? Buffer.from(text, 'latin1') : undefined;
+  return tryEncode(serverCharset, text);
+}
+
+/** The server converts char data from the session charset: unless both are the same charset, as far as the driver knows. */
+function converts(ctx: ParamContext): boolean {
+  return ctx.serverCharset?.name !== ctx.charset.name;
+}
+
+/**
+ * A string the server cuts at its first U+0000 when it converts it from
+ * the session charset (LIVE, 16.0 and 15.7, VARCHAR and LONGCHAR alike;
+ * not without conversion, and not as UTF-16 or a BLOB of blob type 3).
+ */
+function cutByConversion(text: string, ctx: ParamContext): boolean {
+  return text.includes('\0') && converts(ctx);
+}
 
 function infer(value: unknown, ctx: ParamContext): Encoded {
   if (value === null || value === undefined) return encodeTyped(null, { type: 'varbinary' }, ctx);
@@ -208,19 +247,22 @@ function infer(value: unknown, ctx: ParamContext): Encoded {
 }
 
 /**
- * A string with no type given: in the session charset when it holds the
- * string and the server's charset does too, else UTF-16, which any server
- * converts (02 §5.3).
+ * A string with no type given (02 §3.16): VARCHAR up to 255 bytes, then
+ * LONGCHAR up to 16 384 bytes in the server's charset, then a BLOB of blob
+ * type 3, when the session's charset and the server's both hold it; else
+ * UTF-16, which the server converts to whatever it's stored as (02 §5.3).
+ * Also UTF-16 when the server would cut it at a U+0000 converting it.
  */
 function inferString(text: string, ctx: ParamContext): Encoded {
-  let bytes: Buffer | undefined;
-  try {
-    bytes = ctx.charset.encode(nonEmpty(text));
-  } catch (error) {
-    if (!(error instanceof AseError && error.code === 'ECHARSET')) throw error;
+  const value = nonEmpty(text);
+  const session = tryEncode(ctx.charset, value);
+  const server = session === undefined ? undefined : serverBytes(value, ctx);
+  if (session === undefined || server === undefined || cutByConversion(value, ctx)) {
+    return unicodeData(value, 'univarchar', undefined, ctx);
   }
-  if (bytes !== undefined && ctx.serverHolds(text)) return charData(bytes, 'varchar', undefined);
-  return unicodeData(nonEmpty(text), 'univarchar', undefined, ctx);
+  if (session.length <= SHORT_MAX) return shortChar(session, 'varchar', undefined);
+  if (server.length <= LONG_PARAM_MAX) return longChar(session, undefined);
+  return blob(BlobType.LONG_CHAR, server);
 }
 
 function encodeTyped(value: unknown, type: ResolvedType, ctx: ParamContext): Encoded {
@@ -274,7 +316,7 @@ function float(size: 4 | 8): TypeEncoder {
     let n: number | undefined;
     if (typeof value === 'number') n = value;
     else if (typeof value === 'bigint') n = Number(value);
-    else if (typeof value === 'string' && parseDecimal(value) !== undefined) n = Number(value);
+    else if (typeof value === 'string' && isDecimalLiteral(value)) n = Number(value);
     if (n === undefined) throw expected(value, type.type, 'a number or a numeric string');
     // ASE refuses NaN and ±Infinity with error 3622 (02 §3.3); a real
     // overflows to Infinity.
@@ -338,7 +380,8 @@ function exact(dataType: number): TypeEncoder {
       return { info, data: null };
     }
     let decimal = toDecimal(value, type.type);
-    const scale = type.scale ?? decimal.scale;
+    // numeric(p) is numeric(p, 0), as in SQL; with neither, the value's own.
+    const scale = type.scale ?? (type.precision === undefined ? decimal.scale : 0);
     if (scale > MAX_PRECISION) {
       throw new AseError(
         'EPARAM',
@@ -549,28 +592,68 @@ function declared(length: number | undefined, size: number, fallback: number): n
   return length === undefined ? fallback : Math.max(length, size);
 }
 
-/**
- * Text in the session charset, by its size: CHAR or VARCHAR up to 255
- * bytes, LONGCHAR up to 16 384 (02 §3.9), a BLOB of blob type 3 beyond,
- * which the server types text.
- */
-function charData(
+/** CHAR or VARCHAR: up to 255 bytes in the session charset. */
+function shortChar(
   bytes: Uint8Array | null,
   type: 'char' | 'varchar',
   length: number | undefined,
 ): Encoded {
+  const dataType = type === 'char' ? DataType.CHAR : DataType.VARCHAR;
+  return {
+    info: { dataType, length: declared(length, bytes?.length ?? 0, SHORT_MAX) },
+    data: bytes,
+  };
+}
+
+/** LONGCHAR: in the session charset, up to 16 384 bytes once in the server's (02 §3.9). */
+function longChar(bytes: Uint8Array | null, length: number | undefined): Encoded {
   const size = bytes?.length ?? 0;
-  if (size <= SHORT_MAX && (length ?? 0) <= SHORT_MAX) {
-    const dataType = type === 'char' ? DataType.CHAR : DataType.VARCHAR;
-    return { info: { dataType, length: declared(length, size, SHORT_MAX) }, data: bytes };
+  return {
+    info: { dataType: DataType.LONGCHAR, length: declared(length, size, LONG_DECLARED) },
+    data: bytes,
+  };
+}
+
+/**
+ * The most bytes a UTF-16 code unit takes in any ASE charset (utf8 three,
+ * gb18030 four for a pair of two): bounds a string's length in a server
+ * charset the driver has no codec for.
+ */
+const MAX_BYTES_PER_UNIT = 4;
+
+/**
+ * Char data of a char or varchar type (02 §3.9): CHAR or VARCHAR up to 255
+ * bytes, LONGCHAR while the server's charset holds it in 16 384 bytes,
+ * which is where the server cuts it after converting it (LIVE), then a
+ * BLOB of blob type 3 in the server's charset, which the server doesn't
+ * convert (LIVE). Past LONGCHAR, a string the server's charset can't hold,
+ * or that the driver can't put in it, goes as UTF-16 (a BLOB of blob type
+ * 5), which the server converts or refuses (2402) where it's stored. A
+ * string with a U+0000 the server's conversion would cut at is `EPARAM`.
+ */
+function charText(
+  text: string,
+  type: 'char' | 'varchar',
+  length: number | undefined,
+  ctx: ParamContext,
+): Encoded {
+  const session = ctx.charset.encode(text);
+  if (cutByConversion(text, ctx)) {
+    throw new AseError(
+      'EPARAM',
+      `the server cuts a ${type} at its U+0000 when it converts it from the session charset ${ctx.charset.name}: send it as univarchar, or as bytes`,
+    );
   }
-  if (size <= LONG_PARAM_MAX) {
-    return {
-      info: { dataType: DataType.LONGCHAR, length: declared(length, size, LONG_DECLARED) },
-      data: bytes,
-    };
-  }
-  return blob(BlobType.LONG_CHAR, bytes);
+  if (session.length <= SHORT_MAX && (length ?? 0) <= SHORT_MAX)
+    return shortChar(session, type, length);
+  const server = serverBytes(text, ctx);
+  // Unknown: an upper bound. Not held: the server refuses it (2402) whatever its length.
+  const serverLength =
+    server?.length ??
+    (ctx.serverCharset === undefined ? text.length * MAX_BYTES_PER_UNIT : session.length);
+  if (serverLength <= LONG_PARAM_MAX) return longChar(session, length);
+  if (server !== undefined) return blob(BlobType.LONG_CHAR, server);
+  return blob(BlobType.UNICHAR, encodeUtf16(text, ctx.byteOrder));
 }
 
 /**
@@ -624,9 +707,12 @@ function blob(blobType: number, data: Uint8Array | null): Encoded {
 
 function char(type: 'char' | 'varchar'): TypeEncoder {
   return (value, resolved, ctx) => {
-    const bytes =
-      value === null ? null : ctx.charset.encode(nonEmpty(toText(value, resolved.type)));
-    return charData(bytes, type, resolved.length);
+    if (value === null) {
+      return (resolved.length ?? 0) <= SHORT_MAX
+        ? shortChar(null, type, resolved.length)
+        : longChar(null, resolved.length);
+    }
+    return charText(nonEmpty(toText(value, resolved.type)), type, resolved.length, ctx);
   };
 }
 
@@ -644,12 +730,21 @@ function binary(type: 'binary' | 'varbinary'): TypeEncoder {
   };
 }
 
-/** text, unitext and image: always a BLOB, which every path takes (TEXT is refused in language commands, 02 §3.12). */
-const text: TypeEncoder = (value, type, ctx) =>
-  blob(
-    BlobType.LONG_CHAR,
-    value === null ? null : ctx.charset.encode(nonEmpty(toText(value, type.type))),
-  );
+/**
+ * text, unitext and image: always a BLOB, which every path takes (TEXT is
+ * refused in language commands, 02 §3.12). text is blob type 3 in the
+ * server's charset, which the server takes as it is (LIVE); when the
+ * driver can't put it in the server's charset, UTF-16, which the server
+ * converts or refuses (2402) where it's stored (LIVE).
+ */
+const text: TypeEncoder = (value, type, ctx) => {
+  if (value === null) return blob(BlobType.LONG_CHAR, null);
+  const content = nonEmpty(toText(value, type.type));
+  const server = serverBytes(content, ctx);
+  return server === undefined
+    ? blob(BlobType.UNICHAR, encodeUtf16(content, ctx.byteOrder))
+    : blob(BlobType.LONG_CHAR, server);
+};
 const unitext: TypeEncoder = (value, type, ctx) =>
   blob(
     BlobType.UNICHAR,

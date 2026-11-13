@@ -28,7 +28,6 @@ import {
   type EncodedParam,
   encodeParams,
   type ParamContext,
-  serverHolds,
 } from '../../../src/types/param-encoder.ts';
 import { sqlTypes as sql } from '../../../src/types/param-types.ts';
 import { readValue, type Value, writeValue } from '../../../src/types/values.ts';
@@ -46,13 +45,7 @@ const encodeText = (text: string): Buffer => UTF8.encode(text);
 
 /** A utf8 session on the iso_1 test server. */
 function context(order: ByteOrder): ParamContext {
-  const server = charset('iso_1');
-  return {
-    byteOrder: order,
-    charset: UTF8,
-    serverHolds: (t) => serverHolds(server, t),
-    timeZone: 'utc',
-  };
+  return { byteOrder: order, charset: UTF8, serverCharset: charset('iso_1'), timeZone: 'utc' };
 }
 
 function encodeAll(values: readonly unknown[], order: ByteOrder): EncodedParam[] {
@@ -120,7 +113,7 @@ describe('encodeParamFormat and encodeParams', () => {
   it.each<ByteOrder>(['le', 'be'])('read back as they were written (%s)', (order) => {
     const params = encodeAll(VALUES, order);
     const formats = params.map((p) => p.format);
-    const formatBytes = encodeParamFormat(formats, order, encodeText);
+    const formatBytes = encodeParamFormat(formats, order, encodeText, true);
     expect(formatBytes[0]).toBe(TokenCode.PARAMFMT);
     const [format, values] = readBack(formatBytes, paramsToken(params.map((p) => p.data)), order);
     expect(format.params).toEqual(formats);
@@ -149,6 +142,7 @@ describe('encodeParamFormat and encodeParams', () => {
         params.map((p) => p.format),
         order,
         encodeText,
+        true,
       );
       const [, read] = readBack(formatBytes, paramsToken(params.map((p) => p.data)), order, {
         everySplit: false,
@@ -164,7 +158,7 @@ describe('encodeParamFormat and encodeParams', () => {
         order,
       );
       const formats = params.map((p) => p.format);
-      const formatBytes = encodeParamFormat(formats, order, encodeText);
+      const formatBytes = encodeParamFormat(formats, order, encodeText, true);
       expect(formatBytes[0]).toBe(TokenCode.PARAMFMT2);
       const [format, values] = readBack(
         formatBytes,
@@ -177,7 +171,7 @@ describe('encodeParamFormat and encodeParams', () => {
       expect(format.params).toEqual(formats);
       expect(values.values).toEqual(Array.from({ length: 5000 }, (_, i) => i));
       // Some 4 000 fit in PARAMFMT's 65 535 bytes.
-      expect(encodeParamFormat(formats.slice(0, 4000), order, encodeText)[0]).toBe(
+      expect(encodeParamFormat(formats.slice(0, 4000), order, encodeText, true)[0]).toBe(
         TokenCode.PARAMFMT,
       );
     }
@@ -197,11 +191,11 @@ describe('encodeParamFormat and encodeParams', () => {
     const [one] = encodeAll([1], 'le');
     if (one === undefined) throw new Error('no parameter');
     const many = Array.from({ length: MAX_PARAMS + 1 }, () => one.format);
-    expect(() => encodeParamFormat(many, 'le', encodeText)).toThrow(
+    expect(() => encodeParamFormat(many, 'le', encodeText, true)).toThrow(
       expect.objectContaining({ code: 'EPARAM', message: expect.stringContaining('65535') }),
     );
     const named = { ...one.format, name: `@${'n'.repeat(255)}` };
-    expect(() => encodeParamFormat([named], 'le', encodeText)).toThrow(
+    expect(() => encodeParamFormat([named], 'le', encodeText, true)).toThrow(
       expect.objectContaining({ code: 'EPARAM' }),
     );
   });
@@ -216,7 +210,7 @@ describe('encodeParamFormat and encodeParams', () => {
       tableName: 't',
       locale: '',
     };
-    const formatBytes = encodeParamFormat([text], 'be', encodeText);
+    const formatBytes = encodeParamFormat([text], 'be', encodeText, true);
     const pointer = new ByteWriter('be').u8(0);
     const [format, values] = readBack(formatBytes, paramsToken([pointer.toBuffer()]), 'be');
     expect(format.params).toEqual([text]);
@@ -310,7 +304,7 @@ interface Case {
 function compare(request: ParamRequest, cases: readonly Case[]): void {
   const { order } = request;
   // The format writer reproduces the reference client's bytes exactly.
-  expect(encodeParamFormat(request.formats, order, encodeText).toString('hex')).toBe(
+  expect(encodeParamFormat(request.formats, order, encodeText, false).toString('hex')).toBe(
     request.formatBytes.toString('hex'),
   );
   expect(paramsToken(request.slices).toString('hex')).toBe(request.valuesBytes.toString('hex'));

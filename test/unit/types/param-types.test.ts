@@ -92,7 +92,7 @@ describe('resolveType', () => {
   });
 
   it('refuses what isn’t a type with EPARAM, and a scale past an override', () => {
-    for (const type of [42, null, {}, () => sql.Int, 'INT', 'nvarchar']) {
+    for (const type of [42, null, {}, () => sql.Int, 'integer', 'nvarchar']) {
       expect(() => resolveType({ type: type as never, value: 1 })).toThrow(
         expect.objectContaining({ code: 'EPARAM' }),
       );
@@ -149,7 +149,7 @@ describe('column types as parameter types', () => {
   ];
   const utf8 = builtInCharset('utf8');
   if (utf8 === undefined) throw new Error('utf8');
-  const ctx = { byteOrder: 'le', charset: utf8, serverHolds: () => true, timeZone: 'utc' } as const;
+  const ctx = { byteOrder: 'le', charset: utf8, serverCharset: utf8, timeZone: 'utc' } as const;
 
   it.each(SENDABLE)('%s: a NULL of it can be sent', (type) => {
     expect(encodeParam('@p1', { type, value: null }, ctx).data.length).toBeGreaterThan(0);
