@@ -238,3 +238,59 @@ export function rowBytes(
 export function returnStatusBytes(order: ByteOrder, value: number): Buffer {
   return tokenBytes(order, TokenCode.RETURNSTATUS, (w) => w.i32(value));
 }
+
+/** An output parameter as the server returns it: `int` as INTN(4), `varchar` as VARCHAR(255). */
+export interface OutputColumn {
+  name: string;
+  type: 'int' | 'varchar';
+  value: number | string | null;
+}
+
+/** Usertype, datatype and length. */
+function writeOutputFormat(w: ByteWriter, { type }: OutputColumn): void {
+  w.i32(type === 'int' ? 13 : 2)
+    .u8(type === 'int' ? 0x26 : 0x27)
+    .u8(type === 'int' ? 4 : 255);
+}
+
+function writeOutputValue(w: ByteWriter, { type, value }: OutputColumn): void {
+  if (value === null) w.u8(0);
+  else if (type === 'int') w.u8(4).i32(Number(value));
+  else text8(w, String(value));
+}
+
+/**
+ * The output parameters of a procedure call as ASE returns them with
+ * WIDETABLE (03 §3.3): PARAMFMT2, each flagged RETURN (0x01), and one
+ * PARAMS; PARAMFMT and a 1-byte status with `wide` false.
+ */
+export function outputParamsBytes(
+  order: ByteOrder,
+  outputs: readonly OutputColumn[],
+  wide = true,
+): Buffer[] {
+  const format = tokenBytes(order, wide ? TokenCode.PARAMFMT2 : TokenCode.PARAMFMT, (w) => {
+    w.u16(outputs.length);
+    for (const output of outputs) {
+      text8(w, output.name);
+      const status = 0x01 | (output.value === null ? 0x20 : 0);
+      if (wide) w.u32(status);
+      else w.u8(status);
+      writeOutputFormat(w, output);
+      text8(w, '');
+    }
+  });
+  const params = tokenBytes(order, TokenCode.PARAMS, (w) => {
+    for (const output of outputs) writeOutputValue(w, output);
+  });
+  return [format, params];
+}
+
+/** One output parameter as ASE returns it without WIDETABLE: RETURNVALUE (03 §3.3). */
+export function returnValueBytes(order: ByteOrder, output: OutputColumn): Buffer {
+  return tokenBytes(order, TokenCode.RETURNVALUE, (w) => {
+    text8(w, output.name).u8(0x01);
+    writeOutputFormat(w, output);
+    writeOutputValue(w, output);
+  });
+}

@@ -167,7 +167,7 @@ messages). Rules:
 | `query(sql)` | `TDS_LANGUAGE` (0x21) |
 | `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` when only it can describe the parameters) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p1...` (see `src/sql/`, D36) |
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
-| `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for long names, + `PARAMFMT` + `PARAMS` |
+| `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for names over 255 bytes, + `PARAMFMT` (or `PARAMFMT2`) + `PARAMS`, named (`@a`) or positional, outputs flagged `TDS_PARAM_RETURN` (`src/protocol/requests/rpc.ts`, D39) |
 | `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
 | `cancel()` | attention packet (type 0x06), then drain to `DONE` with `DONE_ATTN` |
 | `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE` (2 s at most), then socket end |
@@ -276,8 +276,11 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   configurable `set` options).
 - **Response assembly** per request: a result set starts at
   `ROWFMT`/`ROWFMT2`. Rows accumulate (or stream). `DONE`/`DONEINPROC` close a
-  result and carry row counts. `RETURNSTATUS` and output `PARAMS` attach to the
-  request. `EED` messages become errors or info by severity. The request
+  result and carry row counts. `RETURNSTATUS` and the output parameters after
+  it (`PARAMFMT2` + `PARAMS`, or `RETURNVALUE` tokens without WIDETABLE)
+  attach to the request; the `PARAMFMT`/`PARAMS` after an EED with extra
+  data are the message's, up to the next DONE. A procedure call keys the
+  outputs as its parameters were given (`src/session/procedure.ts`). `EED` messages become errors or info by severity. The request
   completes at a `DONE` without `DONE_MORE` *and* EOM.
 - **Attention**: after sending ATTN, everything up to and including the
   `DONE` with `DONE_ATTN` is discarded. A cancel racing with natural
@@ -309,7 +312,7 @@ The canonical API proposal, with full TypeScript interfaces, is
 Milestones implement it incrementally. In short:
 
 ```ts
-import { connect, createPool } from 'sybase-ase-node';
+import { connect, createPool, sql } from 'sybase-ase-node';
 
 const conn = await connect({
   host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
@@ -326,9 +329,9 @@ for await (const ev of conn.execute('select * from big', [], { highWaterMark: 50
   if (ev.kind === 'row') write(ev.row);
 }
 
-// Stored procedure via RPC: return status + output params
-const p = await conn.callProcedure('sp_who', { loginame: 'sa' });
-p.returnStatus; p.outputParams;
+// Stored procedure via RPC: return status + output params, keyed as given
+const p = await conn.callProcedure('order_total', { id: 42, total: sql.Output(sql.Decimal(10, 2)) });
+p.returnStatus; p.outputParams.total; p.resultSets;
 
 // Cancel / timeout; the connection stays usable
 const ac = new AbortController();

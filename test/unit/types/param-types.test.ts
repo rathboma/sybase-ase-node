@@ -9,6 +9,7 @@ import type { AseTypeName } from '../../../src/types/column-metadata.ts';
 import { encodeParam } from '../../../src/types/param-encoder.ts';
 import {
   isTypedParam,
+  output,
   resolveType,
   type SqlType,
   sqlTypes as sql,
@@ -40,6 +41,22 @@ describe('sql types', () => {
     expect(() => sql.Decimal(39)).toThrow("a decimal's precision is 1 to 38, not 39");
     expect(() => sql.Decimal(5, 6)).toThrow("a decimal(5, s)'s scale is 0 to 5, not 6");
     expect(() => sql.Numeric(5, -1)).toThrow(RangeError);
+  });
+});
+
+describe('output (sql.Output)', () => {
+  it('is a frozen typed parameter flagged output, its value NULL unless given', () => {
+    const out = output(sql.VarChar(20));
+    expect(out).toEqual({ type: { type: 'varchar', length: 20 }, value: null, output: true });
+    expect(Object.isFrozen(out)).toBe(true);
+    expect(isTypedParam(out)).toBe(true);
+    expect(output('int', 5)).toEqual({ type: 'int', value: 5, output: true });
+    expect(output(sql.Decimal)).toMatchObject({ type: sql.Decimal });
+  });
+
+  it('refuses what isn’t a type at once, with EPARAM', () => {
+    expect(() => output('nope' as never)).toThrow(expect.objectContaining({ code: 'EPARAM' }));
+    expect(() => output(undefined as never)).toThrow(expect.objectContaining({ code: 'EPARAM' }));
   });
 });
 

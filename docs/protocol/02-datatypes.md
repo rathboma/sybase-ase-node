@@ -519,6 +519,12 @@ Chunk termination: the spec says a final DataLen with the high bit clear **may**
 
 **So always emit `0x80000000|n` + data for every chunk, then a `00000000` terminator.** jConnect does exactly this (LIVE capture: 1 KiB chunks for strings, 2 KiB for binaries, then the terminator), as does AdoNetCore (`AdoNetCore/Internal/StreamWriteExtensions.cs:125-137`). Chunk sizes are free (LIVE: 5, 40 000, 30 000 and 100 000 bytes all worked); 32 KiB or the packet payload size are both fine. For BlobType 5, keep chunks an even number of bytes so no UTF-16 code unit is split (not tested whether the server requires this).
 
+**In a procedure call (DBRPC), a BLOB parameter needs the usertype of its LOB type** (LIVE,
+M5.4, 16.0 and 15.7): **19 (text) for BlobType 3, 20 (image) for 4, 36 (unitext) for 5**. With
+usertype 0 the call fails with 3805 on 16.0, and 15.7 drops the connection. A language command
+needs usertype 0 and refuses the others (3811). The usertype also decides the type the server
+reads: BlobType 3 with usertype 36 went into a unitext parameter as unitext (03 §3.2).
+
 **BlobType 3 is not converted** (LIVE, M5.2): the server takes its data as it is, in **its own charset**, whatever the session's. From a utf8 session to the iso_1 server, `'café'` as UTF-8 bytes was stored as `cafÃ©`; from an iso_1 session to the utf8 15.7 server, it was stored as the byte `e9`, which isn't UTF-8. So BlobType 3 data must be encoded in the server's charset, and text the client can't put in it goes as BlobType 5 (UTF-16), which the server converts, or refuses with 2402 where it's stored (LIVE: a unitext parameter `'a中'` into a text column on the iso_1 server).
 
 NULL and empty:
@@ -597,7 +603,7 @@ With a type given, `{ type, value }` with `type` an `sql.*` descriptor or an ASE
 | binary(n), varbinary(n) | `BINARY`/`VARBINARY` / `LONGBINARY` / `BLOB 4` | Uint8Array |
 | text, unitext, image | `BLOB 3/5/4` whatever the size | as above; text in the server's charset, or `BLOB 5` when the driver can't put it in it. TEXT/IMAGE/UNITEXT tokens are never sent (§3.12) |
 
-A type is an `sql.*` descriptor, an ASE type name in any case, or a type object such as a column's metadata, whose length, precision and scale count only where its type takes them. `n` declares the length (bytes; characters for unichar/univarchar): a floor, not a limit. A longer value is sent whole, which ASE takes (§3.9); the length makes room in an RPC output parameter, which it bounds. A typed NULL is the type's token with length 0 (no chunks for a BLOB) and status `0x20` (`TDS_PARAM_NULLALLOWED`, as jConnect sets it). A value its type can't hold is `EPARAM`, before anything is sent.
+A type is an `sql.*` descriptor, an ASE type name in any case, or a type object such as a column's metadata, whose length, precision and scale count only where its type takes them. `n` declares the length (bytes; characters for unichar/univarchar): a floor, not a limit. A longer value is sent whole, which ASE takes (§3.9); the length makes room in an RPC output parameter, which it bounds. An output parameter (`sql.Output()`) without a length is declared as long as it goes, LONGCHAR or LONGBINARY 2³¹-1, which the server answers at 16 384; one of numeric or decimal without a precision at precision 38 and its value's scale, or 0; a bit one without a value as BIT 0, as a bit is never NULL (03 §3.2, D39). In a procedure call a BLOB takes its LOB type's usertype (§3.13). A typed NULL is the type's token with length 0 (no chunks for a BLOB) and status `0x20` (`TDS_PARAM_NULLALLOWED`, as jConnect sets it). A value its type can't hold is `EPARAM`, before anything is sent.
 
 The format: PARAMFMT, as jConnect and jTDS send, or PARAMFMT2 when PARAMFMT's `u16` length can't hold the format (some 4 000 parameters; LIVE, 5 000 parameters in a PARAMFMT2). Locale always empty, usertype 0 but for unichar (34) and univarchar (35).
 

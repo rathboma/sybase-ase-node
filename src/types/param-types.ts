@@ -85,6 +85,16 @@ const SIZED: ReadonlySet<string> = new Set<ParamTypeName>([
 /** The types that take a precision and a scale. */
 const DECIMAL: ReadonlySet<string> = new Set<ParamTypeName>(['numeric', 'decimal']);
 
+/** Whether the type takes a length: char, varchar, unichar, univarchar, binary, varbinary. */
+export function takesLength(type: ParamTypeName): boolean {
+  return SIZED.has(type);
+}
+
+/** Whether the type takes a precision and a scale: numeric and decimal. */
+export function takesPrecision(type: ParamTypeName): boolean {
+  return DECIMAL.has(type);
+}
+
 /** The longest length a format can declare: a `u32` the server reads as signed. */
 const MAX_LENGTH = 0x7fff_ffff;
 
@@ -135,8 +145,33 @@ export interface TypedParam {
   readonly length?: number;
   readonly precision?: number;
   readonly scale?: number;
-  /** An output parameter of a procedure call (M5.4). */
+  /**
+   * An output parameter of a procedure call (`conn.callProcedure()`): the
+   * procedure's value comes back in `outputParams`, and `value`, if any,
+   * goes in. Sized as the type says, else as wide as the type goes (see
+   * {@link output}). `query()` refuses it.
+   */
   readonly output?: boolean;
+}
+
+/**
+ * An output parameter of a procedure call: `sql.Output(sql.Int)`, or
+ * `sql.Output(sql.Int, 5)` to pass 5 in as well. The same as `{ type,
+ * value, output: true }`. Its value comes back in the call's
+ * `outputParams`, converted to `type` by the server.
+ *
+ * A length, precision or scale given bounds what comes back: the server
+ * cuts a `sql.VarChar(10)` output to 10 bytes, and a `sql.Decimal(10, 2)`
+ * output whose value has more decimals is an error (241). Without one, a
+ * char or binary output is as long as the server returns (16 384 bytes),
+ * and a numeric or decimal output has precision 38 and the value's scale,
+ * 0 for none: give the procedure's scale for a fraction. Throws `EPARAM`
+ * for a type that isn't one.
+ */
+export function output(type: TypedParam['type'], value: unknown = null): TypedParam {
+  const param: TypedParam = { type, value, output: true };
+  resolveType(param);
+  return Object.freeze(param);
 }
 
 /** A parameter's type with every override applied: what the encoder works from. */

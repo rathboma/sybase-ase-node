@@ -49,7 +49,14 @@ import {
 import { BlobType } from './lob.ts';
 import { MONEY_SCALE, writeMoney, writeShortMoney } from './money.ts';
 import { MAX_PRECISION, numericLength, writeNumeric } from './numeric.ts';
-import { isTypedParam, type ParamTypeName, type ResolvedType, resolveType } from './param-types.ts';
+import {
+  isTypedParam,
+  type ParamTypeName,
+  type ResolvedType,
+  resolveType,
+  takesLength,
+  takesPrecision,
+} from './param-types.ts';
 import type { TimeZoneMode } from './type-options.ts';
 import { writeValue } from './values.ts';
 
@@ -82,6 +89,14 @@ export interface ParamContext {
    * didn't grant is `EPARAM` (02 §6): an older server can't read it.
    */
   readonly granted?: ReadonlySet<number> | undefined;
+  /**
+   * The parameters are a procedure call's (DBRPC), not a language
+   * command's: a BLOB then takes the usertype of the LOB type it stands
+   * for (19 text, 20 image, 36 unitext), as a language command refuses
+   * (error 3811) and a call needs (with 0, error 3805 on 16.0, the
+   * connection dropped on 15.7; LIVE, 02 §3.13).
+   */
+  readonly rpc?: boolean | undefined;
 }
 
 /** A parameter, encoded: its PARAMFMT entry and its value as PARAMS carries it. */
@@ -115,6 +130,13 @@ const LONG_DECLARED = 0x7fff_ffff;
 
 const UNICHAR = 34;
 const UNIVARCHAR = 35;
+
+/** A BLOB's usertype in a procedure call, by blob type: text, image, unitext (02 §3.13, LIVE). */
+const RPC_BLOB_USERTYPES: ReadonlyMap<number, number> = new Map([
+  [BlobType.LONG_CHAR, 19],
+  [BlobType.LONG_BINARY, 20],
+  [BlobType.UNICHAR, 36],
+]);
 
 /** A type and data to send: the encoder's result before it's framed. */
 interface Encoded {
@@ -184,13 +206,29 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
   let encoded: Encoded;
   let output = false;
   if (isTypedParam(value)) {
-    const type = resolveType(value);
+    let type = resolveType(value);
+    if (value.output !== undefined && typeof value.output !== 'boolean') {
+      throw new AseError(
+        'EPARAM',
+        `a typed parameter's output is true or false, not ${describe(value.output)}`,
+      );
+    }
     output = value.output === true;
-    encoded = encodeTyped(value.value ?? null, type, ctx);
+    let initial = value.value ?? null;
+    if (output) {
+      type = widest(type, initial);
+      // A bit is never NULL: one passed NULL is error 245 (LIVE).
+      if (type.type === 'bit' && initial === null) initial = false;
+    }
+    encoded = encodeTyped(initial, type, ctx);
   } else {
     encoded = infer(value, ctx);
   }
-  const { info, userType = 0, data } = encoded;
+  const { info, data } = encoded;
+  let { userType = 0 } = encoded;
+  if (ctx.rpc && info.dataType === DataType.BLOB) {
+    userType = RPC_BLOB_USERTYPES.get(info.blobType ?? 0) ?? userType;
+  }
   if (ctx.granted !== undefined) checkGranted(info, userType, ctx.granted);
   const status = (data === null ? ParamStatus.NULL_ALLOWED : 0) | (output ? ParamStatus.RETURN : 0);
   const writer = new ByteWriter(ctx.byteOrder, (data?.length ?? 0) + 8);
@@ -199,6 +237,25 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
     format: { name, status, userType, ...info, locale: '' },
     data: writer.toBuffer(),
   };
+}
+
+/**
+ * An output parameter's type, as wide as it goes where the caller gave no
+ * size, since the declared size bounds what comes back (LIVE, 03 §3.2): a
+ * char or binary type at the longest length, which the server answers
+ * with LONGCHAR or LONGBINARY of 16 384 bytes, the most it returns; a
+ * numeric or decimal one at precision 38, with the value's scale, or 0. A
+ * scale can't be widened: the server would answer every value at it.
+ */
+function widest(type: ResolvedType, value: unknown): ResolvedType {
+  if (takesLength(type.type) && type.length === undefined) {
+    return { ...type, length: LONG_DECLARED };
+  }
+  if (takesPrecision(type.type) && type.precision === undefined) {
+    const scale = type.scale ?? (value === null ? 0 : toDecimal(value, type.type).scale);
+    return { ...type, precision: MAX_PRECISION, scale };
+  }
+  return type;
 }
 
 /**

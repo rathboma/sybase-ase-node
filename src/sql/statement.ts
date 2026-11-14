@@ -4,7 +4,7 @@
 // src/types/param-types.ts).
 
 import { AseError } from '../errors.ts';
-import { type SqlTypes, sqlTypes } from '../types/param-types.ts';
+import { output, type SqlTypes, sqlTypes, type TypedParam } from '../types/param-types.ts';
 import { MAX_PARAMETERS, position, scanSql } from './placeholders.ts';
 
 /** SQL with `?` placeholders and their values, in order. */
@@ -31,6 +31,15 @@ export function isStatement(value: unknown): value is Statement {
  */
 export interface SqlTag extends SqlTypes {
   (strings: TemplateStringsArray, ...values: unknown[]): Statement;
+  /**
+   * An output parameter of a procedure call: `sql.Output(sql.Int)`, or
+   * `sql.Output(sql.Int, 5)` to pass 5 in too. Its value comes back in the
+   * call's `outputParams`. A length, precision or scale given bounds what
+   * comes back; without one, a char or binary output is as long as the
+   * server returns, a numeric or decimal one numeric(38) at the value's
+   * scale.
+   */
+  Output(type: TypedParam['type'], value?: unknown): TypedParam;
 }
 
 /**
@@ -50,7 +59,7 @@ export interface SqlTag extends SqlTypes {
  * as it has no value. A value may give its type:
  * `${{ type: sql.Decimal(10, 2), value: price }}`.
  */
-export const sql: SqlTag = Object.freeze(Object.assign(statement, sqlTypes));
+export const sql: SqlTag = Object.freeze(Object.assign(statement, sqlTypes, { Output: output }));
 
 function statement(strings: TemplateStringsArray, ...values: unknown[]): Statement {
   const parts: string[] = [];

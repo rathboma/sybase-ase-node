@@ -21,7 +21,7 @@ describe('package entry point', () => {
     expect(entry.connect).toBeTypeOf('function');
   });
 
-  it('sql is the template tag and holds the SQL types', () => {
+  it('sql is the template tag and holds the SQL types and Output', () => {
     const id = 7;
     expect(entry.sql`select * from t where id = ${id}`).toEqual({
       sql: 'select * from t where id = ?',
@@ -29,6 +29,11 @@ describe('package entry point', () => {
     });
     expect(entry.sql.Int).toEqual({ type: 'int' });
     expect(entry.sql.Decimal(10, 2)).toEqual({ type: 'decimal', precision: 10, scale: 2 });
+    expect(entry.sql.Output(entry.sql.Int)).toEqual({
+      type: { type: 'int' },
+      value: null,
+      output: true,
+    });
     expect(Object.isFrozen(entry.sql)).toBe(true);
   });
 });

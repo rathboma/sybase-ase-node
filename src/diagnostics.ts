@@ -87,8 +87,10 @@ export const QUERY_CHANNEL = 'sybase-ase-node:query';
  * query resolves, and `error` before `error` when it rejects.
  */
 export interface QueryTraceContext {
-  /** The SQL, as given. */
+  /** The SQL, as given; for a procedure call, `exec <procedure>`. */
   readonly sql: string;
+  /** For a procedure call (`callProcedure()`): the procedure, as given. */
+  readonly procedure?: string;
   readonly connection: Connection;
   /** The server's host, as given to `connect()`. */
   readonly host: string;

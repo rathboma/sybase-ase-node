@@ -28,7 +28,7 @@ import {
   type ParamContext,
   snapshotParam,
 } from '../../../src/types/param-encoder.ts';
-import { sqlTypes as sql } from '../../../src/types/param-types.ts';
+import { output, sqlTypes as sql } from '../../../src/types/param-types.ts';
 import { readValue, type Value } from '../../../src/types/values.ts';
 import { parseAllSplits } from '../../helpers/chunked.ts';
 
@@ -64,6 +64,12 @@ const EVERY_SPLIT_MAX = 4096;
 const SAMPLED_SPLITS = 64;
 
 /** Reads an encoded parameter's value back with the value decoders, at every chunk boundary or a sample of them. */
+function expectParamError(fn: () => unknown, message: RegExp): void {
+  expect(fn).toThrow(
+    expect.objectContaining({ code: 'EPARAM', message: expect.stringMatching(message) }),
+  );
+}
+
 function decodeBack(param: EncodedParam, order: ByteOrder): Value {
   const read = (chunks: readonly Buffer[]): Value => {
     const reader = new ByteReader(order);
@@ -818,6 +824,108 @@ describe('inference', () => {
     expect(encode({ type: sql.Int, value: null, output: true }).format.status).toBe(
       ParamStatus.RETURN | NULL_ALLOWED,
     );
+    expect(encode(output(sql.Int)).format.status).toBe(ParamStatus.RETURN | NULL_ALLOWED);
+    expect(encode({ type: sql.Int, value: 1, output: false }).format.status).toBe(0);
+  });
+
+  it("refuses an output that isn't a boolean", () => {
+    expectParamError(
+      () => encode({ type: sql.Int, value: 1, output: 'yes' }),
+      /output is true or false, not the string "yes"/,
+    );
+  });
+
+  // The declared size bounds what an output returns (LIVE, 03 §3.2).
+  it('declares a char or binary output without a length at the longest: LONGCHAR, LONGBINARY', () => {
+    const LONGEST = 0x7fff_ffff;
+    const cases: [unknown, number, number][] = [
+      [output(sql.VarChar), DataType.LONGCHAR, LONGEST],
+      [output(sql.Char), DataType.LONGCHAR, LONGEST],
+      [output(sql.VarChar, 'in'), DataType.LONGCHAR, LONGEST],
+      [output(sql.VarBinary), DataType.LONGBINARY, LONGEST],
+      [output(sql.Binary, Buffer.from('in')), DataType.LONGBINARY, LONGEST],
+      [output(sql.UniVarChar), DataType.LONGBINARY, LONGEST],
+      // Given, it's kept: the caller asks for what the procedure declares.
+      [output(sql.VarChar(255)), DataType.VARCHAR, 255],
+      [output(sql.VarChar(20), 'in'), DataType.VARCHAR, 20],
+      [output(sql.VarChar(300)), DataType.LONGCHAR, 300],
+      [output(sql.VarBinary(4)), DataType.VARBINARY, 4],
+      [output(sql.UniVarChar(10)), DataType.LONGBINARY, 20],
+    ];
+    for (const [value, dataType, length] of cases) {
+      const param = encode(value);
+      expect(param.format, JSON.stringify(value)).toMatchObject({ dataType, length });
+      expect(param.format.status & ParamStatus.RETURN).toBe(ParamStatus.RETURN);
+    }
+    // An input keeps its own: VARCHAR(255).
+    expect(encode({ type: sql.VarChar, value: null }).format).toMatchObject({
+      dataType: DataType.VARCHAR,
+      length: 255,
+    });
+    expect(decodeBack(encode(output(sql.VarChar, 'in')), 'le')).toBe('in');
+  });
+
+  it('starts a bit output at 0 without a value: a bit is never NULL (LIVE: 245)', () => {
+    for (const value of [output(sql.Bit), { type: sql.Bit, value: undefined, output: true }]) {
+      const param = encode(value);
+      expect(param.format).toMatchObject({ dataType: DataType.BIT, status: ParamStatus.RETURN });
+      expect(decodeBack(param, 'le')).toBe(false);
+    }
+    expect(decodeBack(encode(output(sql.Bit, true)), 'le')).toBe(true);
+    // An input bit's NULL is still INTN(1) NULL, as `select ?` takes it.
+    expect(encode({ type: sql.Bit, value: null }).format).toMatchObject({
+      dataType: DataType.INTN,
+      length: 1,
+    });
+  });
+
+  it("declares a numeric or decimal output without a precision as 38 digits at the value's scale", () => {
+    const cases: [unknown, number, number, Value][] = [
+      [output(sql.Numeric), 38, 0, null],
+      [output(sql.Decimal, '1.50'), 38, 2, '1.50'],
+      [output(sql.Numeric, 12), 38, 0, '12'],
+      // Given, it's kept.
+      [output(sql.Decimal(10, 2)), 10, 2, null],
+      [output(sql.Numeric(5)), 5, 0, null],
+      [output({ type: 'numeric', scale: 3 } as never), 38, 3, null],
+    ];
+    for (const [value, precision, scale, back] of cases) {
+      const param = encode(value);
+      expect(param.format, JSON.stringify(value)).toMatchObject({ precision, scale });
+      expect(decodeBack(param, 'le')).toEqual(back);
+    }
+    expectParamError(() => encode(output(sql.Decimal, 'abc')), /can't be a decimal/);
+  });
+});
+
+describe('BLOB usertypes', () => {
+  // A procedure call needs the LOB type's usertype on a BLOB, a language
+  // command 0: each refuses the other's (LIVE, 3805 and 3811).
+  const big = 'x'.repeat(LONG_PARAM_MAX + 1);
+  const cases: [string, unknown, number, number][] = [
+    ['a long string', big, 3, 19],
+    ['text', { type: sql.Text, value: 'short' }, 3, 19],
+    ['text NULL', { type: sql.Text, value: null }, 3, 19],
+    ["text the server's charset can't hold", { type: sql.Text, value: '中' }, 5, 36],
+    ['unitext', { type: sql.UniText, value: 'a' }, 5, 36],
+    ['a long binary', Buffer.alloc(LONG_PARAM_MAX + 1), 4, 20],
+    ['image', { type: sql.Image, value: Buffer.from('a') }, 4, 20],
+  ];
+
+  it.each(cases)(
+    '%s: the LOB usertype in a procedure call, 0 in a language command',
+    (_, value, blobType, userType) => {
+      const call = encode(value, 'le', { rpc: true });
+      expect(call.format).toMatchObject({ dataType: DataType.BLOB, blobType, userType });
+      const language = encode(value, 'le', { rpc: false });
+      expect(language.format).toMatchObject({ dataType: DataType.BLOB, blobType, userType: 0 });
+      expect(call.data).toEqual(language.data);
+    },
+  );
+
+  it('leaves the usertypes of other types alone in a call', () => {
+    expect(encode('中', 'le', { rpc: true }).format.userType).toBe(35);
+    expect(encode(1, 'le', { rpc: true }).format.userType).toBe(0);
   });
 });
 
