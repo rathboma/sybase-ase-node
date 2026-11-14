@@ -26,6 +26,7 @@ import {
   encodeParams,
   LONG_PARAM_MAX,
   type ParamContext,
+  snapshotParam,
 } from '../../../src/types/param-encoder.ts';
 import { sqlTypes as sql } from '../../../src/types/param-types.ts';
 import { readValue, type Value } from '../../../src/types/values.ts';
@@ -1391,5 +1392,79 @@ describe('in another time zone', () => {
     expect(decodeBack(encode(date, 'le', { timeZone: 'local' }), 'le')).toBe(
       '0005-01-01 12:00:00.000000',
     );
+  });
+});
+
+describe('the capabilities a type needs (02 §6)', () => {
+  const ALL_BUT = (...missing: number[]): Set<number> => {
+    const granted = new Set(Array.from({ length: 112 }, (_, bit) => bit));
+    for (const bit of missing) granted.delete(bit);
+    return granted;
+  };
+
+  it.each([
+    [2 ** 40, 51, 'DATA_INT8'],
+    [2n ** 63n, 64, 'DATA_UINTN'],
+    [new Date(0), 93, 'DATA_BIGDATETIME'],
+    [new Date(0), 94, 'DATA_USECS'],
+    [{ type: sql.BigTime, value: '13:14:15' }, 94, 'DATA_USECS'],
+    [{ type: sql.Date, value: '2026-01-02' }, 71, 'DATA_DATE'],
+    [{ type: sql.Time, value: '13:14:15' }, 72, 'DATA_TIME'],
+    [{ type: sql.UniVarChar, value: 'x' }, 66, 'DATA_NLBIN'],
+    [{ type: sql.UniChar, value: 'x' }, 66, 'DATA_NLBIN'],
+    [{ type: sql.Text, value: 'x' }, 55, 'OBJECT_CHAR'],
+    [{ type: sql.Image, value: Buffer.of(1) }, 57, 'OBJECT_BINARY'],
+    [{ type: sql.UniText, value: 'x' }, 84, 'REQ_BLOB_NCHAR_16'],
+  ])('%o needs request bit %i (%s)', (value, bit, name) => {
+    expect(() => encode(value, 'le', { granted: ALL_BUT(bit) })).toThrow(
+      expect.objectContaining({
+        code: 'EPARAM',
+        message: expect.stringContaining(`didn't grant request capability ${bit} (${name})`),
+      }),
+    );
+    expect(() => encode(value, 'le', { granted: ALL_BUT() })).not.toThrow();
+    // Unknown, every capability is assumed.
+    expect(() => encode(value, 'le')).not.toThrow();
+  });
+
+  it('a NULL of the type needs it too; the base types and LONGCHAR/LONGBINARY need nothing', () => {
+    expect(() => encode({ type: sql.BigInt, value: null }, 'le', { granted: new Set() })).toThrow(
+      /capability 51/,
+    );
+    for (const value of [1, 1.5, 'x', 'x'.repeat(1000), Buffer.alloc(1000), true, null]) {
+      expect(() => encode(value, 'le', { granted: new Set() })).not.toThrow();
+    }
+    expect(() =>
+      encode({ type: sql.Decimal(10, 2), value: '1.5' }, 'le', { granted: new Set() }),
+    ).not.toThrow();
+  });
+});
+
+describe('snapshotParam', () => {
+  it('copies what the caller could change, and keeps the rest', () => {
+    const bytes = Buffer.of(1, 2);
+    const date = new Date(0);
+    const column = { type: 'varbinary', length: 10 };
+    const typed = { type: column, value: Buffer.of(3), length: 20 };
+    const before = encode(typed);
+    const copies = [bytes, date, typed].map(snapshotParam);
+    bytes[0] = 9;
+    date.setTime(1);
+    typed.value[0] = 9;
+    column.length = 99;
+    typed.length = 99;
+    expect(copies).toEqual([
+      Uint8Array.of(1, 2),
+      new Date(0),
+      { type: { type: 'varbinary', length: 10 }, value: Uint8Array.of(3), length: 20 },
+    ]);
+    // Still a typed parameter, encoded as the original was at the time.
+    expect(encode(copies[2])).toEqual(before);
+    for (const value of [1, 1n, 'x', true, null, undefined, Symbol.for('x'), [1]]) {
+      expect(snapshotParam(value)).toBe(value);
+    }
+    const factory = { type: sql.VarChar, value: 'x' };
+    expect(snapshotParam(factory)).toEqual(factory);
+    expect(encode(snapshotParam(factory))).toEqual(encode(factory));
   });
 });

@@ -23,6 +23,7 @@ import { encodeUtf16 } from '../charset/utf16.ts';
 import { AseError } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../protocol/bytes/byte-writer.ts';
+import { RequestCapability } from '../protocol/capabilities.ts';
 import { type ParamFormat, ParamStatus } from '../protocol/tokens/paramfmt.ts';
 import { DataType, type TypeInfo } from './datatypes.ts';
 import {
@@ -75,6 +76,12 @@ export interface ParamContext {
   readonly serverCharset: Charset | undefined;
   /** Which fields of a Date are its wall-clock time (D33): the same reading the decoders give. */
   readonly timeZone: TimeZoneMode;
+  /**
+   * The request capabilities the server granted (01 §5), or `undefined`
+   * to assume it has every one. A parameter whose type needs one it
+   * didn't grant is `EPARAM` (02 §6): an older server can't read it.
+   */
+  readonly granted?: ReadonlySet<number> | undefined;
 }
 
 /** A parameter, encoded: its PARAMFMT entry and its value as PARAMS carries it. */
@@ -115,6 +122,27 @@ interface Encoded {
   readonly userType?: number;
   /** The value's data, without its length prefix; `null` for NULL. */
   readonly data: Uint8Array | null;
+}
+
+/**
+ * A parameter's value as it is now, for a request that encodes it later
+ * (D38): a copy of what the caller could still change, a Uint8Array, a
+ * Date, a `{ type, value }` and its type object, so the request sends what
+ * the value was when it was made. Anything else is returned as it is:
+ * primitives can't change, and what the encoder refuses stays refused.
+ */
+export function snapshotParam(value: unknown): unknown {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (isTypedParam(value)) {
+    const { type } = value;
+    return {
+      ...value,
+      value: snapshotParam(value.value),
+      type: typeof type === 'object' && type !== null ? { ...type } : type,
+    };
+  }
+  return value;
 }
 
 /**
@@ -163,6 +191,7 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
     encoded = infer(value, ctx);
   }
   const { info, userType = 0, data } = encoded;
+  if (ctx.granted !== undefined) checkGranted(info, userType, ctx.granted);
   const status = (data === null ? ParamStatus.NULL_ALLOWED : 0) | (output ? ParamStatus.RETURN : 0);
   const writer = new ByteWriter(ctx.byteOrder, (data?.length ?? 0) + 8);
   writeValue(writer, info, data);
@@ -170,6 +199,73 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
     format: { name, status, userType, ...info, locale: '' },
     data: writer.toBuffer(),
   };
+}
+
+/**
+ * Throws `EPARAM` when the server didn't grant a request capability the
+ * type needs to be read (02 §6). The base types (10-32) every server
+ * grants aren't checked, nor LONGCHAR and LONGBINARY, which ASE takes
+ * without them (LIVE).
+ */
+function checkGranted(info: TypeInfo, userType: number, granted: ReadonlySet<number>): void {
+  for (const name of neededCapabilities(info, userType)) {
+    const bit = RequestCapability[name];
+    if (granted.has(bit)) continue;
+    throw new AseError(
+      'EPARAM',
+      `it would be sent as ${wireType(info, userType)}, which the server can't take: it didn't grant request capability ${bit} (${name}). Give the parameter a type the server has`,
+    );
+  }
+}
+
+type CapabilityName = keyof typeof RequestCapability;
+
+function neededCapabilities(info: TypeInfo, userType: number): readonly CapabilityName[] {
+  switch (info.dataType) {
+    case DataType.INTN:
+      return info.length === 8 ? ['DATA_INT8'] : [];
+    case DataType.UINTN:
+      return ['DATA_UINTN'];
+    case DataType.DATEN:
+      return ['DATA_DATE'];
+    case DataType.TIMEN:
+      return ['DATA_TIME'];
+    case DataType.BIGDATETIMEN:
+    case DataType.BIGTIMEN:
+      return ['DATA_BIGDATETIME', 'DATA_USECS'];
+    case DataType.LONGBINARY:
+      return userType === UNICHAR || userType === UNIVARCHAR ? ['DATA_NLBIN'] : [];
+    case DataType.BLOB:
+      if (info.blobType === BlobType.LONG_CHAR) return ['OBJECT_CHAR'];
+      if (info.blobType === BlobType.LONG_BINARY) return ['OBJECT_BINARY'];
+      if (info.blobType === BlobType.UNICHAR) return ['REQ_BLOB_NCHAR_16'];
+      return [];
+    default:
+      return [];
+  }
+}
+
+/** How a parameter goes on the wire, for messages: `INTN(8)`, `BLOB 5`, `LONGBINARY usertype 35`. */
+function wireType(info: TypeInfo, userType: number): string {
+  switch (info.dataType) {
+    case DataType.INTN:
+    case DataType.UINTN:
+      return `${info.dataType === DataType.INTN ? 'INTN' : 'UINTN'}(${info.length})`;
+    case DataType.DATEN:
+      return 'DATEN';
+    case DataType.TIMEN:
+      return 'TIMEN';
+    case DataType.BIGDATETIMEN:
+      return 'BIGDATETIMEN';
+    case DataType.BIGTIMEN:
+      return 'BIGTIMEN';
+    case DataType.LONGBINARY:
+      return `LONGBINARY usertype ${userType}`;
+    case DataType.BLOB:
+      return `BLOB ${info.blobType}`;
+    default:
+      return `datatype 0x${info.dataType.toString(16)}`;
+  }
 }
 
 const ASCII = /^[\0-\x7f]*$/;

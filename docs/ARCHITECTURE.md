@@ -165,7 +165,7 @@ messages). Rules:
 | API | Message |
 |---|---|
 | `query(sql)` | `TDS_LANGUAGE` (0x21) |
-| `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` for wide/long names) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p1...` (see `src/sql/`, D36) |
+| `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` when only it can describe the parameters) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p1...` (see `src/sql/`, D36) |
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for long names, + `PARAMFMT` + `PARAMS` |
 | `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
@@ -235,9 +235,13 @@ BLOB (in the server's charset, which the server doesn't convert), a
 string the server's charset can't hold as UTF-16, a `Date` as
 BIGDATETIMEN, and NULL as VARBINARY, the type that converts into the most
 others. So the encoder knows the server's charset as well as the
-session's. The token encoders
+session's, and the capabilities the server granted: a type it didn't
+grant is `EPARAM` (D38). The token encoders
 (`encodeParamFormat`, `encodeParams` in `src/protocol/tokens/`) frame them,
-PARAMFMT2 only when PARAMFMT's length can't hold the format.
+PARAMFMT2 only when PARAMFMT's length can't hold the format, and
+`encodeLanguageWithParams` (`src/protocol/requests/language.ts`) makes the
+message. The session builds it when the request's turn comes, in the
+charset the session is in by then (D38).
 
 Character data: the login asks for client charset **`utf8`**, or the
 `charset` option. ASE converts from the server charset (verified on an iso_1
