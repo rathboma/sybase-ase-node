@@ -236,7 +236,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * give a numeric or decimal output the procedure's (`sql.Output(
    * sql.Decimal(10, 2))`), as a scale too small is an error (241). Only
    * the parameters flagged as output come back, and flagging one the
-   * procedure doesn't declare `output` is an error (276).
+   * procedure doesn't declare `output` is an error (276). A text, unitext
+   * or image output is `EPARAM`: ASE returns a LOB locator for it, which
+   * the driver can't read yet. Values aren't converted from varchar to
+   * numbers (error 257): send a number as a number.
    *
    * `options.recompile` compiles a new plan for this call; `rowMode` and
    * `types` are as for {@link query}.

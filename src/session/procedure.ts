@@ -34,15 +34,15 @@ export interface ProcedureParam extends ParamInput {
  */
 export function bindProcedureParams(params: ProcedureParams | undefined): ProcedureParam[] {
   if (params === undefined) return [];
-  let bound: ProcedureParam[];
   if (Array.isArray(params)) {
     checkCount(params.length);
-    bound = params.map((value, index) => param('', String(index), `[${index}]`, value));
-  } else if (isPlainObject(params)) {
+    return params.map((value, index) => param('', String(index), `[${index}]`, value));
+  }
+  if (isPlainObject(params)) {
     const keys = Object.keys(params);
     checkCount(keys.length);
     const seen = new Map<string, string>();
-    bound = keys.map((key) => {
+    return keys.map((key) => {
       const name = key.startsWith('@') ? key : `@${key}`;
       if (name === '@') {
         throw new AseError('EPARAM', `a named parameter needs a name, not ${JSON.stringify(key)}`);
@@ -57,12 +57,10 @@ export function bindProcedureParams(params: ProcedureParams | undefined): Proced
       seen.set(name, key);
       return param(name, key, name, (params as Readonly<Record<string, unknown>>)[key]);
     });
-  } else {
-    throw new TypeError(
-      'params must be an array (positional parameters) or a plain object (named parameters)',
-    );
   }
-  return bound;
+  throw new TypeError(
+    'params must be an array (positional parameters) or a plain object (named parameters)',
+  );
 }
 
 function param(name: string, key: string, label: string, value: unknown): ProcedureParam {

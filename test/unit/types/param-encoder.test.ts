@@ -828,6 +828,12 @@ describe('inference', () => {
     expect(encode({ type: sql.Int, value: 1, output: false }).format.status).toBe(0);
   });
 
+  it('refuses a text, unitext or image output: it comes back as a LOB locator (LIVE)', () => {
+    for (const type of [sql.Text, sql.UniText, sql.Image]) {
+      expectParamError(() => encode(output(type)), /output parameter comes back as a LOB locator/);
+    }
+  });
+
   it("refuses an output that isn't a boolean", () => {
     expectParamError(
       () => encode({ type: sql.Int, value: 1, output: 'yes' }),

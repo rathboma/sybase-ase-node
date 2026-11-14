@@ -358,6 +358,11 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   a `varchar(16384)`. So the driver declares a char or binary output that has no length as
   LONGCHAR/LONGBINARY 2³¹-1, and a numeric or decimal one that has no precision as precision
   38 at its value's scale (or 0), and a bit output with no value as BIT 0 (D39).
+* A `text`, `unitext` or `image` **output** parameter comes back as a LOB locator (BLOB 6/7/8,
+  24 bytes, 02 §3.14), not its value, whatever the call declared: a BLOB 3 format got a 24-byte
+  locator for 5 and for 100 000 bytes, and a VARCHAR format was error 206 "Operand type clash:
+  TEXT_LOCATOR is incompatible with VARCHAR" (LIVE, M5.4, 16.0 and 15.7). Until the driver
+  reads locators it refuses such outputs (`EPARAM`, D39).
 * A **BLOB parameter** (02 §3.13) needs, in a procedure call, the usertype of the LOB type it
   stands for: **19 (text) for blob type 3, 20 (image) for 4, 36 (unitext) for 5**. With usertype
   0, which a language command needs, 16.0 answers error 3805 "The token datastream length was

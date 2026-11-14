@@ -216,6 +216,13 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
     output = value.output === true;
     let initial = value.value ?? null;
     if (output) {
+      if (type.type === 'text' || type.type === 'unitext' || type.type === 'image') {
+        // LIVE (16.0 and 15.7): the value comes back as a BLOB 6-8 locator.
+        throw new AseError(
+          'EPARAM',
+          `a ${type.type} output parameter comes back as a LOB locator, which the driver can't read yet: select the value in the procedure instead`,
+        );
+      }
       type = widest(type, initial);
       // A bit is never NULL: one passed NULL is error 245 (LIVE).
       if (type.type === 'bit' && initial === null) initial = false;
