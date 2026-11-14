@@ -1,7 +1,7 @@
 // The request encoders against what SAP's clients and jTDS sent: every
-// LANGUAGE request, with parameters or without, and every logout in the
-// captures, byte for byte, in both byte orders (docs/protocol/03 §2.1-2.2,
-// 01 §9).
+// LANGUAGE request, with parameters or without, every procedure call and
+// every logout in the captures, byte for byte, in both byte orders
+// (docs/protocol/03 §2.1-2.2, §3.1-3.2, 01 §9).
 
 import { describe, expect, it } from 'vitest';
 import { ByteReader } from '../../../src/protocol/bytes/byte-reader.ts';
@@ -13,13 +13,19 @@ import {
   LanguageStatus,
 } from '../../../src/protocol/requests/language.ts';
 import { encodeLogout } from '../../../src/protocol/requests/logout.ts';
+import {
+  DBRPC2_MAX_NAME,
+  encodeDbRpc,
+  encodeRpc,
+  RpcOptions,
+} from '../../../src/protocol/requests/rpc.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import type { ParamFormat } from '../../../src/protocol/tokens/paramfmt.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import { readValue } from '../../../src/types/values.ts';
 import { listCaptures, loadCapture } from '../../helpers/captures.ts';
-import { splitParamRequest } from '../../helpers/params.ts';
+import { splitParamRequest, splitRpcRequest, valueSlices } from '../../helpers/params.ts';
 import { parseTokens } from '../../helpers/tokens.ts';
 
 const captures = listCaptures().map((file) => loadCapture(file));
@@ -149,6 +155,161 @@ describe('encodeLanguageWithParams', () => {
     expect(() =>
       encodeLanguageWithParams(Buffer.from('x'), params, { ...options, allowWide: false }),
     ).toThrow(expect.objectContaining({ code: 'EPARAM' }));
+  });
+});
+
+/** Client messages that are a procedure call. */
+const rpcRequests = captures.flatMap((capture) =>
+  capture.messages.c2s
+    .filter((m) => m.payload[0] === TokenCode.DBRPC || m.payload[0] === TokenCode.DBRPC2)
+    .map((m) => ({ file: capture.file, order: capture.byteOrder, payload: m.payload })),
+);
+
+describe('encodeRpc', () => {
+  const latin1 = (text: string) => Buffer.from(text, 'latin1');
+  const intParam = (name: string, status = 0): ParamFormat => ({
+    name,
+    status,
+    userType: 0,
+    dataType: DataType.INTN,
+    length: 4,
+    locale: '',
+  });
+
+  it("rebuilds every procedure call in the captures, jConnect's (big-endian) and jTDS's", () => {
+    // jConnect calls sp_mda after every login; the proc scenario has an output parameter.
+    const clients = new Set(rpcRequests.map((r) => r.file.split(/[\\/]/).at(-2)));
+    expect(clients).toEqual(new Set(['jconnect', 'jtds', 'ase157']));
+    expect(new Set(rpcRequests.map((r) => r.order))).toEqual(new Set(['le', 'be']));
+    for (const { file, order, payload } of rpcRequests) {
+      const parts = splitRpcRequest(payload, order);
+      expect(parts.wide, file).toBe(false);
+      const slices = valueSlices(parts, order);
+      const params = parts.formats.map((format, i) => ({ format, data: slices[i] as Buffer }));
+      const rebuilt = encodeRpc(parts.name, params, {
+        byteOrder: order,
+        encodeText: latin1,
+        allowWide: true,
+        allowDbRpc2: true,
+        recompile: (parts.options & RpcOptions.RECOMPILE) !== 0,
+      });
+      expect(rebuilt.toString('hex'), file).toBe(payload.toString('hex'));
+    }
+  });
+
+  it("jConnect's and jTDS's capture_p call: positional, the output flagged RETURN", () => {
+    for (const client of ['jconnect', 'jtds']) {
+      const capture = loadCapture(`${client}/proc`);
+      const call = capture.messages.c2s.find(
+        (m) => m.payload[0] === TokenCode.DBRPC && m.payload.includes('capture_p'),
+      );
+      const parts = splitRpcRequest(call?.payload as Buffer, capture.byteOrder);
+      expect(parts.name.toString()).toBe('capture_p');
+      expect(parts.options).toBe(RpcOptions.PARAMS);
+      expect(parts.formats.map((f) => [f.name, f.status & 0x01, f.dataType])).toEqual([
+        ['', 0, DataType.INTN],
+        ['', 1, DataType.VARCHAR],
+      ]);
+      expect(parts.values).toEqual([5, null]);
+    }
+  });
+
+  it.each(['le', 'be'] as const)(
+    'DBRPC: name, options, then PARAMFMT and PARAMS, which read back at every split (%s)',
+    (order) => {
+      const data = order === 'le' ? Buffer.of(4, 42, 0, 0, 0) : Buffer.of(4, 0, 0, 0, 42);
+      const format = intParam('@a', 0x01);
+      const message = encodeRpc(Buffer.from('p'), [{ format, data }], {
+        byteOrder: order,
+        encodeText: latin1,
+        allowWide: false,
+        allowDbRpc2: true,
+      });
+      const header = order === 'le' ? [0xe6, 4, 0, 1, 0x70, 2, 0] : [0xe6, 0, 4, 1, 0x70, 0, 2];
+      expect([...message.subarray(0, 7)]).toEqual(header);
+      expect(parseTokens(message.subarray(7), order)).toEqual([
+        { type: 'PARAMFMT', params: [format] },
+        { type: 'PARAMS', values: [42] },
+      ]);
+    },
+  );
+
+  it('without parameters: DBRPC alone, no PARAMS option; recompile sets its option', () => {
+    const options = {
+      byteOrder: 'le',
+      encodeText: latin1,
+      allowWide: true,
+      allowDbRpc2: true,
+    } as const;
+    expect([...encodeRpc(latin1('sp_who'), [], options)]).toEqual([
+      0xe6,
+      9,
+      0,
+      6,
+      ...latin1('sp_who'),
+      0,
+      0,
+    ]);
+    const recompiled = encodeRpc(latin1('sp_who'), [], { ...options, recompile: true });
+    expect(splitRpcRequest(recompiled, 'le').options).toBe(RpcOptions.RECOMPILE);
+    const both = encodeRpc(
+      latin1('p'),
+      [{ format: intParam(''), data: Buffer.of(4, 1, 0, 0, 0) }],
+      { ...options, recompile: true },
+    );
+    expect(splitRpcRequest(both, 'le').options).toBe(RpcOptions.RECOMPILE | RpcOptions.PARAMS);
+  });
+
+  it('DBRPC2 for a name over 255 bytes, if the server granted it; DBRPC up to 255', () => {
+    const options = { byteOrder: 'be', encodeText: latin1, allowWide: true } as const;
+    const name255 = latin1('p'.repeat(255));
+    const narrow = encodeRpc(name255, [], { ...options, allowDbRpc2: true });
+    expect(splitRpcRequest(narrow, 'be')).toMatchObject({ wide: false, name: name255 });
+    const name266 = latin1(`tempdb.dbo.${'p'.repeat(255)}`);
+    const wide = encodeRpc(name266, [{ format: intParam(''), data: Buffer.of(4, 0, 0, 0, 1) }], {
+      ...options,
+      allowDbRpc2: true,
+    });
+    // e8, u16 length 4 + 266, u16 name length, name, u16 options.
+    expect([...wide.subarray(0, 5)]).toEqual([0xe8, 0x01, 0x0e, 0x01, 0x0a]);
+    expect(splitRpcRequest(wide, 'be')).toMatchObject({
+      wide: true,
+      name: name266,
+      options: RpcOptions.PARAMS,
+      values: [1],
+    });
+    expect(() => encodeRpc(name266, [], { ...options, allowDbRpc2: false })).toThrow(
+      expect.objectContaining({
+        code: 'EPARAM',
+        message: expect.stringMatching(/266 bytes: over 255 needs DBRPC2.*capability 87/),
+      }),
+    );
+  });
+
+  it("refuses a name too long for the token's length", () => {
+    expect(encodeDbRpc(Buffer.alloc(DBRPC2_MAX_NAME, 0x70), 'le', 0, true)).toHaveLength(
+      DBRPC2_MAX_NAME + 7,
+    );
+    expect(() => encodeDbRpc(Buffer.alloc(DBRPC2_MAX_NAME + 1), 'le', 0, true)).toThrow(
+      expect.objectContaining({ code: 'EPARAM' }),
+    );
+    expect(() => encodeDbRpc(Buffer.alloc(256))).toThrow(
+      expect.objectContaining({ code: 'EPARAM' }),
+    );
+  });
+
+  it('PARAMFMT2 when PARAMFMT cannot hold the format and wide formats are allowed', () => {
+    const params = Array.from({ length: 5000 }, (_, i) => ({
+      format: intParam(`@p${i + 1}`),
+      data: Buffer.of(4, 1, 0, 0, 0),
+    }));
+    const options = { byteOrder: 'le', encodeText: latin1, allowDbRpc2: true } as const;
+    const wide = encodeRpc(latin1('p'), params, { ...options, allowWide: true });
+    expect(splitRpcRequest(wide, 'le')).toMatchObject({ formatType: 'PARAMFMT2' });
+    expect(splitRpcRequest(wide, 'le').values).toHaveLength(5000);
+    expect(() => encodeRpc(latin1('p'), params, { ...options, allowWide: false })).toThrow(
+      expect.objectContaining({ code: 'EPARAM' }),
+    );
   });
 });
 

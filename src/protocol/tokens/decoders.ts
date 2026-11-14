@@ -24,6 +24,7 @@ import { decodeOrderBy, decodeOrderBy2, type OrderByToken } from './orderby.ts';
 import { decodeParamFmt, decodeParamFmt2, type ParamFormatToken } from './paramfmt.ts';
 import { decodeParams, type ParamsToken } from './params.ts';
 import { decodeReturnStatus, type ReturnStatusToken } from './returnstatus.ts';
+import { decodeReturnValue, type ReturnValueToken } from './returnvalue.ts';
 import { decodeKey, decodeRow, type RowToken } from './row.ts';
 import { decodeRowFmt, decodeRowFmt2, type RowFormatToken } from './rowfmt.ts';
 import type { TokenDecoder } from './token-stream-parser.ts';
@@ -46,6 +47,7 @@ export type Token =
   | ParamFormatToken
   | ParamsToken
   | ReturnStatusToken
+  | ReturnValueToken
   | RowFormatToken
   | RowToken
   | TabNameToken;
@@ -76,6 +78,7 @@ export const TOKEN_DECODERS: ReadonlyMap<number, TokenDecoder<Token>> = new Map<
   [TokenCode.PARAMFMT2, decodeParamFmt2],
   [TokenCode.PARAMS, decodeParams],
   [TokenCode.RETURNSTATUS, decodeReturnStatus],
+  [TokenCode.RETURNVALUE, decodeReturnValue],
   [TokenCode.ROW, decodeRow],
   [TokenCode.ROWFMT, decodeRowFmt],
   [TokenCode.ROWFMT2, decodeRowFmt2],
