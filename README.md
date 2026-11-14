@@ -66,10 +66,12 @@ result.resultSets;            // what it selected, as for query()
 await conn.callProcedure('sp_help', ['users']);
 ```
 
-An output parameter is as wide as the server returns unless its type gives
-a length; give a `numeric` or `decimal` output the procedure's precision
-and scale. An error inside the procedure rejects with a `ServerError`
-naming the procedure and line, once the whole response is in.
+An output parameter is as long as the server returns unless its type gives
+a length. A `numeric` or `decimal` parameter, input or output, needs the
+procedure's precision and scale (ASE 16.0 misreads a named one of another
+size). Leave a named parameter out, or `undefined`, for its default. An
+error inside the procedure rejects with a `ServerError` naming the
+procedure and line, once the whole response is in.
 
 ## Values
 

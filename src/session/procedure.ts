@@ -26,23 +26,31 @@ export interface ProcedureParam extends ParamInput {
 /**
  * The parameters of a call, each value as it is now ({@link
  * snapshotParam}): the request encodes them when its turn comes. An array
- * gives positional parameters, labelled `[0]`, `[1]`... in errors; a plain
- * object (of any realm) named ones, `@` put before each key that lacks it
- * (ASE takes no name without one: error 201, LIVE). Throws `TypeError` for
- * anything else, and `EPARAM` for more than 65 535 parameters, an empty
- * name, or two keys naming the same parameter (`a` and `@a`).
+ * gives positional parameters, labelled `[0]`, `[1]`... in errors, a hole
+ * or `undefined` being NULL; a plain object (of any realm) named ones, `@`
+ * put before each key that lacks it (ASE takes no name without one: error
+ * 201, LIVE), and a key whose value is `undefined` left out, so the
+ * procedure's default applies (`{ a, b: options.b }`). Throws `TypeError`
+ * for anything else, and `EPARAM` for more than 65 535 parameters, an
+ * empty name, or two keys naming the same parameter (`a` and `@a`).
  */
 export function bindProcedureParams(params: ProcedureParams | undefined): ProcedureParam[] {
   if (params === undefined) return [];
   if (Array.isArray(params)) {
     checkCount(params.length);
-    return params.map((value, index) => param('', String(index), `[${index}]`, value));
+    // Array.from reads a hole as undefined, where map would keep it a hole.
+    return Array.from(params, (value, index) => param('', String(index), `[${index}]`, value));
   }
   if (isPlainObject(params)) {
-    const keys = Object.keys(params);
-    checkCount(keys.length);
+    const values = params as Readonly<Record<string, unknown>>;
+    // Each value read once: a getter isn't asked twice.
+    const entries = Object.keys(values).flatMap((key) => {
+      const value = values[key];
+      return value === undefined ? [] : [[key, value] as const];
+    });
+    checkCount(entries.length);
     const seen = new Map<string, string>();
-    return keys.map((key) => {
+    return entries.map(([key, value]) => {
       const name = key.startsWith('@') ? key : `@${key}`;
       if (name === '@') {
         throw new AseError('EPARAM', `a named parameter needs a name, not ${JSON.stringify(key)}`);
@@ -55,7 +63,7 @@ export function bindProcedureParams(params: ProcedureParams | undefined): Proced
         );
       }
       seen.set(name, key);
-      return param(name, key, name, (params as Readonly<Record<string, unknown>>)[key]);
+      return param(name, key, name, value);
     });
   }
   throw new TypeError(

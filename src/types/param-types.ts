@@ -148,8 +148,8 @@ export interface TypedParam {
   /**
    * An output parameter of a procedure call (`conn.callProcedure()`): the
    * procedure's value comes back in `outputParams`, and `value`, if any,
-   * goes in. Sized as the type says, else as wide as the type goes (see
-   * {@link output}). `query()` refuses it.
+   * goes in. Sized as the type says, else a char or binary one as long as
+   * the server returns (see {@link output}). `query()` refuses it.
    */
   readonly output?: boolean;
 }
@@ -160,13 +160,11 @@ export interface TypedParam {
  * value, output: true }`. Its value comes back in the call's
  * `outputParams`, converted to `type` by the server.
  *
- * A length, precision or scale given bounds what comes back: the server
- * cuts a `sql.VarChar(10)` output to 10 bytes, and a `sql.Decimal(10, 2)`
- * output whose value has more decimals is an error (241). Without one, a
- * char or binary output is as long as the server returns (16 384 bytes),
- * and a numeric or decimal output has precision 38 and the value's scale,
- * 0 for none: give the procedure's scale for a fraction. Throws `EPARAM`
- * for a type that isn't one.
+ * A length given bounds what comes back: the server cuts a
+ * `sql.VarChar(10)` output to 10 bytes. Without one, a char or binary
+ * output is as long as the server returns. A numeric or decimal output
+ * needs the procedure's precision and scale (`sql.Decimal(10, 2)`): the
+ * call refuses one without. Throws `EPARAM` for a type that isn't one.
  */
 export function output(type: TypedParam['type'], value: unknown = null): TypedParam {
   const param: TypedParam = { type, value, output: true };

@@ -77,13 +77,29 @@ const PROCEDURES: Record<string, string> = {
   m54_echo: `@v varchar(100) = null, @u univarchar(100) = null, @dt datetime = null,
       @n numeric(10, 2) = null
     as select @v as v, @u as u, @dt as dt, @n as n`,
+  m54_num: `@n numeric(10,2) output, @b bit = 0 output as select @n = 12.34, @b = 1`,
+  // The shape that made ASE 16.0 misread a named numeric of another size (03 §3.2).
+  m54_dml: `@t numeric(10,2), @o numeric(10,2) = null output
+    as begin
+      insert m54_dml_t (total) values (@t)
+      select @o = total from m54_dml_t where id = @@identity
+      select @t as t
+    end`,
   [LONG_NAME]: `@a int as select @a * 2 as dbl`,
+};
+
+const TABLES: Record<string, string> = {
+  m54_dml_t: '(id int identity, total numeric(10,2) null)',
 };
 
 describeIntegration('callProcedure()', () => {
   beforeAll(async () => {
     const conn = await connect({ host, port, user, password, database });
     try {
+      for (const [name, columns] of Object.entries(TABLES)) {
+        await conn.query(`if object_id('${name}') is not null drop table ${name}`);
+        await conn.query(`create table ${name} ${columns}`);
+      }
       for (const [name, body] of Object.entries(PROCEDURES)) {
         await conn.query(`if object_id('${name}') is not null drop procedure ${name}`);
         await conn.query(`create procedure ${name} ${body}`);
@@ -98,6 +114,9 @@ describeIntegration('callProcedure()', () => {
     try {
       for (const name of Object.keys(PROCEDURES)) {
         await conn.query(`if object_id('${name}') is not null drop procedure ${name}`);
+      }
+      for (const name of Object.keys(TABLES)) {
+        await conn.query(`if object_id('${name}') is not null drop table ${name}`);
       }
     } finally {
       await conn.close();
@@ -214,14 +233,39 @@ describeIntegration('callProcedure()', () => {
   it('an output numeric with a scale too small: 241, the other outputs in partial', async () => {
     const conn = await connection();
     const error = await serverError(
-      conn.callProcedure('m54_types', {
-        i: 1,
-        n: sql.Output(sql.Numeric),
-        b: sql.Output(sql.Bit),
-      }),
+      conn.callProcedure('m54_num', [sql.Output(sql.Numeric(10, 0)), sql.Output(sql.Bit)]),
     );
     expect(error.number).toBe(241);
-    expect(error.partial?.outputParams).toEqual({ n: null, b: true });
+    expect(error.partial?.outputParams).toEqual({ 0: null, 1: true });
+  });
+
+  it('numeric parameters into a table: at the declared size by name, at any by position', async () => {
+    const conn = await connection();
+    const named = await conn.callProcedure('m54_dml', {
+      t: { type: sql.Decimal(10, 2), value: '1.5' },
+      o: sql.Output(sql.Decimal(10, 2)),
+    });
+    expect(named).toMatchObject({ rows: [{ t: '1.50' }], outputParams: { o: '1.50' } });
+    const float = await conn.callProcedure('m54_dml', {
+      t: 19.99,
+      o: sql.Output(sql.Decimal(10, 2)),
+    });
+    expect(float).toMatchObject({ rows: [{ t: '19.99' }], outputParams: { o: '19.99' } });
+    // Positional parameters convert whatever their size (LIVE, 16.0 and 15.7).
+    const positional = await conn.callProcedure('m54_dml', [
+      { type: sql.Decimal(12, 4), value: '2.25' },
+      sql.Output(sql.Decimal(38, 4)),
+    ]);
+    expect(positional).toMatchObject({ rows: [{ t: '2.25' }], outputParams: { 1: '2.2500' } });
+    const { rows } = await conn.query('select total from m54_dml_t order by id', undefined, {
+      rowMode: 'array',
+    });
+    expect(rows.slice(-3)).toEqual([['1.50'], ['19.99'], ['2.25']]);
+    // A numeric without its size is refused before anything is sent.
+    const error = await conn
+      .callProcedure('m54_dml', { t: { type: sql.Decimal, value: '1.5' } })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'EPARAM' });
   });
 
   it('every type as an output, at its declared size or as wide as it goes', async () => {

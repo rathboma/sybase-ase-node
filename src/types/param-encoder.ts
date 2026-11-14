@@ -94,7 +94,9 @@ export interface ParamContext {
    * command's: a BLOB then takes the usertype of the LOB type it stands
    * for (19 text, 20 image, 36 unitext), as a language command refuses
    * (error 3811) and a call needs (with 0, error 3805 on 16.0, the
-   * connection dropped on 15.7; LIVE, 02 §3.13).
+   * connection dropped on 15.7; LIVE, 02 §3.13); and a numeric or decimal
+   * parameter must give its precision (`EPARAM`), as 16.0 misreads a
+   * named one of another size than the procedure's (03 §3.2).
    */
   readonly rpc?: boolean | undefined;
 }
@@ -207,6 +209,7 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
   let output = false;
   if (isTypedParam(value)) {
     let type = resolveType(value);
+    if (ctx.rpc) checkCallPrecision(type);
     if (value.output !== undefined && typeof value.output !== 'boolean') {
       throw new AseError(
         'EPARAM',
@@ -223,7 +226,7 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
           `a ${type.type} output parameter comes back as a LOB locator, which the driver can't read yet: select the value in the procedure instead`,
         );
       }
-      type = widest(type, initial);
+      type = widest(type);
       // A bit is never NULL: one passed NULL is error 245 (LIVE).
       if (type.type === 'bit' && initial === null) initial = false;
     }
@@ -247,22 +250,32 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
 }
 
 /**
- * An output parameter's type, as wide as it goes where the caller gave no
- * size, since the declared size bounds what comes back (LIVE, 03 §3.2): a
- * char or binary type at the longest length, which the server answers
- * with LONGCHAR or LONGBINARY of 16 384 bytes, the most it returns; a
- * numeric or decimal one at precision 38, with the value's scale, or 0. A
- * scale can't be widened: the server would answer every value at it.
+ * A char or binary output parameter's type at the longest length where
+ * the caller gave none, since the declared length bounds what comes back
+ * (LIVE, 03 §3.2): the server answers LONGCHAR or LONGBINARY at 16 384
+ * bytes or more, and returns the value whole.
  */
-function widest(type: ResolvedType, value: unknown): ResolvedType {
-  if (takesLength(type.type) && type.length === undefined) {
-    return { ...type, length: LONG_DECLARED };
-  }
+function widest(type: ResolvedType): ResolvedType {
+  return takesLength(type.type) && type.length === undefined
+    ? { ...type, length: LONG_DECLARED }
+    : type;
+}
+
+/**
+ * In a procedure call, a numeric or decimal parameter needs its
+ * precision, and should have the procedure's precision and scale: ASE
+ * 16.0 SP03 misreads a **named** one declared otherwise, storing wrong
+ * values or killing the server task, and keeps the misreading in the
+ * procedure's cached plan (LIVE, 03 §3.2). So none goes at a size the
+ * caller didn't give.
+ */
+function checkCallPrecision(type: ResolvedType): void {
   if (takesPrecision(type.type) && type.precision === undefined) {
-    const scale = type.scale ?? (value === null ? 0 : toDecimal(value, type.type).scale);
-    return { ...type, precision: MAX_PRECISION, scale };
+    throw new AseError(
+      'EPARAM',
+      `a ${type.type} parameter of a procedure call needs the precision and scale the procedure declares (sql.Decimal(10, 2)): ASE 16.0 misreads one of another size`,
+    );
   }
-  return type;
 }
 
 /**
@@ -391,6 +404,8 @@ function infer(value: unknown, ctx: ParamContext): Encoded {
       if (value > 0n && value <= UINT64_MAX) {
         return encodeTyped(value, { type: 'unsigned bigint' }, ctx);
       }
+      // As NUMN at its own precision, which a procedure call can't take.
+      if (ctx.rpc) checkCallPrecision({ type: 'numeric' });
       return encodeTyped(value, { type: 'numeric' }, ctx);
     case 'string':
       return inferString(value, ctx);

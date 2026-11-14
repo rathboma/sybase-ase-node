@@ -224,22 +224,27 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * procedure as they are.
    *
    * `params` are an array for positional parameters, in the procedure's
-   * order, or an object for named ones, by name: `{ id: 5 }` or `{ '@id':
-   * 5 }`, which the server matches case-sensitively on a case-sensitive
-   * server. Leave a parameter out for its default. Values are inferred or
-   * typed as for {@link query}, and taken as they are at the call. An
-   * output parameter is `sql.Output(type)`, or `sql.Output(type, value)`
-   * to pass a value in too (`{ type, value, output: true }` alike); its
-   * value comes back in `outputParams`, keyed as `params` gives it: by
-   * name, or by index for an array. Without a length, precision or scale,
-   * an output is as wide as the server returns, but for a numeric's scale:
-   * give a numeric or decimal output the procedure's (`sql.Output(
-   * sql.Decimal(10, 2))`), as a scale too small is an error (241). Only
-   * the parameters flagged as output come back, and flagging one the
-   * procedure doesn't declare `output` is an error (276). A text, unitext
-   * or image output is `EPARAM`: ASE returns a LOB locator for it, which
-   * the driver can't read yet. Values aren't converted from varchar to
-   * numbers (error 257): send a number as a number.
+   * order (`undefined` sends NULL), or an object for named ones, by name:
+   * `{ id: 5 }` or `{ '@id': 5 }`, which the server matches
+   * case-sensitively on a case-sensitive server. Leave a parameter out, or
+   * set it `undefined`, for its default; `null` sends NULL. Values are
+   * inferred or typed as for {@link query}, and taken as they are at the
+   * call; the server converts them to the procedure's types, but not from
+   * varchar to a number (error 257): send a number as a number. A numeric
+   * or decimal type needs the procedure's precision and scale
+   * (`{ type: sql.Decimal(10, 2), value }`), or the call is `EPARAM`: ASE
+   * 16.0 misreads a named numeric parameter of another size, storing
+   * wrong values or dropping the connection.
+   *
+   * An output parameter is `sql.Output(type)`, or `sql.Output(type,
+   * value)` to pass a value in too (`{ type, value, output: true }`
+   * alike); its value comes back in `outputParams`, keyed as `params`
+   * gives it: by name, or by index for an array. Without a length, a char
+   * or binary output is as long as the server returns; with one, the
+   * server cuts it there. Only the parameters flagged as output come
+   * back, and flagging one the procedure doesn't declare `output` is an
+   * error (276). A text, unitext or image output is `EPARAM`: ASE returns
+   * a LOB locator for it, which the driver can't read yet.
    *
    * `options.recompile` compiles a new plan for this call; `rowMode` and
    * `types` are as for {@link query}.

@@ -126,6 +126,18 @@ describe('callProcedure()', () => {
     await conn.close();
   });
 
+  it('a hole or undefined in an array is NULL; an undefined named value is left out', async () => {
+    const server = scripted(() => [returnStatusBytes('le', 0), doneBytes('le')], granted);
+    const conn = await open(server);
+    // biome-ignore lint/suspicious/noSparseArray: the hole is the point
+    await conn.callProcedure('p', [, 2, undefined]);
+    await conn.callProcedure('p', { a: 1, b: undefined });
+    const [positional, named] = calls(server.received);
+    expect(positional?.values).toEqual([null, 2, null]);
+    expect(named?.formats.map((f) => f.name)).toEqual(['@a']);
+    await conn.close();
+  });
+
   it('without parameters: DBRPC alone; recompile sets its option', async () => {
     const server = scripted(() => [returnStatusBytes('le', 0), doneBytes('le')], granted);
     const conn = await open(server);
@@ -276,6 +288,20 @@ describe('callProcedure()', () => {
     });
     const dup = await rejection(conn.callProcedure('p', { a: 1, '@a': 2 }));
     expect(dup).toMatchObject({ code: 'EPARAM' });
+    // A numeric without its precision: ASE 16.0 misreads a named one of another size.
+    const unsized = await rejection(
+      conn.callProcedure('p', { t: { type: sql.Decimal, value: '1.5' } }),
+    );
+    expect(unsized).toMatchObject({
+      code: 'EPARAM',
+      message: expect.stringMatching(
+        /^parameter @t: a decimal parameter of a procedure call needs/,
+      ),
+    });
+    expect(await rejection(conn.callProcedure('p', [sql.Output(sql.Numeric)]))).toMatchObject({
+      code: 'EPARAM',
+      message: expect.stringMatching(/^parameter \[0\]: /),
+    });
     expect(server.received.length).toBe(before);
     expect(conn.state).toBe('ready');
     await conn.close();

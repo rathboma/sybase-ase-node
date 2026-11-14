@@ -885,22 +885,47 @@ describe('inference', () => {
     });
   });
 
-  it("declares a numeric or decimal output without a precision as 38 digits at the value's scale", () => {
-    const cases: [unknown, number, number, Value][] = [
-      [output(sql.Numeric), 38, 0, null],
-      [output(sql.Decimal, '1.50'), 38, 2, '1.50'],
-      [output(sql.Numeric, 12), 38, 0, '12'],
-      // Given, it's kept.
-      [output(sql.Decimal(10, 2)), 10, 2, null],
-      [output(sql.Numeric(5)), 5, 0, null],
-      [output({ type: 'numeric', scale: 3 } as never), 38, 3, null],
+  // ASE 16.0 misreads a named numeric parameter of another size than the
+  // procedure's: wrong values, a dead server task (LIVE, 03 §3.2).
+  it('in a procedure call, refuses a numeric or decimal without its precision, input or output', () => {
+    const call = { rpc: true };
+    const refused: unknown[] = [
+      { type: sql.Decimal, value: '1.5' },
+      { type: sql.Numeric(), value: null },
+      { type: 'numeric', value: 1 },
+      { type: 'decimal', scale: 2, value: '1.50' },
+      output(sql.Decimal),
+      output(sql.Numeric, '1.50'),
+      // A bigint past 64 bits would go as NUMN at its own precision.
+      2n ** 70n,
     ];
-    for (const [value, precision, scale, back] of cases) {
-      const param = encode(value);
-      expect(param.format, JSON.stringify(value)).toMatchObject({ precision, scale });
-      expect(decodeBack(param, 'le')).toEqual(back);
+    for (const value of refused) {
+      expectParamError(
+        () => encode(value, 'le', call),
+        /parameter of a procedure call needs the precision and scale the procedure declares/,
+      );
     }
-    expectParamError(() => encode(output(sql.Decimal, 'abc')), /can't be a decimal/);
+    const kept: [unknown, number, number][] = [
+      [{ type: sql.Decimal(10, 2), value: '1.5' }, 10, 2],
+      [{ type: sql.Numeric(10), value: 7 }, 10, 0],
+      [{ type: 'decimal', precision: 12, scale: 4, value: null }, 12, 4],
+      [output(sql.Decimal(10, 2)), 10, 2],
+      [output(sql.Numeric(5), 3), 5, 0],
+    ];
+    for (const [value, precision, scale] of kept) {
+      expect(encode(value, 'le', call).format, JSON.stringify(value)).toMatchObject({
+        precision,
+        scale,
+      });
+    }
+    // Other types keep their inference in a call; a language command, its own size.
+    expect(encode(1.5, 'le', call).format.dataType).toBe(DataType.FLTN);
+    expect(encode(2n ** 63n, 'le', call).format.dataType).toBe(DataType.UINTN);
+    expect(encode({ type: sql.Decimal, value: '1.5' }).format).toMatchObject({
+      precision: 2,
+      scale: 1,
+    });
+    expect(encode(2n ** 70n).format.dataType).toBe(DataType.NUMN);
   });
 });
 

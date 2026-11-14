@@ -344,20 +344,40 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   flagged is an input and doesn't come back (LIVE, M5.4).
 * The value sent for an output is its input: `@c = 100` flagged output with `select @c = @c +
   1` came back 101 (LIVE, M5.4).
-* RPC parameters are converted to the procedure's types as an assignment would, but not from a
-  varchar to a number (`'5'` for an `int` is error 257), a bigint value too big for an `int`
-  is 247, and a NULL for a `bit` (which is never NULL) is 245, as input or output (LIVE, M5.4,
-  16.0 and 15.7). An untyped NULL (VARBINARY) goes into int, datetime and numeric parameters.
+* RPC parameters are converted to the procedure's types, but not from a varchar to a number
+  (`'5'` for an `int` is error 257); a bigint value too big for an `int` is 247, and a NULL for
+  a `bit` (which is never NULL) is 245, as input or output (LIVE, M5.4, 16.0 and 15.7). An
+  untyped NULL (VARBINARY) goes into int, datetime and numeric parameters. Ints, floats, money
+  and dates of any width convert right, named or positional.
+* **ASE 16.0 SP03 PL02 misreads a *named* NUMN or DECN parameter whose precision or scale
+  differs from the procedure's** (LIVE, M5.4 review; `procedure deferred compilation` 1, the
+  default). In a procedure that inserts the parameter into a table and reads it back by
+  `@@identity`, a `@t = 1.5` sent as DECN(2,1) to `@t numeric(10,2)` was stored as
+  `644245094.40` (its bytes taken at the column's precision), `1.5` as DECN(12,4) as `150.00`;
+  `@t` itself read at the sent type (`1.5000`). A precision only larger (DECN(38,2)), or an
+  output declared (38,4) for a `numeric(10,2)`, killed the server task (error 222 severity 20 or
+  SIGSEGV), leaving an "infected" process that holds its locks until the server restarts. The
+  misreading stays in the procedure's cached plan: later calls, from any client, a language
+  `exec p 3.25` included, read `@t` at the first call's type (241, or wrong values) until the
+  procedure is recompiled; `recompile` on the call doesn't help. **Positional** parameters
+  convert right whatever their size, inputs and outputs, and so do named ones at the declared
+  size; 15.7 ESD#1 converts right in every case. Simpler procedures (no `@@identity` read)
+  converted right named too. So the driver sends no numeric or decimal at a size the caller
+  didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint past 64
+  bits (NUMN at its own precision), D39. A caller that names a size other than the
+  procedure's is still exposed on 16.0.
 * An output parameter's format bounds what comes back (LIVE, M5.2, M5.4): `varchar(5)` and
   `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5, a
   VARCHAR(255) for a 600-byte `varchar(1000)` as 255 bytes, silently; a `CHAR(255)` for a
   `char(10)` came back as 10 (the variable's padding, not the format's). A NULL
   `numeric(38,0)` output assigned `12.34` is error 241 (scale) and a `numeric(2,1)` one error
-  247 (overflow), the value then NULL; `numeric(38,10)` returned it at scale 10. A LONGCHAR or
-  LONGBINARY output declared 2³¹-1 comes back declared 16 384 and whole: 600 bytes, 16 384 of
-  a `varchar(16384)`. So the driver declares a char or binary output that has no length as
-  LONGCHAR/LONGBINARY 2³¹-1, and a numeric or decimal one that has no precision as precision
-  38 at its value's scale (or 0), and a bit output with no value as BIT 0 (D39).
+  247 (overflow), the value then NULL; `numeric(38,10)` returned it at scale 10 (positional;
+  named, a size other than the procedure's is unsafe on 16.0, below). A LONGCHAR or LONGBINARY
+  output declared 2³¹-1 comes back declared 16 384 (32 768 for a utf8 session on the iso_1
+  server, LIVE review) and whole: 600 bytes, 16 384 of a `varchar(16384)`, 16 384 `é` as
+  16 384 characters. So the driver declares a char or binary output that has no length as
+  LONGCHAR/LONGBINARY 2³¹-1, requires a numeric or decimal one to give its precision, and
+  declares a bit output with no value as BIT 0 (D39).
 * A `text`, `unitext` or `image` **output** parameter comes back as a LOB locator (BLOB 6/7/8,
   24 bytes, 02 §3.14), not its value, whatever the call declared: a BLOB 3 format got a 24-byte
   locator for 5 and for 100 000 bytes, and a VARCHAR format was error 206 "Operand type clash:
@@ -407,7 +427,9 @@ DONE(status 0x0000, count=1)                        <- final token is DONE, not 
   the u16 length: `u8` name length + name, `u8` status, `i32` usertype, `u8` datatype, the
   type information, then the value as PARAMS carries it, and **no locale** (LIVE, M5.4, 16.0
   and 15.7: `@c` came back `02 4063 01 07000000 38 65000000`, INT4 101). Without WIDETABLE a
-  char output is cut to 255 bytes with warning 9558 whatever its declared length.
+  char output declared LONGCHAR came back as VARCHAR cut to 255 bytes with warning 9558 on 15.7,
+  and on 16.0 under tdsprobe's capabilities; under the driver's capabilities less WIDETABLE,
+  16.0 returned a RETURNVALUE LONGCHAR(300) whole (LIVE, M5.4 review).
 * The **top-level RPC ends with `DONE`** (status 0, count echoes the last statement, no COUNT
   bit); nested procedures end with `DONEPROC(MORE|PROC)` (LIVE L3 `p_outer`). The spec says
   procedures end with DONEPROC (FS p.199/203) — not what ASE 16 does for the outermost RPC.
@@ -1135,7 +1157,7 @@ back-pressure by pausing socket reads, and do not expect real-time `print` outpu
 | L14 | ROWFMT2 label/catalog/schema/table/column fields | §5.1 |
 | L15 | chained mode: select/insert/commit, `set chained` in tran, ATTN during RPC | §11.4, §8.1 |
 | L16 | response cap 71 (CUMULATIVE_DONE) vs none, DML batch and RPC | no observable difference |
-| L17 | (M5.4, 16.0 and 15.7) DBRPC: output order, names and case, unflagged and wrongly flagged outputs, in/out values, declared sizes (VARCHAR/LONGCHAR/CHAR/NUMN/LONGBINARY) of outputs, RETURNVALUE without WIDETABLE, nested procedures, errors (raiserror, dup key, 249, 241, 201, 2812), DBRPC2 and qualified names, BLOB parameters by usertype, bit parameters | §3.1-3.3; BLOBs need usertype 19/20/36 in a call; bit is never NULL |
+| L17 | (M5.4, 16.0 and 15.7) DBRPC: output order, names and case, unflagged and wrongly flagged outputs, in/out values, declared sizes (VARCHAR/LONGCHAR/CHAR/NUMN/LONGBINARY) of outputs, RETURNVALUE without WIDETABLE, nested procedures, errors (raiserror, dup key, 249, 241, 201, 2812), DBRPC2 and qualified names, BLOB parameters by usertype, bit parameters, numeric parameters of other sizes named and positional into a table | §3.1-3.3; BLOBs need usertype 19/20/36 in a call; bit is never NULL; 16.0 misreads named numerics of another size |
 
 ## Appendix B — capabilities used by the probe
 

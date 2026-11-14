@@ -49,6 +49,32 @@ describe('bindProcedureParams', () => {
     expect(bindProcedureParams(bare).map((p) => p.name)).toEqual(['@b']);
   });
 
+  it('leaves out a named value that is undefined, for its default; an array sends NULL for it, and for a hole', () => {
+    const bound = bindProcedureParams({ a: 1, b: undefined, c: null });
+    expect(bound.map((p) => [p.name, p.value])).toEqual([
+      ['@a', 1],
+      ['@c', null],
+    ]);
+    // biome-ignore lint/suspicious/noSparseArray: the hole is the point
+    const positional = bindProcedureParams([, 2, undefined]);
+    expect(positional.map((p) => [p.key, p.value])).toEqual([
+      ['0', undefined],
+      ['1', 2],
+      ['2', undefined],
+    ]);
+    // Each value is read once.
+    let reads = 0;
+    const getter = Object.defineProperty({}, 'x', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return 5;
+      },
+    });
+    expect(bindProcedureParams(getter).map((p) => p.value)).toEqual([5]);
+    expect(reads).toBe(1);
+  });
+
   it('takes each value as it is now: a Buffer or Date changed later is sent as it was', () => {
     const buffer = Buffer.from('abc');
     const date = new Date(0);
