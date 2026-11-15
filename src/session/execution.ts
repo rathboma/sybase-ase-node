@@ -133,6 +133,10 @@ export class ExecutionStream<R> implements Execution<R> {
     return this.reader.messages;
   }
 
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.cancel();
+  }
+
   // The session's side.
 
   /** A token of the response. Ignored once cancelled. */
@@ -161,6 +165,9 @@ export class ExecutionStream<R> implements Execution<R> {
 
   [Symbol.asyncIterator](): AsyncIterableIterator<ResultEvent<R>> {
     this.claim('iterator');
+    // The events carry the messages: keeping them all too would grow with
+    // a script's output (a `print` loop). The errors stay, for the end.
+    this.reader.keepErrorsOnly();
     return this.iterator<ResultEvent<R>>();
   }
 
@@ -171,10 +178,16 @@ export class ExecutionStream<R> implements Execution<R> {
 
   collect(): Promise<QueryResult<R>> {
     try {
-      this.claim('collect');
+      return this.startCollecting();
     } catch (error) {
+      // Resuming reads runs the session's work in this call, its close
+      // listeners included: what they throw rejects, as a promise should.
       return Promise.reject(error);
     }
+  }
+
+  private startCollecting(): Promise<QueryResult<R>> {
+    this.claim('collect');
     if (this.state === 'failed') return Promise.reject(this.failure);
     const collector = new ResultCollector();
     for (let i = this.head; i < this.queue.length; i++) {
@@ -208,13 +221,14 @@ export class ExecutionStream<R> implements Execution<R> {
   cancel(): Promise<void> {
     if (!this.cancelled) {
       this.cancelled = true;
-      this.clearQueue();
       // What the application hasn't seen the end of ends with ECANCEL,
-      // unless the request had already failed by itself.
+      // unless the request had already failed by itself, or the whole
+      // response is in and taken (its end, or error, is what's left).
       const seen =
         this.finished ||
         this.state === 'failed' ||
-        (this.state === 'ended' && this.collecting !== undefined);
+        (this.state === 'ended' && (this.collecting !== undefined || this.nothingLeftToRead()));
+      this.clearQueue();
       if (!seen) {
         this.state = 'failed';
         this.failure = new AseError('ECANCEL', 'the request was cancelled');
@@ -224,6 +238,14 @@ export class ExecutionStream<R> implements Execution<R> {
       this.unpause();
     }
     return this.control.cancel();
+  }
+
+  /** Nothing waits that the reader would get: no event, or for `rows()` no row. */
+  private nothingLeftToRead(): boolean {
+    for (let i = this.head; i < this.queue.length; i++) {
+      if (this.consumer !== 'rows' || this.queue[i]?.kind === 'row') return false;
+    }
+    return true;
   }
 
   private iterator<T>(): AsyncIterableIterator<T> {
@@ -348,12 +370,16 @@ export class ExecutionStream<R> implements Execution<R> {
 
   private settleCollect(): void {
     const collecting = this.collecting as PromiseWithResolvers<QueryResult<R>>;
-    const collector = this.collector as ResultCollector;
-    let result = collector.result<R>(this.reader.messages);
-    const { finish, errors } = this.options;
-    if (finish !== undefined) result = finish(result, this.reader.outputParams);
-    const error = errors === 'throw' ? this.reader.error(result) : undefined;
-    if (error === undefined) collecting.resolve(result);
-    else collecting.reject(error);
+    try {
+      const collector = this.collector as ResultCollector;
+      let result = collector.result<R>(this.reader.messages);
+      const { finish, errors } = this.options;
+      if (finish !== undefined) result = finish(result, this.reader.outputParams);
+      const error = errors === 'throw' ? this.reader.error(result) : undefined;
+      if (error === undefined) collecting.resolve(result);
+      else collecting.reject(error);
+    } catch (error) {
+      collecting.reject(error);
+    }
   }
 }

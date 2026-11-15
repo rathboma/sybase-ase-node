@@ -223,14 +223,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * is {@link query}). While more than `options.highWaterMark` events
    * (default 1000) wait to be read, the driver stops reading from the
    * server, which then waits too; so read it to its end or cancel it, or
-   * the connection stays held and the requests after it wait. Leaving the
+   * the connection stays held and the requests after it wait. Don't make
+   * another request on this connection inside the loop: it waits for the
+   * loop, which waits for it (use a second connection). Leaving the
    * loop early (`break`, `return`, a throw) cancels the request: the
    * driver reads the rest of the response and drops it, and the next
    * request goes ahead after that (an attention that stops the server
    * sooner comes with M6.2).
    *
    * Errors the server reports arrive as `message` events, and the loop
-   * throws the `ServerError` at the end, after every event; with
+   * throws the `ServerError` at the end, after every event (its
+   * `messages` are the errors; the others came as events); with
    * `options.errors: 'report'` it ends normally. A value that can't be
    * sent, a closed connection or a response that isn't TDS throw at the
    * point the loop reaches, as they reject {@link query}: nothing is

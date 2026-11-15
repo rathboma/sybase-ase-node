@@ -507,16 +507,6 @@ export class Session {
   }
 
   /**
-   * {@link execute}, collected: resolves with the results, or rejects only
-   * once the whole response has been read, so the session stays usable:
-   * with a `ServerError` carrying the results as `partial` when the server
-   * reported an error (03 §5.7, D12), unless `errors` is `report`.
-   */
-  query<R>(request: SqlRequest): Promise<QueryResult<R>> {
-    return this.execute<R>(request).collect();
-  }
-
-  /**
    * Calls `request.procedure` with its parameters as one DBRPC request
    * (03 §3), after any request before it, and resolves with its results,
    * return status and output parameters, keyed as the parameters say
@@ -593,16 +583,20 @@ export class Session {
         await this.send(PacketType.NORMAL, payload, (token) => execution.push(token), types, turn);
         return noop;
       });
-    }).then(
-      () => {
-        turn.over.resolve();
-        execution.end();
-      },
-      (error: unknown) => {
-        turn.over.resolve();
-        execution.fail(error);
-      },
-    );
+    })
+      .then(
+        () => {
+          turn.over.resolve();
+          execution.end();
+        },
+        (error: unknown) => {
+          turn.over.resolve();
+          execution.fail(error);
+        },
+      )
+      // Settling runs the application's side (a waiting next(), collect()):
+      // nothing it throws may become an unhandled rejection.
+      .catch((error: unknown) => execution.fail(error));
     return execution;
   }
 

@@ -194,15 +194,19 @@ export interface ProcedureResult<R = Row> extends QueryResult<R> {
  * Events wait in a queue for the reader; past `highWaterMark` of them,
  * the driver stops reading from the server until the reader catches up.
  * So an execution must be read to its end, or cancelled: one left unread
- * holds the connection, and the requests after it wait.
+ * holds the connection, and the requests after it wait. That includes a
+ * request on the same connection made inside the loop, which waits for
+ * the loop that waits for it: use another connection for that. `await
+ * using` cancels it at the end of its scope.
  *
  * When the server reports an error, the error comes as a `message` event,
- * and the iteration throws a `ServerError` at the end, after every event;
- * `collect()` rejects with it as `query()` does. With `errors: 'report'`
- * neither throws. Leaving the loop early (`break`, `return`, a throw)
- * cancels the request.
+ * and the iteration throws a `ServerError` at the end, after every event
+ * (its `messages` are the errors: the rest came as events); `collect()`
+ * rejects with it as `query()` does. With `errors: 'report'` neither
+ * throws. Leaving the loop early (`break`, `return`, a throw) cancels
+ * the request.
  */
-export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>> {
+export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>>, AsyncDisposable {
   /** Every event. Throws `TypeError` if the execution is already being read. */
   [Symbol.asyncIterator](): AsyncIterableIterator<ResultEvent<R>>;
   /** The rows of every result set. Throws `TypeError` if the execution is already being read. */
@@ -222,6 +226,12 @@ export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>> {
    * request; never rejects.
    */
   cancel(): Promise<void>;
-  /** Every message so far, in order: `print`, warnings and errors. */
+  /**
+   * The messages so far, in order: `print`, warnings and errors. Iterating
+   * the events, which carry every message, keeps only the errors here, so
+   * a script that prints a lot doesn't pile its output up in memory.
+   */
   readonly messages: readonly ServerMessage[];
+  /** `cancel()`, for `await using`: does nothing to an execution read to its end. */
+  [Symbol.asyncDispose](): Promise<void>;
 }

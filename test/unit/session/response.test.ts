@@ -1,14 +1,20 @@
 // Response assembly (docs/protocol/03 §3.3, §5.4-5.7, §6.3): hand-made
-// token streams in the shapes ASE sends, through ResponseBuilder.
+// token streams in the shapes ASE sends, through a ResponseReader into a
+// ResultCollector, as collect() composes them.
 
 import { describe, expect, it } from 'vitest';
 import { ServerError } from '../../../src/errors.ts';
+import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus, TranState } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { ColumnStatus } from '../../../src/protocol/tokens/rowfmt.ts';
-import type { RowMode } from '../../../src/result.ts';
-import { ResponseBuilder } from '../../../src/session/response.ts';
+import type { QueryResult, RowMode } from '../../../src/result.ts';
+import {
+  type OutputParam,
+  ResponseReader,
+  ResultCollector,
+} from '../../../src/session/response.ts';
 import {
   doneBytes,
   eedBytes,
@@ -23,6 +29,32 @@ import {
 } from '../../helpers/tokens.ts';
 
 const { MORE, COUNT, ERROR, EVENT } = DoneStatus;
+
+/** A reader into a collector, as `ExecutionStream.collect()` composes them. */
+class ResponseBuilder {
+  private readonly reader: ResponseReader;
+  private readonly collector = new ResultCollector();
+
+  constructor(rowMode: RowMode) {
+    this.reader = new ResponseReader(rowMode, this.collector);
+  }
+
+  push(token: Token): void {
+    this.reader.push(token);
+  }
+
+  get outputParams(): readonly OutputParam[] {
+    return this.reader.outputParams;
+  }
+
+  result<R>(): QueryResult<R> {
+    return this.collector.result<R>(this.reader.messages);
+  }
+
+  error(partial: QueryResult<unknown> = this.result()): ServerError | undefined {
+    return this.reader.error(partial);
+  }
+}
 
 function build(tokens: readonly Buffer[], rowMode: RowMode = 'object'): ResponseBuilder {
   const builder = new ResponseBuilder(rowMode);

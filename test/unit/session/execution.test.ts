@@ -114,7 +114,45 @@ describe('ExecutionStream events', () => {
       { kind: 'row', resultSet: 1, row: { a: 1 } },
       { kind: 'done', rowCount: 1, more: false, error: false, inTransaction: true },
     ]);
-    expect(execution.messages).toEqual([expect.objectContaining({ message: 'hi' })]);
+    // The events carried it: an iterator's execution keeps the errors only.
+    expect(execution.messages).toEqual([]);
+  });
+
+  it('messages: iterating the events keeps the errors only; rows() and collect() keep all', async () => {
+    const info = eedBytes('le', { number: 0, severity: 10, message: 'progress' });
+    const tokens = [info, doneBytes('le', MORE), raiserror, doneBytes('le', MORE | ERROR), info];
+    const iterated = execution_({ errors: 'report' });
+    iterated.push(info); // before anyone reads: kept until the iterator claims it
+    const iterator = iterated.execution[Symbol.asyncIterator]();
+    iterated.push(...tokens, doneBytes('le'));
+    iterated.execution.end();
+    for (let r = await iterator.next(); !r.done; r = await iterator.next());
+    expect(iterated.execution.messages.map((m) => m.number)).toEqual([50000]);
+
+    const rowsOnly = execution_({ errors: 'report' });
+    rowsOnly.push(...tokens, doneBytes('le'));
+    rowsOnly.execution.end();
+    await all(rowsOnly.execution.rows());
+    expect(rowsOnly.execution.messages.map((m) => m.message)).toEqual([
+      'progress',
+      'boom',
+      'progress',
+    ]);
+  });
+
+  it('a statement that failed with informational messages only: the error names the last one', async () => {
+    const { execution, push } = execution_();
+    const aborted = eedBytes('le', {
+      number: 3621,
+      severity: 10,
+      message: 'Command has been aborted.',
+    });
+    push(aborted, doneBytes('le', ERROR | COUNT, 0));
+    execution.end();
+    const error = await rejection(all(execution));
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ number: 3621 });
+    expect((error as ServerError).messages).toEqual([expect.objectContaining({ number: 3621 })]);
   });
 
   it('reach a reader that is already waiting', async () => {
@@ -299,6 +337,26 @@ describe('ExecutionStream errors', () => {
   });
 });
 
+describe('ExecutionStream collect() with a finish hook', () => {
+  it('a hook that throws rejects collect(), never leaving it pending', async () => {
+    const control = new FakeControl();
+    const execution = new ExecutionStream<Row>(
+      {
+        rowMode: 'object',
+        highWaterMark: 10,
+        errors: 'throw',
+        finish: () => {
+          throw new Error('finish failed');
+        },
+      },
+      control,
+    );
+    const collected = execution.collect();
+    execution.end();
+    expect(await rejection(collected)).toMatchObject({ message: 'finish failed' });
+  });
+});
+
 describe('ExecutionStream: read once', () => {
   it('a second reader is a TypeError, whichever way', async () => {
     const { execution } = execution_();
@@ -375,6 +433,48 @@ describe('ExecutionStream cancel', () => {
     failed.execution.fail(failure);
     void failed.execution.cancel();
     expect(await rejection(failed.execution.collect())).toBe(failure);
+  });
+
+  it('after the last event was taken: the reading ends as it would have', async () => {
+    const ok = execution_();
+    ok.push(...select(1, 0));
+    ok.execution.end();
+    const iterator = ok.execution.rows();
+    expect(await iterator.next()).toEqual({ done: false, value: { a: 1 } });
+    ok.control.cancelled.resolve();
+    await ok.execution.cancel();
+    expect(await iterator.next()).toEqual({ done: true, value: undefined });
+
+    const failing = execution_();
+    failing.push(raiserror, doneBytes('le', ERROR));
+    failing.execution.end();
+    const events = failing.execution[Symbol.asyncIterator]();
+    await events.next();
+    await events.next();
+    void failing.execution.cancel();
+    expect(await rejection(events.next())).toBeInstanceOf(ServerError);
+  });
+
+  it('await using: cancels on the way out, and does nothing once read to the end', async () => {
+    const { execution, control, push } = execution_();
+    control.cancelled.resolve();
+    push(...select(2));
+    {
+      await using ex = execution;
+      const iterator = ex.rows();
+      await iterator.next();
+    }
+    expect(control.calls).toEqual(['cancel']);
+
+    const read = execution_();
+    read.control.cancelled.resolve();
+    read.push(...select(1, 0));
+    read.execution.end();
+    {
+      await using ex = read.execution;
+      expect(await all(ex.rows())).toEqual([{ a: 1 }]);
+    }
+    expect(read.control.calls).toEqual(['cancel']);
   });
 
   it('cancelled before it is read: reading it throws ECANCEL', async () => {

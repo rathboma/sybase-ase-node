@@ -63,8 +63,10 @@ for await (const event of conn.execute('select * from big_table', [], { rowMode:
 for await (const row of conn.execute('select * from big_table').rows()) write(row);
 ```
 
-Read an execution to its end or leave the loop (`break` cancels it): one
-left unread holds the connection. A server error comes as a `message`
+Read an execution to its end or leave the loop (`break` cancels it, and so
+does `await using` at the end of its scope): one left unread holds the
+connection. Don't run another query on the same connection inside the
+loop: it waits for the loop, which waits for it. A server error comes as a `message`
 event, and the loop throws a `ServerError` after the last event. Pass
 `errors: 'report'` to `execute()` or `query()` to keep going instead,
 every result set around a failing statement kept and the error among the

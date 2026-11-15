@@ -13,7 +13,7 @@ import { ColumnStatus } from '../protocol/tokens/rowfmt.ts';
 import type { DoneEvent, QueryResult, ResultSet, Row, RowMode } from '../result.ts';
 import { type ColumnMetadata, columnMetadata } from '../types/column-metadata.ts';
 import type { Value } from '../types/values.ts';
-import { requestError, serverMessage } from './messages.ts';
+import { isErrorMessage, requestError, serverMessage } from './messages.ts';
 
 /** Where a {@link ResponseReader} puts what a response returns, in order. */
 export interface ResultSink {
@@ -42,14 +42,20 @@ export interface OutputParam {
 
 /**
  * Reads a response token by token into a {@link ResultSink}, keeping
- * what decides how the request went: every message, whether a statement
+ * what decides how the request went: the messages, whether a statement
  * failed, and the output parameters of the last procedure.
  */
 export class ResponseReader {
-  /** Every message so far, in order: `print`, warnings and errors. */
-  readonly messages: ServerMessage[] = [];
+  /**
+   * The messages so far, in order: `print`, warnings and errors; only the
+   * errors after {@link keepErrorsOnly}.
+   */
+  messages: ServerMessage[] = [];
   private readonly rowMode: RowMode;
   private readonly sink: ResultSink;
+  private keepAll = true;
+  /** The last message, kept or not: the error when a statement failed without an error-severity one. */
+  private last: ServerMessage | undefined;
   private failed = false;
   private outputs: OutputParam[] = [];
   /** The format of the output parameters' PARAMS. */
@@ -129,11 +135,22 @@ export class ResponseReader {
         if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.eedData = true;
         const message = serverMessage(token);
         if (message !== undefined) {
-          this.messages.push(message);
+          this.last = message;
+          if (this.keepAll || isErrorMessage(message)) this.messages.push(message);
           this.sink.message(message);
         }
       }
     }
+  }
+
+  /**
+   * From now on keeps only the error-severity messages, and drops the
+   * others kept so far: for a reader that gets every message as it comes,
+   * so they don't pile up over a long script.
+   */
+  keepErrorsOnly(): void {
+    this.keepAll = false;
+    this.messages = this.messages.filter(isErrorMessage);
   }
 
   /**
@@ -150,7 +167,7 @@ export class ResponseReader {
    * `undefined` when it succeeded (03 §5.7, §6.3).
    */
   error(partial?: QueryResult<unknown>): ServerError | undefined {
-    return requestError(this.messages, this.failed, partial);
+    return requestError(this.messages, this.failed, partial, this.last);
   }
 
   private row({ visible, names }: Current, values: readonly Value[]): unknown {
@@ -214,34 +231,5 @@ export class ResultCollector implements ResultSink {
       messages,
       ...(this.status !== undefined && { returnStatus: this.status }),
     };
-  }
-}
-
-/** A reader into a collector: a response straight to its {@link QueryResult}. */
-export class ResponseBuilder {
-  private readonly reader: ResponseReader;
-  private readonly collector = new ResultCollector();
-
-  constructor(rowMode: RowMode) {
-    this.reader = new ResponseReader(rowMode, this.collector);
-  }
-
-  push(token: Token): void {
-    this.reader.push(token);
-  }
-
-  /** See {@link ResponseReader.outputParams}. */
-  get outputParams(): readonly OutputParam[] {
-    return this.reader.outputParams;
-  }
-
-  /** What the response returned, errors or not. */
-  result<R>(): QueryResult<R> {
-    return this.collector.result<R>(this.reader.messages);
-  }
-
-  /** The error the response stands for, with `partial` attached (by default the results). */
-  error(partial: QueryResult<unknown> = this.result()): ServerError | undefined {
-    return this.reader.error(partial);
   }
 }

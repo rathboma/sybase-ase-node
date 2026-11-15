@@ -74,7 +74,8 @@ describeIntegration('execute()', () => {
       'done 3 final',
     ]);
     expect(rows).toEqual([[1], [2], [0], [1], [2]]);
-    expect(execution.messages).toEqual([expect.objectContaining({ message: 'between' })]);
+    // The events carried the print: iterating them keeps the errors only.
+    expect(execution.messages).toEqual([]);
   });
 
   it('an error: a message event in place, the loop throws after the last event', async () => {
