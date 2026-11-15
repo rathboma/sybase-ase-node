@@ -1,7 +1,7 @@
 // `conn.execute()` (M6.1, docs/research/ecosystem.md §2.4, §4.3) against a
 // scripted server: events as the packets arrive, backpressure on the
-// socket, the request queue, leaving the loop early, cancel, and
-// `errors: 'report'`.
+// socket, the request queue, leaving the loop early, cancel (what it does
+// on the wire is in cancel.test.ts), and `errors: 'report'`.
 
 import { describe, expect, it } from 'vitest';
 import { ServerError } from '../../src/errors.ts';
@@ -141,7 +141,7 @@ describe('execute()', () => {
     await conn.close();
   });
 
-  it('break: the rest of the response is read and dropped, then the next request goes', async () => {
+  it('break: the request is cancelled, then the next request goes', async () => {
     const server = rowsServer();
     const conn = await open(server);
     let seen = 0;
@@ -151,7 +151,13 @@ describe('execute()', () => {
     expect(seen).toBe(2);
     const next = await conn.query('select 1');
     expect(next.rows).toEqual([{ a: 1 }]);
-    expect(requests(server.received)).toEqual(['select 3000', 'select 1']);
+    // The attention, then the probe that follows a cancel (M6.2, cancel.test.ts).
+    expect(requests(server.received)).toEqual([
+      'select 3000',
+      undefined,
+      'select @sybase_ase_node_sync_1',
+      'select 1',
+    ]);
     expect(conn.state).toBe('ready');
     await conn.close();
   });

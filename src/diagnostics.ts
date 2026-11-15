@@ -46,7 +46,8 @@ export interface TokenEvent {
 /**
  * The session moved from one state to another: `loggingIn` until the login
  * and setup batch are done, `ready` and `busy` in turn while requests run,
- * `closing` during the logout, then `closed`.
+ * `cancelling` while one is being cancelled on the server, `closing`
+ * during the logout, then `closed`.
  */
 export interface StateEvent {
   readonly kind: 'state';

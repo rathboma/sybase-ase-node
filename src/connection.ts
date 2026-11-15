@@ -7,6 +7,8 @@ import {
   checkErrorMode,
   checkHighWaterMark,
   checkRowMode,
+  checkSignal,
+  checkTimeout,
   resolveConfig,
 } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
@@ -14,6 +16,7 @@ import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
   Execution,
+  PingOptions,
   ProcedureOptions,
   ProcedureResult,
   QueryResult,
@@ -40,8 +43,9 @@ export interface ConnectionEvents {
   /**
    * The connection closed. `error` says why when it wasn't `close()` or a
    * `destroy()` without reason: the server dropped it (`ECLOSED`), the
-   * socket failed (`ESOCKET`), or the server sent something that isn't TDS
-   * (`EPROTOCOL`).
+   * socket failed (`ESOCKET`), the server sent something that isn't TDS
+   * (`EPROTOCOL`), or it didn't acknowledge a cancel in time
+   * (`ECANCEL_TIMEOUT`).
    */
   close: [error?: AseError];
   /**
@@ -52,7 +56,12 @@ export interface ConnectionEvents {
   message: [message: ServerMessage];
 }
 
-export type ConnectionState = 'ready' | 'busy' | 'closing' | 'closed';
+/**
+ * `ready` for a request; `busy` while one runs (the connect included);
+ * `cancelling` from the moment one is cancelled on the server until the
+ * server has acknowledged; `closing` during `close()`; then `closed`.
+ */
+export type ConnectionState = 'ready' | 'busy' | 'cancelling' | 'closing' | 'closed';
 
 /**
  * Opens a connection: connects, logs in, and runs the setup batch (`set
@@ -163,6 +172,16 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * stop it, a missing table does). With `options.errors: 'report'` it
    * resolves with that result instead, the errors among its `messages`.
    *
+   * `options.signal` cancels the request when it aborts, and
+   * `options.timeoutMs` (or the connection's `requestTimeoutMs`) when it
+   * takes longer, counted from when it is sent: the server is told to
+   * stop, and the request rejects with `ECANCEL` or `ETIMEOUT` once it has
+   * acknowledged, the connection ready for the next request. What the
+   * batch had done by then stays done, so check `inTransaction`. A
+   * request still queued is never sent, and rejects at once. If the
+   * server doesn't acknowledge within `cancelTimeoutMs`, the connection is
+   * closed and the request rejects with `ECANCEL_TIMEOUT`.
+   *
    * Otherwise rejects with an `AseError`: `EPARAM` when the values don't
    * match the placeholders or one can't be sent as its type, `ECHARSET`
    * when `sql` or a value given a char type can't be sent in the session
@@ -227,9 +246,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * another request on this connection inside the loop: it waits for the
    * loop, which waits for it (use a second connection). Leaving the
    * loop early (`break`, `return`, a throw) cancels the request: the
-   * driver reads the rest of the response and drops it, and the next
-   * request goes ahead after that (an attention that stops the server
-   * sooner comes with M6.2).
+   * server is told to stop, and the next request goes ahead once it has.
+   * `options.signal` and `options.timeoutMs` cancel it as they do
+   * {@link query}; the loop then throws `ECANCEL` or `ETIMEOUT`.
    *
    * Errors the server reports arrive as `message` events, and the loop
    * throws the `ServerError` at the end, after every event (its
@@ -302,7 +321,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
     const highWaterMark =
       options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
-    return { rowMode, types, errors, highWaterMark };
+    return { rowMode, types, errors, highWaterMark, ...waitOptions(options) };
   }
 
   /**
@@ -336,8 +355,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * error (276). A text, unitext or image output is `EPARAM`: ASE returns
    * a LOB locator for it, which the driver can't read yet.
    *
-   * `options.recompile` compiles a new plan for this call; `rowMode` and
-   * `types` are as for {@link query}.
+   * `options.recompile` compiles a new plan for this call; `rowMode`,
+   * `types`, `signal` and `timeoutMs` are as for {@link query}.
    *
    * When the server reports an error, rejects with a `ServerError` once
    * the whole response is in, as {@link query} does, with what the call
@@ -422,6 +441,41 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
+   * Cancels the request in flight, if there is one: a `query()`,
+   * `callProcedure()` or `ping()` then rejects with `ECANCEL`, and an
+   * `execute()` being read throws it. The server stops what it was doing;
+   * what the request had done by then stays done. Requests still waiting
+   * for their turn are left alone, and go ahead.
+   *
+   * Resolves once the connection is done with the request, at once when
+   * none is in flight; never rejects. If the server doesn't acknowledge
+   * within `cancelTimeoutMs`, the connection is closed (`ECANCEL_TIMEOUT`).
+   */
+  cancel(): Promise<void> {
+    return this.session.cancel();
+  }
+
+  /**
+   * A round trip to the server, once the requests before it have
+   * finished: resolves when it has answered. It runs no SQL (it asks for a
+   * session option, 03 §7.2), so it works whatever state the session is
+   * in, begins no transaction and changes nothing.
+   *
+   * Rejects with what closed the connection (`ECLOSED`, `ESOCKET`...), or
+   * as `options` bound it: `ECANCEL` when `signal` aborts, `ETIMEOUT`
+   * after `timeoutMs` (default: the connection's `requestTimeoutMs`). On
+   * a link that may have died silently, give it a timeout: an unanswered
+   * ping otherwise waits for TCP to give up.
+   */
+  ping(options?: PingOptions): Promise<void> {
+    try {
+      return this.session.ping(waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
    * Logs out once the requests in flight have finished, and closes the
    * connection. Never rejects: if the logout fails, or the server doesn't
    * answer it within 2 s, the connection is destroyed instead.
@@ -447,6 +501,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
   }
+}
+
+/** `options.signal` and `options.timeoutMs`, checked. */
+function waitOptions(options: PingOptions | undefined): PingOptions {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('options must be an object');
+  }
+  const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
+  const timeoutMs =
+    options?.timeoutMs === undefined ? undefined : checkTimeout('timeoutMs', options.timeoutMs);
+  return { signal, timeoutMs };
 }
 
 /**

@@ -44,7 +44,8 @@ export interface RequestOptions {
    * it succeeds with whatever the batch returned, every result set
    * around a failing statement kept, and the errors among its messages
    * (severity above 10), as `message` events when streamed. What isn't
-   * the server's (a closed connection, a cancel) fails it either way.
+   * the server's (a closed connection, a cancel, a timeout) fails it
+   * either way.
    */
   readonly errors?: ErrorMode | undefined;
   /**
@@ -55,7 +56,25 @@ export interface RequestOptions {
    * whole number, 0 to stop as soon as one waits.
    */
   readonly highWaterMark?: number | undefined;
+  /**
+   * Cancels the request when it aborts, as `cancel()` does: a request
+   * still queued is never sent, one in flight is stopped on the server,
+   * and it fails with `ECANCEL`, the signal's reason as its `cause`.
+   * `AbortSignal.timeout(ms)` bounds the whole wait, the queue included.
+   */
+  readonly signal?: AbortSignal | undefined;
+  /**
+   * Time allowed for the request, in ms, from when it is sent until its
+   * whole response has been read; then it is cancelled and fails with
+   * `ETIMEOUT`, the connection staying usable. Waiting for the requests
+   * before it doesn't count; reading a streamed result does. 0 for none.
+   * Default: the connection's `requestTimeoutMs`, none unless set.
+   */
+  readonly timeoutMs?: number | undefined;
 }
+
+/** Options for `ping()`: how to bound it, as for any request. */
+export type PingOptions = Pick<RequestOptions, 'signal' | 'timeoutMs'>;
 
 /** Options for one procedure call. */
 export interface ProcedureOptions extends RequestOptions {
@@ -204,7 +223,8 @@ export interface ProcedureResult<R = Row> extends QueryResult<R> {
  * (its `messages` are the errors: the rest came as events); `collect()`
  * rejects with it as `query()` does. With `errors: 'report'` neither
  * throws. Leaving the loop early (`break`, `return`, a throw) cancels
- * the request.
+ * the request: the server is told to stop, and the next request on the
+ * connection goes ahead once it has.
  */
 export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>>, AsyncDisposable {
   /** Every event. Throws `TypeError` if the execution is already being read. */
@@ -219,11 +239,16 @@ export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>>, Async
   /**
    * Stops the request: drops the events waiting, and the reading ends
    * with `ECANCEL` (an iteration throws it, `collect()` rejects with it)
-   * unless it has already ended. A request still queued is never sent;
-   * for one in flight, the driver reads the rest of its response and
-   * drops it (an attention that stops the server sooner comes with M6.2).
-   * Resolves once the connection is done with it, ready for the next
-   * request; never rejects.
+   * unless it has already ended. A request still queued is never sent,
+   * and its reading ends at once. One in flight is cancelled on the
+   * server, which stops what it was doing (work already done stays done:
+   * earlier statements of the batch, a transaction left open); its
+   * reading ends once the server has acknowledged, when the connection is
+   * ready for the next request and `inTransaction` is up to date. If the
+   * server doesn't acknowledge within `cancelTimeoutMs`, the connection
+   * is closed and the reading ends with `ECANCEL_TIMEOUT`.
+   *
+   * Resolves once the connection is done with the request; never rejects.
    */
   cancel(): Promise<void>;
   /**

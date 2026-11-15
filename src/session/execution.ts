@@ -5,7 +5,10 @@
 // events the session stops reading from the server, and reads again once
 // half have been taken: the async iterator is the backpressure. collect()
 // takes the events into a ResultCollector instead, as they come, which is
-// what `query()` and `callProcedure()` are.
+// what `query()` and `callProcedure()` are. A cancel (cancel(), leaving the
+// loop, a timeout, an aborted signal) drops what waits and asks the session
+// to stop the request; the reading then ends with the cancel's error once
+// the connection is ready for the next request (M6.2).
 
 import { AseError, type ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
@@ -29,11 +32,14 @@ export interface ExecutionControl {
   /** Reads from the server again. Does nothing once the request's response has been read. */
   resume(): void;
   /**
-   * Ends the request early: removes it from the queue if it hasn't
-   * started, else ends it on the wire. Resolves once the connection is
-   * done with it; never rejects.
+   * Ends the request early, with `reason`. One that hasn't been sent is
+   * taken out of the queue: returns `undefined`, and the execution fails
+   * itself. One in flight is cancelled on the wire (an attention, 03 §8):
+   * returns a promise that resolves once the connection is done with it
+   * and never rejects; by then the session has failed the execution, with
+   * `reason` or with what closed the connection meanwhile.
    */
-  cancel(): Promise<void>;
+  cancel(reason: AseError): Promise<void> | undefined;
 }
 
 export interface ExecutionOptions<R> {
@@ -64,7 +70,7 @@ const DONE: IteratorReturnResult<undefined> = Object.freeze({ done: true, value:
 const NO_CONTROL: ExecutionControl = {
   pause() {},
   resume() {},
-  cancel: () => Promise.resolve(),
+  cancel: () => undefined,
 };
 
 export class ExecutionStream<R> implements Execution<R> {
@@ -88,7 +94,10 @@ export class ExecutionStream<R> implements Execution<R> {
   private state: 'running' | 'ended' | 'failed' = 'running';
   /** For `failed`, why. */
   private failure: unknown;
-  private cancelled = false;
+  /** Cancelled while the request was running, with this: its tokens are dropped from then on. */
+  private cancelled: AseError | undefined;
+  /** {@link abort}'s promise, once called: the connection is done with the request. */
+  private stopping: Promise<void> | undefined;
   /** The iterator has ended (done, thrown or returned): it has nothing more to give. */
   private finished = false;
 
@@ -141,12 +150,20 @@ export class ExecutionStream<R> implements Execution<R> {
 
   /** A token of the response. Ignored once cancelled. */
   push(token: Token): void {
-    if (this.state === 'running' && !this.cancelled) this.reader.push(token);
+    if (this.state === 'running' && this.cancelled === undefined) this.reader.push(token);
   }
 
-  /** The whole response has been read. */
+  /**
+   * The connection is done with the request, its whole response read. One
+   * cancelled meanwhile fails with the cancel's reason all the same: the
+   * events dropped since then are gone.
+   */
   end(): void {
     if (this.state !== 'running') return;
+    if (this.cancelled !== undefined) {
+      this.fail(this.cancelled);
+      return;
+    }
     this.state = 'ended';
     if (this.collecting !== undefined) this.settleCollect();
     else this.wake();
@@ -219,25 +236,48 @@ export class ExecutionStream<R> implements Execution<R> {
   }
 
   cancel(): Promise<void> {
-    if (!this.cancelled) {
-      this.cancelled = true;
-      // What the application hasn't seen the end of ends with ECANCEL,
-      // unless the request had already failed by itself, or the whole
-      // response is in and taken (its end, or error, is what's left).
+    return this.abort(new AseError('ECANCEL', 'the request was cancelled'));
+  }
+
+  /**
+   * {@link cancel}, with the error the reading ends with: a timeout's
+   * `ETIMEOUT`, an aborted signal's `ECANCEL`. The first call counts.
+   */
+  abort(reason: AseError): Promise<void> {
+    if (this.stopping !== undefined) return this.stopping;
+    if (this.state !== 'running') {
+      // The connection is done with the request already. What waits is
+      // dropped and the reading ends with `reason`, unless the reader has
+      // all it would get: then it ends as it would have, with the
+      // request's own error if it had one.
       const seen =
         this.finished ||
         this.state === 'failed' ||
-        (this.state === 'ended' && (this.collecting !== undefined || this.nothingLeftToRead()));
+        this.collecting !== undefined ||
+        this.nothingLeftToRead();
       this.clearQueue();
       if (!seen) {
         this.state = 'failed';
-        this.failure = new AseError('ECANCEL', 'the request was cancelled');
-        this.collecting?.reject(this.failure);
-        this.wake();
+        this.failure = reason;
       }
-      this.unpause();
+      this.stopping = Promise.resolve();
+      return this.stopping;
     }
-    return this.control.cancel();
+    this.cancelled = reason;
+    this.clearQueue();
+    // First what has already arrived, which may be the rest of the
+    // response: then there is nothing left to cancel on the wire.
+    this.unpause();
+    const over = this.control.cancel(reason);
+    if (over === undefined) {
+      // Never sent.
+      this.fail(reason);
+      this.stopping = Promise.resolve();
+    } else {
+      // The session fails the execution once the server has acknowledged.
+      this.stopping = over;
+    }
+    return this.stopping;
   }
 
   /** Nothing waits that the reader would get: no event, or for `rows()` no row. */
@@ -301,8 +341,7 @@ export class ExecutionStream<R> implements Execution<R> {
       const waiters = this.waiters;
       this.waiters = [];
       for (const waiter of waiters) waiter.resolve(DONE);
-      // TODO(#32): cancel() sends an attention and drains to its ack; until then the
-      // session reads the rest of the response and discards it.
+      // The loop goes on at once; the request after it waits for the cancel.
       void this.cancel();
     }
     return Promise.resolve(DONE);

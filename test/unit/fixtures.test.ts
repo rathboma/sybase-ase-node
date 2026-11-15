@@ -11,6 +11,7 @@ const BYTE_ORDER: Record<string, ByteOrder> = {
   jconnect: 'be',
   ase157: 'be',
   'node-spike': 'le',
+  driver: 'le',
 };
 
 const files = listCaptures();

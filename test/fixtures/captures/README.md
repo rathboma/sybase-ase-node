@@ -16,6 +16,7 @@ For an independent decode use `tools/capture-to-pcap.mjs` + tshark.
 | `jtds/` | jTDS 1.3.1 | same | little | `tools/capture-reference.sh jtds` |
 | `ase157/` | jConnect 16.0 SP02 PL02 | ASE 15.7 ESD#1, **utf8** server charset (`datagrip/sybase:15.7`, compose profile `ase157`) | big | `ASE_PORT=5015 ASE_PASSWORD=password tools/capture-sql.sh -o ... "<sql>"` |
 | `node-spike/` | the due-diligence spike: a dependency-free Node client, since retired (its login is `node-spike` 0.1.0.0) | ASE 16.0 SP03 PL02, iso_1 | little | can't be: converted from the spike's hex dumps (see below) |
+| `driver/` | this driver, recording itself (`captureTraffic()`, `sybase-ase-node/debug`) | ASE 16.0 SP03 PL02 (`-ase160`) and ASE 15.7 ESD#1 (`-ase157`) | little | by hand: they show what the server does only some of the time (see below) |
 
 Scenarios (see `tools/jdbc-capture/Scenarios.java` for the exact SQL):
 `select1`, `alltypes` (one column per ASE type, with boundary values),
@@ -57,6 +58,22 @@ the proxy existed, so `t` is 0 throughout):
 | `node-spike/cancel-attention.jsonl` | an attention during `waitfor delay`, its `DONE(ATTN)`, then a query on the same connection |
 | `isql/ctlib-plaintext-login.jsonl` | Open Client 16 `isql -Usa -Psybase`, through a logging proxy: with capability 106 the server pushes its RSA key into a plaintext login too (01 §5.4) |
 | `isql/ctlib-encrypted-login.jsonl` | the same with `-X`: the ENCRYPT4 exchange (MSG 35) |
+
+The driver's own cancels (`driver/`, M6.2): one request cancelled as soon as
+it was sent, then `select 12345 as marker` and the logout. Each shows one
+thing ASE does after an attention (docs/protocol/03 §8.3-8.4), which
+`test/unit/cancel.test.ts` replays, checking that the driver ends up in
+step and sends again what it sent then. The server does these only some of
+the time, so they were recorded by cancelling in a loop, a connection per
+try, until one showed (a password is in none: the logins encrypt it).
+
+| File | Request cancelled | What it shows |
+|---|---|---|
+| `driver/cancel-race-ase160.jsonl` | `select 1 as one` | the race: the whole response, then `DONE(ATTN)` in a message of its own |
+| `driver/cancel-rows-ase160.jsonl` | a cross join of `spt_values` | a result cut short on a token boundary, `DONE(ATTN)` at its end |
+| `driver/cancel-request-discarded-ase160.jsonl` | a 3-packet `select` | 16.0 throws the next request away: the first probe gets a bare `DONE`, the second its answer (error 137) |
+| `driver/cancel-language-discarded-ase157.jsonl` | the same | 15.7 cuts the request short (a lone `DONE(ATTN)` 90 ms later) and throws the next language command away |
+| `driver/cancel-stray-done-ase157.jsonl` | the same | 15.7 sends a `DONE` nobody asked for after the `DONE(ATTN)`; both probes are then answered |
 
 Notes:
 - Each file holds one connection (`conn: 1`) from login to logout. jConnect

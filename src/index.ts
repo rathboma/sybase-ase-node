@@ -31,6 +31,7 @@ export type {
   DoneEvent,
   ErrorMode,
   Execution,
+  PingOptions,
   ProcedureOptions,
   ProcedureResult,
   QueryResult,
