@@ -1,9 +1,11 @@
 // The transport's pause and resume (ARCHITECTURE "Transport", M6.1): reading
 // stops between packets, the packets already received wait, and so does
-// the news of the stream's end, but not a socket error.
+// the news of the stream's end, but not a socket error. And the attention
+// packet (M6.2), which goes out whole after the message before it.
 
 import { Duplex } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import type { DebugEvent } from '../../../src/diagnostics.ts';
 import type { AseError } from '../../../src/errors.ts';
 import { PacketType } from '../../../src/protocol/packet.ts';
 import type { Packet } from '../../../src/protocol/packet-reader.ts';
@@ -184,5 +186,49 @@ describe('Transport pause() and resume()', () => {
     expect(h.closed).toHaveLength(1);
     expect(h.closed[0]).toMatchObject({ code: 'EPROTOCOL' });
     expect(h.closed[0]?.message).toMatch(/bad token/);
+  });
+});
+
+describe('Transport attention()', () => {
+  /** A transport whose stream records what is written to it. */
+  function written(): { transport: Transport; chunks: Buffer[]; events: DebugEvent[] } {
+    const chunks: Buffer[] = [];
+    const events: DebugEvent[] = [];
+    const stream = new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        callback();
+      },
+    });
+    const handler = { packet() {}, closed() {} };
+    const transport = new Transport(stream, handler, (event) => events.push(event));
+    return { transport, chunks, events };
+  }
+
+  it('writes the header-only packet: type 6, status ATTN|EOM, length 8 (01 §10)', async () => {
+    const { transport, chunks, events } = written();
+    transport.attention();
+    await tick();
+    expect(Buffer.concat(chunks).toString('hex')).toBe('0605000800000000');
+    expect(events).toEqual([{ kind: 'packet', dir: 'c2s', bytes: chunks[0] }]);
+  });
+
+  it('follows the whole message before it, never between two of its packets', async () => {
+    const { transport, chunks } = written();
+    const payload = Buffer.alloc(504 * 3, 1);
+    transport.send(PacketType.NORMAL, payload);
+    transport.attention();
+    await tick();
+    const bytes = Buffer.concat(chunks);
+    const request = Buffer.concat(new PacketWriter(512).encode(PacketType.NORMAL, payload));
+    expect(bytes.subarray(0, request.length)).toEqual(request);
+    expect(bytes.subarray(request.length).toString('hex')).toBe('0605000800000000');
+  });
+
+  it('throws ECLOSED once the transport is closed', () => {
+    const { transport } = written();
+    transport.destroy();
+    expect(() => transport.attention()).toThrow(/the connection is closed/);
   });
 });

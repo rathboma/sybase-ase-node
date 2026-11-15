@@ -87,6 +87,20 @@ export class Transport {
   }
 
   /**
+   * Writes the attention packet, which cancels the request in flight
+   * (01 §10). In band, after the request it cancels: `send()` writes a
+   * message whole, so an attention never lands between two of its packets.
+   * Throws `ECLOSED` once closed.
+   */
+  attention(): void {
+    if (this.done) throw new AseError('ECLOSED', 'the connection is closed');
+    const packet = this.writer.attention();
+    this.stream.write(packet);
+    if (this.debug !== undefined)
+      emitDebug(this.debug, { kind: 'packet', dir: 'c2s', bytes: packet });
+  }
+
+  /**
    * Stops handing packets to the handler, once the one it is handling (if
    * any) is done, and stops reading the stream, so the server's sends
    * back up into TCP's window. Packets already received wait, and so does

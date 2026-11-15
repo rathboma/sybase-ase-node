@@ -100,6 +100,17 @@ export function parseTokens(input: Uint8Array, order: ByteOrder): Token[] {
 
 // Whole tokens the way the server sends them, for scripted responses.
 
+/** OPTIONCMD INFO: the server's answer to a LIST of `option` (03 §7.2), a boolean `false` by default. */
+export function optionInfoBytes(
+  order: ByteOrder,
+  option: number,
+  arg: Uint8Array = Uint8Array.of(0),
+): Buffer {
+  return tokenBytes(order, TokenCode.OPTIONCMD, (w) =>
+    w.u8(4).u8(option).u8(arg.length).bytes(arg),
+  );
+}
+
 /** DONE (or DONEPROC/DONEINPROC with `code`): status, transaction state (2: none), count. */
 export function doneBytes(
   order: ByteOrder,
