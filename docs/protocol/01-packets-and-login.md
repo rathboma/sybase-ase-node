@@ -745,9 +745,11 @@ Then run the identical TDS code on the TLS socket. Because SSL ports are separat
 
 **Client algorithm:**
 
-1. Send the ATTN packet. If you are in the middle of writing a multi-packet request, finish writing it with EOM first; never put the ATTN between the packets of a message. **VERIFY LIVE** what ASE does with a request truncated by an attention. thda's mid-send handling marks the last packet with status 0x03, which looks like a bug (§12).
-2. Keep reading messages and discard every token, **until a message contains a DONE/DONEPROC/DONEINPROC with status bit 0x20**, or any packet has the ATTNACK bit (accept that too, in case an older server sends it). Then the connection is idle again.
-3. Apply a timeout, for example 10-30 s. If no acknowledgement arrives, destroy the connection.
+1. Send the ATTN packet. If you are in the middle of writing a multi-packet request, finish writing it with EOM first; never put the ATTN between the packets of a message. thda's mid-send handling marks the last packet with status 0x03, which looks like a bug (§12). The driver writes a request whole before anything else, so its attention always follows the last packet.
+   - **LIVE (M6.2, 16.0 and 15.7):** an attention that arrives while the server is still *reading* a multi-packet request makes it stop reading: the request is cut short at a packet boundary and none of it runs (03 §8.3). The spec's "the server reads to EOM first" doesn't hold.
+2. Keep reading messages and discard every token, **until a message contains a DONE/DONEPROC/DONEINPROC with status bit 0x20**, or any packet has the ATTNACK bit (accept that too, in case an older server sends it).
+3. **The connection is not idle yet.** After the acknowledgement ASE may send one more `DONE` nobody asked for (15.7), or throw the next request away and answer it with a bare `DONE` (16.0, and 15.7 for a language command). Send a probe whose answer is unmistakable, and read until it is answered: 03 §8.4 has the behaviour, the probe and the evidence.
+4. Apply a timeout to all of it (the driver's `cancelTimeoutMs`, 5 s). If it runs out, destroy the connection.
 
 **Observed live:**
 
@@ -756,7 +758,9 @@ Then run the identical TDS code on the TLS socket. Because SSL ports are separat
 | `waitfor delay '00:00:05'`, attention after 300 ms | Acknowledgement in 5-24 ms: a single 17-byte packet with `DONE(ATTN)` (`node-spike/cancel-attention.jsonl`) |
 | Attention while a large result was streaming (`select … from sysobjects a, sysobjects b, sysobjects c`) | The server still sent 123 more packets (~250 KB) of rows. Then the final EOM packet of *that same response* ended with `DONE(ATTN) count=5025`. No separate message |
 | Attention after the response had **already completed** (idle) | The server still replied with a separate message `DONE(ATTN)`. So after sending ATTN you must always consume the acknowledgement. Otherwise the next request's reader sees a stray DONE(ATTN) first |
-| After the acknowledgement | `select 'still usable'` works; the session state is intact |
+| After the acknowledgement | `select 'still usable'` works; the session state is intact. Not every time, though: 03 §8.4 |
+| Attention status 0x01 or 0x04 instead of 0x05 (M6.2) | No difference, on 16.0 or 15.7 |
+| Inside a transaction (M6.2) | `DONE` status `0x24` (INXACT, ATTN): the transaction stays open |
 
 The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state with `CURINFO` …) belong to the cursor document.
 
@@ -783,7 +787,7 @@ The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state 
   - Capability masks as in §5.4.
   - Encrypted password (ENCRYPT3).
   - Optional TLS from the first byte.
-- **Cancel:** a per-connection "cancel pending" flag. The response reader drops tokens until DONE(ATTN), then resolves the cancel promise, with a timeout that ends in socket destruction.
+- **Cancel:** a per-request "attention sent" state. The response reader drops tokens until DONE(ATTN), then probes until the server answers in step (03 §8.4), then fails the request as cancelled; a timeout over all of it ends in socket destruction.
 - **Errors:** map EED 4002, 4024, 1640 and 2409 to typed errors. Report login-time EEDs with severity ≤ 10 as info.
 
 ---
@@ -812,7 +816,6 @@ The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state 
 Other items still marked **VERIFY LIVE**:
 - TLS details (§8).
 - Non-ASCII login strings and passwords (§6.3, §7.2).
-- Truncated request plus attention (§10).
 - Whether `ldmpld = 0` blocks BCP (§4.1).
 - What LARGEIDENT (83) changes when absent (§5.4).
 
