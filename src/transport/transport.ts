@@ -1,6 +1,8 @@
 // Packets over a byte stream (ARCHITECTURE "Transport"): writes each
 // outgoing message as packets of the current size, turns incoming bytes
 // into packets, and reports the end of the stream once, with the reason.
+// Reading can pause between packets, for a consumer that can't keep up
+// with a streamed result (backpressure, M6.1).
 
 import type { Duplex } from 'node:stream';
 import { type DebugHook, emitDebug } from '../diagnostics.ts';
@@ -24,6 +26,9 @@ export interface TransportHandler {
   closed(error: AseError | undefined): void;
 }
 
+/** How the stream's end was seen, held while packets before it are still to be handed over. */
+type StreamEnd = 'end' | 'close';
+
 export class Transport {
   private readonly stream: Duplex;
   private readonly handler: TransportHandler;
@@ -31,6 +36,11 @@ export class Transport {
   private readonly writer = new PacketWriter();
   private readonly debug: DebugHook | undefined;
   private done = false;
+  private isPaused = false;
+  /** Inside {@link pump}: a `resume()` from a packet handler leaves the handing over to it. */
+  private pumping = false;
+  /** The stream ended while packets received before the end were held by a pause. */
+  private ended: StreamEnd | undefined;
 
   /** `debug` hears every packet sent and received, before the handler sees a received one. */
   constructor(stream: Duplex, handler: TransportHandler, debug?: DebugHook) {
@@ -47,6 +57,11 @@ export class Transport {
   /** The stream has ended or been destroyed. */
   get closed(): boolean {
     return this.done;
+  }
+
+  /** Reading is paused: see {@link pause}. */
+  get paused(): boolean {
+    return this.isPaused;
   }
 
   /**
@@ -71,6 +86,30 @@ export class Transport {
     stream.uncork();
   }
 
+  /**
+   * Stops handing packets to the handler, once the one it is handling (if
+   * any) is done, and stops reading the stream, so the server's sends
+   * back up into TCP's window. Packets already received wait, and so does
+   * the news of the stream's end; a socket error doesn't (it is reported
+   * at once). Idempotent.
+   */
+  pause(): void {
+    if (this.done || this.isPaused) return;
+    this.isPaused = true;
+    this.stream.pause();
+  }
+
+  /**
+   * Hands over the packets that waited, then reads the stream again,
+   * unless the handler pauses once more meanwhile. Idempotent.
+   */
+  resume(): void {
+    if (this.done || !this.isPaused) return;
+    this.isPaused = false;
+    this.pump();
+    if (!this.isPaused && !this.done) this.stream.resume();
+  }
+
   /** Half-closes the stream: the server sees the end of our side and closes its own. */
   end(): void {
     if (!this.done) this.stream.end();
@@ -90,18 +129,23 @@ export class Transport {
     this.handler.closed(error);
   }
 
-  private readonly onData = (chunk: Buffer): void => {
-    if (this.done) return;
+  /**
+   * Hands the complete packets received to the handler, one by one, until
+   * none is left or it pauses; then, if the stream has ended, reports it.
+   */
+  private pump(): void {
+    if (this.pumping) return;
+    this.pumping = true;
     try {
-      this.reader.push(chunk);
-      const debug = this.debug;
-      for (let packet = this.reader.next(); packet !== undefined; packet = this.reader.next()) {
+      const { debug, reader } = this;
+      while (!this.isPaused && !this.done) {
+        const packet = reader.next();
+        if (packet === undefined) break;
         if (debug !== undefined) {
           const bytes = Buffer.concat([packet.header, packet.payload]);
           emitDebug(debug, { kind: 'packet', dir: 's2c', bytes });
         }
         this.handler.packet(packet);
-        if (this.done) return;
       }
     } catch (error) {
       this.finish(
@@ -111,11 +155,18 @@ export class Transport {
               cause: error,
             }),
       );
+    } finally {
+      this.pumping = false;
     }
-  };
+    if (this.ended !== undefined && !this.isPaused) this.endOfStream(this.ended);
+  }
 
-  private readonly onEnd = (): void => {
+  private endOfStream(how: StreamEnd): void {
     if (this.done) return;
+    if (how === 'close') {
+      this.finish(undefined);
+      return;
+    }
     let error: AseError | undefined;
     try {
       // A server that stops in the middle of a packet or a message.
@@ -124,9 +175,24 @@ export class Transport {
       error = thrown as AseError;
     }
     this.finish(error);
+  }
+
+  private readonly onData = (chunk: Buffer): void => {
+    if (this.done) return;
+    this.reader.push(chunk);
+    this.pump();
   };
 
-  private readonly onClose = (): void => this.finish(undefined);
+  /** `end`, then `close`; or `close` alone when the stream was destroyed. The first seen counts. */
+  private seeEnd(how: StreamEnd): void {
+    if (this.done || this.ended !== undefined) return;
+    this.ended = how;
+    if (!this.isPaused) this.endOfStream(how);
+  }
+
+  private readonly onEnd = (): void => this.seeEnd('end');
+
+  private readonly onClose = (): void => this.seeEnd('close');
 
   private readonly onError = (error: Error): void => {
     this.finish(
