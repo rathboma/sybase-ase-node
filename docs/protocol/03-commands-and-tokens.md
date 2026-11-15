@@ -963,8 +963,8 @@ The remedy is a round trip whose answer can't be mistaken, after every acknowled
 1. Send a **probe**: `select @sybase_ase_node_sync_<n>`, a variable that was never declared,
    numbered as no probe of the session before it.
 2. Its answer is `EED 137` (class 15) "Must declare variable '@sybase_ase_node_sync_<n>'." +
-   `DONE(ERROR)`: recognised by the message number and the name in its text (the name is
-   quoted verbatim whatever the server's language).
+   `DONE(ERROR)`: recognised by the message number and the name in its text (a message's
+   wording follows the session's language; the name in it is the request's own).
 3. A message that answers no probe (the stray `DONE`, or the bare `DONE` that stands for a
    probe thrown away) → send the next probe. Give up after a few (the driver: 6; the servers
    needed 3 at most, for a stray `DONE` and a discarded probe together).
@@ -977,8 +977,8 @@ whatever state the session is in. A compile error is: 137 comes back, identicall
 servers, under `set noexec on`, `set parseonly on`, `set fmtonly on`, `set nocount on`, `set
 rowcount 1`, in chained mode (no transaction begins: the `DONE` has no `INXACT`) and inside a
 transaction (which stays open and usable, `@@transtate` 0). A probe that has to *run* (`select
-<nonce>`, `print`) returns nothing under `noexec` or `parseonly`, and on 15.7 begins a
-transaction in chained mode.
+<nonce>`, `print`) returns nothing under `noexec` or `parseonly`, and in chained mode a
+`select <nonce>` begins a transaction on 15.7 (not on 16.0).
 
 Evidence the probes suffice (the driver against both servers, `test/integration/cancel.test.ts`
 runs a smaller version): 1 200 cancels per server (cut language requests, cut RPCs with a
