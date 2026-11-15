@@ -9,11 +9,12 @@ bridge and no ODBC/FreeTDS.
 > **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
 > by default) and sets the session up, `conn.query(sql, params)` runs a
 > batch with its parameters and returns its result sets, row counts and
-> messages, `conn.callProcedure(name, params)` calls a stored procedure
-> and returns its output parameters and return status too, and `close()`
-> logs out. A `debug` hook and diagnostics_channel tracing show what goes
-> on. Streaming and cancel come in later milestones. Nothing is published
-> yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> messages, `conn.execute(sql, params)` streams them with backpressure,
+> `conn.callProcedure(name, params)` calls a stored procedure and returns
+> its output parameters and return status too, and `close()` logs out. A
+> `debug` hook and diagnostics_channel tracing show what goes on. Cancel
+> and timeouts come in later milestones. Nothing is published yet. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -45,6 +46,31 @@ server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
 whole. Give a type with `{ type, value }`, the type being one of `sql.Int`,
 `sql.VarChar(20)`, `sql.Decimal(10, 2)`... or an ASE type name. A value
 that can't be sent is an `EPARAM` error, before anything is sent.
+
+## Streaming
+
+`execute()` takes what `query()` takes and returns the results as they
+arrive, so a result of any size reads in bounded memory: iterate its
+events, or just `rows()`. While more than `highWaterMark` events (default
+1000) wait to be read, the driver stops reading from the server.
+
+```ts
+for await (const event of conn.execute('select * from big_table', [], { rowMode: 'array' })) {
+  if (event.kind === 'columns') header(event.columns);
+  else if (event.kind === 'row') write(event.row);
+}
+
+for await (const row of conn.execute('select * from big_table').rows()) write(row);
+```
+
+Read an execution to its end or leave the loop (`break` cancels it, and so
+does `await using` at the end of its scope): one left unread holds the
+connection. Don't run another query on the same connection inside the
+loop: it waits for the loop, which waits for it. A server error comes as a `message`
+event, and the loop throws a `ServerError` after the last event. Pass
+`errors: 'report'` to `execute()` or `query()` to keep going instead,
+every result set around a failing statement kept and the error among the
+messages, the way a script runner shows them.
 
 ## Stored procedures
 

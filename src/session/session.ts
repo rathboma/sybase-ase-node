@@ -33,17 +33,18 @@ import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange
 import { MsgId } from '../protocol/tokens/msg.ts';
 import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
-import type { ProcedureResult, QueryResult, RowMode } from '../result.ts';
+import type { ErrorMode, ProcedureResult, QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import { type EncodedParam, encodeParams, type ParamInput } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
+import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
-import { ResponseBuilder } from './response.ts';
+import type { OutputParam } from './response.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
 export interface SessionConfig {
@@ -97,30 +98,34 @@ export interface ServerInfo {
 
 export type SessionState = 'loggingIn' | 'ready' | 'busy' | 'closing' | 'closed';
 
-/** A SQL request: its text and parameters, and how to read its results. */
-export interface SqlRequest {
-  /** The text as sent: placeholders already rewritten to the parameters' names (`@p1`). */
-  readonly sql: string;
-  /** Named as in `sql`, each referenced there (03 §2.2). None: a plain LANGUAGE request. */
-  readonly params?: readonly ParamInput[] | undefined;
+/** How to read a request's results. */
+export interface ResultOptions {
   /** Default: the config's. */
   readonly rowMode?: RowMode | undefined;
   /** What values decode to, and which fields of a Date parameter are its time. Default: the config's. */
   readonly types?: TypeMapping | undefined;
+  /** Default: `throw`. */
+  readonly errors?: ErrorMode | undefined;
+  /** Events waiting for the application before reading pauses. Default: 1000. */
+  readonly highWaterMark?: number | undefined;
+}
+
+/** A SQL request: its text and parameters, and how to read its results. */
+export interface SqlRequest extends ResultOptions {
+  /** The text as sent: placeholders already rewritten to the parameters' names (`@p1`). */
+  readonly sql: string;
+  /** Named as in `sql`, each referenced there (03 §2.2). None: a plain LANGUAGE request. */
+  readonly params?: readonly ParamInput[] | undefined;
 }
 
 /** A procedure call: the procedure, its parameters, and how to read its results. */
-export interface ProcedureRequest {
+export interface ProcedureRequest extends ResultOptions {
   /** As `exec` takes it: `p`, `owner.p`, `db.owner.p`, `db..p`. */
   readonly procedure: string;
   /** Named (`@a`) or positional (empty names), in the order to send them. */
   readonly params?: readonly ProcedureParam[] | undefined;
   /** Compile a new plan for this call (03 §3.1). */
   readonly recompile?: boolean | undefined;
-  /** Default: the config's. */
-  readonly rowMode?: RowMode | undefined;
-  /** What values decode to, and which fields of a Date parameter are its time. Default: the config's. */
-  readonly types?: TypeMapping | undefined;
 }
 
 /** What a SQL request produced, for the requests the driver makes itself. */
@@ -240,6 +245,18 @@ interface PendingResponse {
   last: Token | undefined;
   readonly resolve: () => void;
   readonly reject: (error: AseError) => void;
+  /** The streamed request it is, if any: only it may pause reading. */
+  readonly turn: Turn | undefined;
+}
+
+/** A streamed request's place in the queue. */
+interface Turn {
+  /** Its message has been sent (or was about to be, when encoding it failed). */
+  started: boolean;
+  /** Cancelled: not to be sent if it hasn't been. */
+  cancelled: boolean;
+  /** Settles once the connection is done with it. */
+  readonly over: PromiseWithResolvers<void>;
 }
 
 export class Session {
@@ -478,29 +495,15 @@ export class Session {
 
   /**
    * Runs `request.sql` as one LANGUAGE request, with its parameters if it
-   * has any, after any request before it, and resolves with its results.
-   * Rejects only once the whole response has been read, so the session
-   * stays usable: with a `ServerError` carrying the results as `partial`
-   * when the server reported an error (03 §5.7, D12). A parameter that
-   * can't be sent, or SQL the session charset can't hold, rejects before
-   * anything is sent (`EPARAM`, `ECHARSET`). Values decode as `types`
-   * says. Follows `set char_convert` as {@link runSql} does.
+   * has any, after any request before it, and streams its results: the
+   * returned execution's events arrive as the packets do. A parameter
+   * that can't be sent, or SQL the session charset can't hold, fails the
+   * execution before anything is sent (`EPARAM`, `ECHARSET`). Values
+   * decode as `types` says. Follows `set char_convert` as {@link runSql}
+   * does, before the execution ends.
    */
-  query<R>(request: SqlRequest): Promise<QueryResult<R>> {
-    const { rowMode = this.config.rowMode, types = this.config.types } = request;
-    return this.request(
-      () => this.encodeRequest(request),
-      request.sql,
-      async (payload) => {
-        const builder = new ResponseBuilder(rowMode);
-        await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
-        return () => {
-          const error = builder.error();
-          if (error !== undefined) throw error;
-          return builder.result<R>();
-        };
-      },
-    );
+  execute<R>(request: SqlRequest): ExecutionStream<R> {
+    return this.stream<R>(() => this.encodeRequest(request), request.sql, request);
   }
 
   /**
@@ -514,24 +517,87 @@ export class Session {
    * A charset changed by the procedure is followed as {@link runSql} does.
    */
   callProcedure<R>(request: ProcedureRequest): Promise<ProcedureResult<R>> {
-    const { rowMode = this.config.rowMode, types = this.config.types, params = [] } = request;
-    return this.request(
+    const { params = [] } = request;
+    const finish = (
+      result: QueryResult<R>,
+      outputs: readonly OutputParam[],
+    ): ProcedureResult<R> => ({
+      ...result,
+      outputParams: outputParams(params, outputs),
+    });
+    const execution = this.stream<R>(
       () => this.encodeProcedureCall(request),
       undefined,
-      async (payload) => {
-        const builder = new ResponseBuilder(rowMode);
-        await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
-        return () => {
-          const result: ProcedureResult<R> = {
-            ...builder.result<R>(),
-            outputParams: outputParams(params, builder.outputParams),
-          };
-          const error = builder.error(result);
-          if (error !== undefined) throw error;
-          return result;
-        };
+      request,
+      finish,
+    );
+    return execution.collect() as Promise<ProcedureResult<R>>;
+  }
+
+  /**
+   * Queues a request whose response streams into an execution (M6.1).
+   * `encode` builds its message when its turn comes; the response's tokens
+   * go to the execution as they are decoded, as `options.types` says, and
+   * the execution may pause reading meanwhile. It ends once the response
+   * has been read (and the charset followed, {@link perform}), or fails
+   * with what failed the request. Cancelled before its turn, it is never
+   * sent; in flight, the rest of its response is read and dropped.
+   */
+  private stream<R>(
+    encode: () => Uint8Array,
+    sql: string | undefined,
+    options: ResultOptions,
+    finish?: (result: QueryResult<R>, outputs: readonly OutputParam[]) => QueryResult<R>,
+  ): ExecutionStream<R> {
+    const {
+      rowMode = this.config.rowMode,
+      types = this.config.types,
+      errors = 'throw',
+      highWaterMark = DEFAULT_HIGH_WATER_MARK,
+    } = options;
+    const turn: Turn = { started: false, cancelled: false, over: Promise.withResolvers() };
+    const inFlight = (): boolean => this.pending !== undefined && this.pending.turn === turn;
+    const execution = new ExecutionStream<R>(
+      { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
+      {
+        pause: () => {
+          if (inFlight()) this.transport.pause();
+        },
+        resume: () => {
+          if (inFlight()) this.transport.resume();
+        },
+        cancel: () => {
+          turn.cancelled = true;
+          if (!turn.started) return Promise.resolve();
+          // TODO(#32): send an attention and drain to its ack. Until then
+          // the rest of the response is read, and the execution drops it.
+          if (inFlight()) this.transport.resume();
+          return turn.over.promise;
+        },
       },
     );
+    this.serialize(async () => {
+      if (turn.cancelled) return;
+      turn.started = true;
+      await this.perform(encode, sql, async (payload) => {
+        await this.send(PacketType.NORMAL, payload, (token) => execution.push(token), types, turn);
+        return noop;
+      });
+    })
+      .then(
+        () => {
+          turn.over.resolve();
+          execution.end();
+        },
+        (error: unknown) => {
+          turn.over.resolve();
+          execution.fail(error);
+        },
+      )
+      // Settling runs the application's side (a waiting next(), collect()):
+      // nothing it throws may become an unhandled rejection.
+      .catch((error: unknown) => execution.fail(error));
+    return execution;
   }
 
   /**
@@ -548,19 +614,26 @@ export class Session {
     sql: string | undefined,
     read: (payload: Uint8Array) => Promise<() => T>,
   ): Promise<T> {
-    return this.serialize(async () => {
-      const busy = this.currentState === 'ready';
-      if (busy) this.setState('busy');
-      try {
-        const settle = await read(encode());
-        if (this.charsetChanged || (sql !== undefined && CHAR_CONVERT.test(sql))) {
-          await this.syncCharset();
-        }
-        return settle();
-      } finally {
-        if (busy && this.currentState === 'busy') this.setState('ready');
+    return this.serialize(() => this.perform(encode, sql, read));
+  }
+
+  /** The body of {@link request}, run in its turn. */
+  private async perform<T>(
+    encode: () => Uint8Array,
+    sql: string | undefined,
+    read: (payload: Uint8Array) => Promise<() => T>,
+  ): Promise<T> {
+    const busy = this.currentState === 'ready';
+    if (busy) this.setState('busy');
+    try {
+      const settle = await read(encode());
+      if (this.charsetChanged || (sql !== undefined && CHAR_CONVERT.test(sql))) {
+        await this.syncCharset();
       }
-    });
+      return settle();
+    } finally {
+      if (busy && this.currentState === 'busy') this.setState('ready');
+    }
   }
 
   /**
@@ -743,12 +816,13 @@ export class Session {
     payload: Uint8Array,
     onToken: (token: Token) => void,
     types: TypeMapping = DEFAULT_TYPE_MAPPING,
+    turn?: Turn,
   ): Promise<void> {
     if (this.currentState === 'closed') {
       return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
     }
     return new Promise((resolve, reject) => {
-      this.pending = { onToken, last: undefined, resolve, reject };
+      this.pending = { onToken, last: undefined, resolve, reject, turn };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
       this.parser.context.types = types;
@@ -795,6 +869,9 @@ export class Session {
     this.transactionOpen = inTransaction(last);
     // During login the size changes only once the whole login response is in.
     if (this.currentState !== 'loggingIn') this.adoptPacketSize();
+    // A streamed request may have paused reading in its last packet: what
+    // comes next is the next request's.
+    this.transport.resume();
     pending.resolve();
   }
 

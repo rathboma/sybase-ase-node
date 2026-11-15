@@ -6,7 +6,7 @@ import { hostname } from 'node:os';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
-import type { RowMode } from './result.ts';
+import type { ErrorMode, RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import type { SocketFactory } from './transport/socket.ts';
 import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
@@ -224,6 +224,24 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
 export function checkRowMode(value: RowMode): RowMode {
   if (!ROW_MODES.includes(value)) {
     throw new RangeError(`rowMode must be one of ${ROW_MODES.join(', ')}, not ${String(value)}`);
+  }
+  return value;
+}
+
+const ERROR_MODES: readonly ErrorMode[] = ['throw', 'report'];
+
+/** `value` if it is an {@link ErrorMode}; throws a `RangeError` otherwise. */
+export function checkErrorMode(value: ErrorMode): ErrorMode {
+  if (!ERROR_MODES.includes(value)) {
+    throw new RangeError(`errors must be one of ${ERROR_MODES.join(', ')}, not ${String(value)}`);
+  }
+  return value;
+}
+
+/** `value` if it is a whole number of events, 0 or more; throws a `RangeError` otherwise. */
+export function checkHighWaterMark(value: number): number {
+  if (!(Number.isSafeInteger(value) && value >= 0)) {
+    throw new RangeError(`highWaterMark must be a whole number, 0 or more, not ${String(value)}`);
   }
   return value;
 }

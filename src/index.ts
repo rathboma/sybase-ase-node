@@ -27,13 +27,21 @@ export {
 } from './errors.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type {
+  ColumnsEvent,
+  DoneEvent,
+  ErrorMode,
+  Execution,
   ProcedureOptions,
   ProcedureResult,
   QueryResult,
   RequestOptions,
+  ResultEvent,
   ResultSet,
+  ReturnStatusEvent,
   Row,
+  RowEvent,
   RowMode,
+  ServerMessageEvent,
 } from './result.ts';
 export type { ProcedureParams } from './session/procedure.ts';
 export type { PasswordEncryption, ServerInfo, SessionState } from './session/session.ts';

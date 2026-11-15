@@ -75,16 +75,21 @@ const NO_MESSAGE: ServerMessage = {
  * `partial`. `undefined` if it succeeded. The error stands for the first
  * error-severity message; when a statement failed with informational
  * messages only (3621 "Command has been aborted" is class 10), for the
- * last of them, or for none. Every message is attached either way.
+ * last message (`last`, when `messages` aren't all of them), or for none.
+ * Every message given is attached either way.
  */
 export function requestError(
   messages: readonly ServerMessage[],
   failed: boolean,
   partial?: QueryResult<unknown>,
+  last: ServerMessage | undefined = messages.at(-1),
 ): ServerError | undefined {
-  const error =
-    messages.find(isErrorMessage) ?? (failed ? (messages.at(-1) ?? NO_MESSAGE) : undefined);
-  return error === undefined ? undefined : new ServerError(error, { messages, partial });
+  const error = messages.find(isErrorMessage) ?? (failed ? (last ?? NO_MESSAGE) : undefined);
+  if (error === undefined) return undefined;
+  // A `last` that wasn't kept is still part of what the error says.
+  const attached =
+    error === NO_MESSAGE || messages.includes(error) ? messages : [...messages, error];
+  return new ServerError(error, { messages: attached, partial });
 }
 
 /** DONE, DONEPROC or DONEINPROC. */

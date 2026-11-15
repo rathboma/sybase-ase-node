@@ -1,6 +1,7 @@
 // What a query or a procedure call returns (docs/research/ecosystem.md
 // §4.3): its result sets, row counts, messages, return status and output
-// parameters, and the options that shape the rows.
+// parameters, or the same as a stream of events; and the options that
+// shape them.
 
 import type { ServerMessage } from './errors.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
@@ -19,6 +20,14 @@ export type Row = Record<string, unknown>;
  */
 export type RowMode = 'object' | 'array';
 
+/**
+ * What a server error does to a request: `throw` rejects (`query()`) or
+ * throws at the end of the stream (`execute()`) with a `ServerError`;
+ * `report` resolves with the results all the same, the error among the
+ * messages (severity above 10).
+ */
+export type ErrorMode = 'throw' | 'report';
+
 /** Options for one request. */
 export interface RequestOptions {
   /** Default: the connection's `rowMode`, `object` unless set. */
@@ -29,6 +38,23 @@ export interface RequestOptions {
    * are the connection's.
    */
   readonly types?: TypeOptions | undefined;
+  /**
+   * `throw` (the default): when the server reports an error, the request
+   * fails with a `ServerError` once the whole response is in. `report`:
+   * it succeeds with whatever the batch returned, every result set
+   * around a failing statement kept, and the errors among its messages
+   * (severity above 10), as `message` events when streamed. What isn't
+   * the server's (a closed connection, a cancel) fails it either way.
+   */
+  readonly errors?: ErrorMode | undefined;
+  /**
+   * For `execute()`: how many events (rows, mostly) may wait for the
+   * application before the driver stops reading from the server, which
+   * then waits too; it reads again once half of them have been taken.
+   * Up to one packet's worth more can arrive past it. Default 1000; a
+   * whole number, 0 to stop as soon as one waits.
+   */
+  readonly highWaterMark?: number | undefined;
 }
 
 /** Options for one procedure call. */
@@ -75,6 +101,68 @@ export interface QueryResult<R = Row> {
   readonly outputParams?: Record<string, unknown>;
 }
 
+/**
+ * A result set starts (`resultSet` counts them from 0): its columns, as in
+ * {@link ResultSet}. Its rows follow, up to the next `done`.
+ */
+export interface ColumnsEvent {
+  readonly kind: 'columns';
+  readonly resultSet: number;
+  readonly columns: readonly ColumnMetadata[];
+}
+
+/** A row of the result set `resultSet`. */
+export interface RowEvent<R = Row> {
+  readonly kind: 'row';
+  readonly resultSet: number;
+  readonly row: R;
+}
+
+/**
+ * A statement, or a procedure the batch ran, ended (a DONE, DONEPROC or
+ * DONEINPROC, 03 §5.5), and with it the result set it returned, if any.
+ * Not one per statement: DDL and `set` may give none, and a statement
+ * whose error carries extra data gives two.
+ */
+export interface DoneEvent {
+  readonly kind: 'done';
+  /**
+   * The rows it changed, returned or assigned, when the server counted
+   * them (as in {@link QueryResult.rowCounts}).
+   */
+  readonly rowCount?: number;
+  /** More follows: false only on the last event of the request. */
+  readonly more: boolean;
+  /** It failed: an error message normally came just before. */
+  readonly error: boolean;
+  /** A transaction is open after it. */
+  readonly inTransaction: boolean;
+}
+
+/** A message from the server: a `print`, a warning, or an error (severity above 10). */
+export interface ServerMessageEvent {
+  readonly kind: 'message';
+  readonly message: ServerMessage;
+}
+
+/** The `return` status of a procedure the batch ran. */
+export interface ReturnStatusEvent {
+  readonly kind: 'returnStatus';
+  readonly value: number;
+}
+
+/**
+ * What a streamed request returns, in the order the server sent it: a
+ * result set's `columns`, its `row`s, then its `done`; and between them
+ * `message`s and procedures' `returnStatus`. Switch on `kind`.
+ */
+export type ResultEvent<R = Row> =
+  | ColumnsEvent
+  | RowEvent<R>
+  | DoneEvent
+  | ServerMessageEvent
+  | ReturnStatusEvent;
+
 /** What a procedure call returns: a {@link QueryResult}, and the procedure's output parameters. */
 export interface ProcedureResult<R = Row> extends QueryResult<R> {
   /**
@@ -91,4 +179,59 @@ export interface ProcedureResult<R = Row> extends QueryResult<R> {
    * there are none, and when the procedure stopped before returning them.
    */
   readonly outputParams: Record<string, unknown>;
+}
+
+/**
+ * A request whose results stream (`conn.execute()`): its events as they
+ * arrive, read once, one of three ways.
+ *
+ * - `for await (const event of execution)`: every {@link ResultEvent}.
+ * - `for await (const row of execution.rows())`: the rows of every result
+ *   set, the messages kept in `messages`.
+ * - `await execution.collect()`: the whole {@link QueryResult}, as
+ *   `query()` resolves with it.
+ *
+ * Events wait in a queue for the reader; past `highWaterMark` of them,
+ * the driver stops reading from the server until the reader catches up.
+ * So an execution must be read to its end, or cancelled: one left unread
+ * holds the connection, and the requests after it wait. That includes a
+ * request on the same connection made inside the loop, which waits for
+ * the loop that waits for it: use another connection for that. `await
+ * using` cancels it at the end of its scope.
+ *
+ * When the server reports an error, the error comes as a `message` event,
+ * and the iteration throws a `ServerError` at the end, after every event
+ * (its `messages` are the errors: the rest came as events); `collect()`
+ * rejects with it as `query()` does. With `errors: 'report'` neither
+ * throws. Leaving the loop early (`break`, `return`, a throw) cancels
+ * the request.
+ */
+export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>>, AsyncDisposable {
+  /** Every event. Throws `TypeError` if the execution is already being read. */
+  [Symbol.asyncIterator](): AsyncIterableIterator<ResultEvent<R>>;
+  /** The rows of every result set. Throws `TypeError` if the execution is already being read. */
+  rows(): AsyncIterableIterator<R>;
+  /**
+   * Every event, into a {@link QueryResult}. Rejects as `query()` does,
+   * and with `TypeError` if the execution is already being read.
+   */
+  collect(): Promise<QueryResult<R>>;
+  /**
+   * Stops the request: drops the events waiting, and the reading ends
+   * with `ECANCEL` (an iteration throws it, `collect()` rejects with it)
+   * unless it has already ended. A request still queued is never sent;
+   * for one in flight, the driver reads the rest of its response and
+   * drops it (an attention that stops the server sooner comes with M6.2).
+   * Resolves once the connection is done with it, ready for the next
+   * request; never rejects.
+   */
+  cancel(): Promise<void>;
+  /**
+   * The messages so far, in order: `print`, warnings and errors. Iterating
+   * the events, which carry every message, keeps only the errors here, so
+   * a script that prints a lot doesn't pile its output up in memory.
+   */
+  readonly messages: readonly ServerMessage[];
+  /** `cancel()`, for `await using`: does nothing to an execution read to its end. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
