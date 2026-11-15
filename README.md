@@ -9,10 +9,11 @@ bridge and no ODBC/FreeTDS.
 > **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
 > by default) and sets the session up, `conn.query(sql, params)` runs a
 > batch with its parameters and returns its result sets, row counts and
-> messages, and `close()` logs out. A `debug` hook and diagnostics_channel
-> tracing show what goes on. Stored procedure calls, streaming and cancel
-> come in later milestones. Nothing is published yet. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> messages, `conn.callProcedure(name, params)` calls a stored procedure
+> and returns its output parameters and return status too, and `close()`
+> logs out. A `debug` hook and diagnostics_channel tracing show what goes
+> on. Streaming and cancel come in later milestones. Nothing is published
+> yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -44,6 +45,33 @@ server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
 whole. Give a type with `{ type, value }`, the type being one of `sql.Int`,
 `sql.VarChar(20)`, `sql.Decimal(10, 2)`... or an ASE type name. A value
 that can't be sent is an `EPARAM` error, before anything is sent.
+
+## Stored procedures
+
+`callProcedure()` calls a procedure by name (as an RPC, so its parameters
+are never SQL either): an array for positional parameters, an object for
+named ones. `sql.Output(type)` marks an output parameter (`sql.Output(type,
+value)` passes a value in too); its value comes back in `outputParams`,
+keyed as the parameters were given.
+
+```ts
+const result = await conn.callProcedure('order_total', {
+  order_id: 42,
+  total: sql.Output(sql.Decimal(10, 2)),
+});
+result.returnStatus;          // the procedure's `return` value
+result.outputParams.total;    // '199.90'
+result.resultSets;            // what it selected, as for query()
+
+await conn.callProcedure('sp_help', ['users']);
+```
+
+An output parameter is as long as the server returns unless its type gives
+a length. A `numeric` or `decimal` parameter, input or output, needs the
+procedure's precision and scale (ASE 16.0 misreads a named one of another
+size). Leave a named parameter out, or `undefined`, for its default. An
+error inside the procedure rejects with a `ServerError` naming the
+procedure and line, once the whole response is in.
 
 ## Values
 

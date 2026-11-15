@@ -314,10 +314,13 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   `adonet/Token/DbRpcToken.cs:14-18`). Both accepted LIVE (L3).
 * DBRPC is used when request capability `TDS_REQ_PARAM` (9) is granted; DBRPC2 only if
   `TDS_REQ_DBRPC2` (87) is granted and the name exceeds 255 bytes (FS p.195 advises against
-  DBRPC2 otherwise because gateways may not handle it). ASE 16 granted both (Appendix B) and
-  DBRPC2 + PARAMFMT2 worked (LIVE L3).
+  DBRPC2 otherwise because gateways may not handle it). ASE 16 and 15.7 granted both (Appendix
+  B), and DBRPC2 + PARAMFMT2 worked (LIVE L3). A 255-byte name went as DBRPC, a 266-byte
+  `tempdb.dbo.<255 bytes>` as DBRPC2 (LIVE, M5.4). The driver sends DBRPC2 only past 255
+  bytes, and refuses such a name (`EPARAM`) when bit 87 wasn't granted.
 * The name is resolved like `exec <name>` (current database first, `sp_` names also in
-  `sybsystemprocs`; qualified `db.owner.proc` names were not tested).
+  `sybsystemprocs`); `db.owner.proc` and `db..proc` work (LIVE, M5.4). It is never parsed as
+  SQL: `p; drop table x --` is a procedure nobody has (2812).
 * The obsolete `TDS_RPC` (0xE0) carries parameters inline and has a 64 KB limit (FS p.293–295);
   do not implement it.
 
@@ -330,12 +333,65 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   parameters (CAP-jconnect: `sp_mda`, `capture_p`); AdoNetCore sends names
   (`adonet/Internal/FormatItem.cs` writer) and matches output values back by name.
 * Parameters that have defaults may be omitted (LIVE L3: a positional call without the trailing
-  `@c` used its default 7).
-* An output parameter's format bounds what comes back (LIVE, M5.2): `varchar(5)` and
-  `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5; a
-  NULL `numeric(38,0)` output assigned `1234567890.1234` is error 241 (scale) and a
-  `numeric(2,1)` one error 247 (overflow), the value then NULL. So an output parameter needs
-  the length, precision and scale of the procedure's parameter (M5.4).
+  `@c` used its default 7). A parameter sent, even NULL, replaces the default. Positional
+  parameters past the procedure's last are ignored without a word (LIVE, M5.4).
+* Names must have their `@` (`o` for `@o` is error 201, "expects parameter @o") and match the
+  procedure's as the sort order compares them: case-sensitively on the binary-sorted test
+  servers (`@A` for `@a` is 201). A missing parameter is 201 too, with `RETURNSTATUS(-6)` and
+  nothing run (LIVE, M5.4).
+* Flagging a parameter output (`TDS_PARAM_RETURN`) that the procedure doesn't declare `output`
+  is error 276 and the call is rejected, nothing run. A parameter declared `output` but not
+  flagged is an input and doesn't come back (LIVE, M5.4).
+* The value sent for an output is its input: `@c = 100` flagged output with `select @c = @c +
+  1` came back 101 (LIVE, M5.4).
+* RPC parameters are converted to the procedure's types, but not from a varchar to a number
+  (`'5'` for an `int` is error 257); a bigint value too big for an `int` is 247, and a NULL for
+  a `bit` (which is never NULL) is 245, as input or output (LIVE, M5.4, 16.0 and 15.7). An
+  untyped NULL (VARBINARY) goes into int, datetime and numeric parameters. Ints, floats, money
+  and dates of any width convert right, named or positional.
+* **ASE 16.0 SP03 PL02 misreads a *named* NUMN or DECN parameter whose precision or scale
+  differs from the procedure's** (LIVE, M5.4 review; `procedure deferred compilation` 1, the
+  default). In a procedure that inserts the parameter into a table and reads it back by
+  `@@identity`, a `@t = 1.5` sent as DECN(2,1) to `@t numeric(10,2)` was stored as
+  `644245094.40` (its bytes taken at the column's precision), `1.5` as DECN(12,4) as `150.00`;
+  `@t` itself read at the sent type (`1.5000`). A precision only larger (DECN(38,2)), or an
+  output declared (38,4) for a `numeric(10,2)`, killed the server task (error 222 severity 20 or
+  SIGSEGV), leaving an "infected" process that holds its locks until the server restarts. The
+  misreading stays in the procedure's cached plan: later calls, from any client, a language
+  `exec p 3.25` included, read `@t` at the first call's type (241, or wrong values) until the
+  procedure is recompiled; `recompile` on the call doesn't help. **Positional** parameters
+  convert right whatever their size, inputs and outputs, and so do named ones at the declared
+  size; 15.7 ESD#1 converts right in every case. Simpler procedures (no `@@identity` read)
+  converted right named too. So the driver sends no numeric or decimal at a size the caller
+  didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint past 64
+  bits (NUMN at its own precision), D39. A caller that names a size other than the
+  procedure's is still exposed on 16.0.
+* An output parameter's format bounds what comes back (LIVE, M5.2, M5.4): `varchar(5)` and
+  `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5, a
+  VARCHAR(255) for a 600-byte `varchar(1000)` as 255 bytes, silently; a `CHAR(255)` for a
+  `char(10)` came back as 10 (the variable's padding, not the format's). A NULL
+  `numeric(38,0)` output assigned `12.34` is error 241 (scale) and a `numeric(2,1)` one error
+  247 (overflow), the value then NULL; `numeric(38,10)` returned it at scale 10 (positional;
+  named, a size other than the procedure's is unsafe on 16.0, below). A LONGCHAR or LONGBINARY
+  output declared 2³¹-1 comes back declared 16 384 (32 768 for a utf8 session on the iso_1
+  server, LIVE review) and whole: 600 bytes, 16 384 of a `varchar(16384)`, 16 384 `é` as
+  16 384 characters. So the driver declares a char or binary output that has no length as
+  LONGCHAR/LONGBINARY 2³¹-1, requires a numeric or decimal one to give its precision, and
+  declares a bit output with no value as BIT 0 (D39).
+* A `text`, `unitext` or `image` **output** parameter comes back as a LOB locator (BLOB 6/7/8,
+  24 bytes, 02 §3.14), not its value, whatever the call declared: a BLOB 3 format got a 24-byte
+  locator for 5 and for 100 000 bytes, and a VARCHAR format was error 206 "Operand type clash:
+  TEXT_LOCATOR is incompatible with VARCHAR" (LIVE, M5.4, 16.0 and 15.7). Until the driver
+  reads locators it refuses such outputs (`EPARAM`, D39).
+* A **BLOB parameter** (02 §3.13) needs, in a procedure call, the usertype of the LOB type it
+  stands for: **19 (text) for blob type 3, 20 (image) for 4, 36 (unitext) for 5**. With usertype
+  0, which a language command needs, 16.0 answers error 3805 "The token datastream length was
+  not correct" (and then `DONE(ERROR)`, `RETURNSTATUS(-6)`, `DONE`), and 15.7 **drops the
+  connection**; a NULL BLOB of usertype 0 desyncs the stream. A language command refuses the LOB
+  usertypes (3811, severity 18). With them, 1 MB went into `text`, `image` and `unitext`
+  parameters on 16.0 and 15.7; into a `varchar(16384)` parameter a BLOB is 257, while a
+  LONGCHAR is cut to 16 384 bytes there as everywhere (LIVE, M5.4; AdoNetCore sets 36 for its
+  unichar BLOBs in procedure calls, `adonet/Internal/FormatItem.cs`).
 
 ### 3.3 Response (LIVE L3, proc `p_probe @a int, @b varchar(20) output, @c int = 7 output`)
 
@@ -357,18 +413,41 @@ DONE(status 0x0000, count=1)                        <- final token is DONE, not 
 * `RETURNSTATUS` comes after the last statement, before the output parameters (also when the
   proc is executed from a language batch). It is the procedure's `return` value (0 if none).
 * Output parameters: one `PARAMFMT2` + one `PARAMS` holding only the parameters flagged as
-  output, in declaration order. Names are echoed if the call used names, empty otherwise
-  (LIVE L3, L4). Their status has `TDS_PARAM_RETURN`.
+  output, in the procedure's **declaration order, whatever the call's order** (LIVE, M5.4: `@D,
+  @c, @b` sent, `@b, @c, @D` returned). Names are echoed as the call sent them if it used names,
+  empty otherwise (LIVE L3, L4). Their status has `TDS_PARAM_RETURN`, plus `0x20` for a NULL
+  declared nullable. Their format is the call's (a VARCHAR(255) came back VARCHAR(255) for a
+  `varchar(20)`), except that a non-NULL INTN came back INT4 and a LONGCHAR 2³¹-1 as 16 384.
+  The driver keys them back by name, or for positional parameters by position among those it
+  flagged (D39).
 * Without the `TDS_WIDETABLE` capability, ASE 16 sends output parameters as one `RETURNVALUE`
   (0xAC) token per parameter instead (LIVE L8: `02 '@b' 01 usertype=2 0x27 maxlen=255 len=4
   'out5'`), even though `TDS_RES_NOPARAM` was not set. Setting `TDS_RES_NOPARAM` (3) did *not*
-  switch to RETURNVALUE when wide tables were on (LIVE L8). Support both forms.
+  switch to RETURNVALUE when wide tables were on (LIVE L8). Support both forms. Layout after
+  the u16 length: `u8` name length + name, `u8` status, `i32` usertype, `u8` datatype, the
+  type information, then the value as PARAMS carries it, and **no locale** (LIVE, M5.4, 16.0
+  and 15.7: `@c` came back `02 4063 01 07000000 38 65000000`, INT4 101). Without WIDETABLE a
+  char output declared LONGCHAR came back as VARCHAR cut to 255 bytes with warning 9558 on 15.7,
+  and on 16.0 under tdsprobe's capabilities; under the driver's capabilities less WIDETABLE,
+  16.0 returned a RETURNVALUE LONGCHAR(300) whole (LIVE, M5.4 review).
 * The **top-level RPC ends with `DONE`** (status 0, count echoes the last statement, no COUNT
   bit); nested procedures end with `DONEPROC(MORE|PROC)` (LIVE L3 `p_outer`). The spec says
   procedures end with DONEPROC (FS p.199/203) — not what ASE 16 does for the outermost RPC.
 * Procedure not found: `EED 2812` + `RETURNSTATUS(-6)` + `DONE(ERROR)` (LIVE L3).
 * An error inside the procedure (`raiserror`) yields `EED` + `DONEINPROC(MORE|ERROR|0x40)` and
-  execution continues (LIVE L3).
+  execution continues (LIVE L3); the outputs and the `return` status come back as usual. A
+  duplicate key inside a procedure: `EED 2601` (status 1) + PARAMFMT + PARAMS (the EED's extra
+  data, §6.1) + `DONE(MORE)`, then `EED 3621` + `DONEINPROC(ERROR)`, and the procedure goes on
+  to its RETURNSTATUS and output parameters (LIVE, M5.4).
+* An error that aborts the procedure (a conversion error, 249): `EED` + `RETURNSTATUS(-6)`
+  **before** `DONEINPROC(MORE|ERROR|0x40)`, then the final `DONE`, and no output parameters
+  (LIVE, M5.4).
+* An error copying an output back (241, a scale too small): `RETURNSTATUS` (the procedure's),
+  `EED 241`, then PARAMFMT2 + PARAMS with that parameter NULL and the others set, then
+  `DONE(ERROR)` (LIVE, M5.4).
+* A nested procedure's RETURNSTATUS and output parameters don't reach the client: `exec inner
+  @y output` inside the called procedure gave its DONEINPROCs and a `DONEPROC(MORE|PROC)`, and
+  only the outer procedure's RETURNSTATUS and PARAMFMT2/PARAMS came (LIVE, M5.4).
 * FreeTDS only accepts a RETURNSTATUS as the procedure's status when the next token is a
   PARAM/PARAMFMT/DONE/DONEPROC (`freetds/src/tds/token.c:155`, `:701`); with ASE 16 the
   RETURNSTATUS observed was always the procedure's own status — but note that a *cancelled*
@@ -495,8 +574,8 @@ ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
 2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
    the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
    the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
-3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named
-   parameters, returning rows, return status and output parameters.
+3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named or
+   positional parameters, returning rows, return status and output parameters (M5.4, D39).
 4. Array inserts → LANGUAGE with status `0x05` (batch params) when capability 99 is granted.
 
 ---
@@ -1078,6 +1157,7 @@ back-pressure by pausing socket reads, and do not expect real-time `print` outpu
 | L14 | ROWFMT2 label/catalog/schema/table/column fields | §5.1 |
 | L15 | chained mode: select/insert/commit, `set chained` in tran, ATTN during RPC | §11.4, §8.1 |
 | L16 | response cap 71 (CUMULATIVE_DONE) vs none, DML batch and RPC | no observable difference |
+| L17 | (M5.4, 16.0 and 15.7) DBRPC: output order, names and case, unflagged and wrongly flagged outputs, in/out values, declared sizes (VARCHAR/LONGCHAR/CHAR/NUMN/LONGBINARY) of outputs, RETURNVALUE without WIDETABLE, nested procedures, errors (raiserror, dup key, 249, 241, 201, 2812), DBRPC2 and qualified names, BLOB parameters by usertype, bit parameters, numeric parameters of other sizes named and positional into a table | §3.1-3.3; BLOBs need usertype 19/20/36 in a call; bit is never NULL; 16.0 misreads named numerics of another size |
 
 ## Appendix B — capabilities used by the probe
 

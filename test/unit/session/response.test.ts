@@ -1,5 +1,5 @@
-// Response assembly (docs/protocol/03 §5.4-5.7, §6.3): hand-made token
-// streams in the shapes ASE sends, through ResponseBuilder.
+// Response assembly (docs/protocol/03 §3.3, §5.4-5.7, §6.3): hand-made
+// token streams in the shapes ASE sends, through ResponseBuilder.
 
 import { describe, expect, it } from 'vitest';
 import { ServerError } from '../../../src/errors.ts';
@@ -12,9 +12,11 @@ import { ResponseBuilder } from '../../../src/session/response.ts';
 import {
   doneBytes,
   eedBytes,
+  outputParamsBytes,
   parseTokens,
   type ResultColumn,
   returnStatusBytes,
+  returnValueBytes,
   rowBytes,
   rowFmt2Bytes,
   tokenBytes,
@@ -238,5 +240,127 @@ describe('ResponseBuilder', () => {
     expect(result.rowCounts).toEqual([0]);
     expect(result.messages.map((m) => m.number)).toEqual([2601, 3621]);
     expect((builder.error() as ServerError).number).toBe(2601);
+  });
+
+  describe('output parameters (03 §3.3)', () => {
+    const inProc = (status = 0) =>
+      doneBytes('le', MORE | COUNT | EVENT | status, 1, { code: TokenCode.DONEINPROC });
+
+    it('takes PARAMFMT2 and PARAMS after RETURNSTATUS, in their order, NULLs too', () => {
+      const builder = build([
+        inProc(),
+        ...select(A, [[5]], MORE | EVENT).slice(0, 2),
+        inProc(),
+        returnStatusBytes('le', 7),
+        ...outputParamsBytes('le', [
+          { name: '@b', type: 'varchar', value: 'out5' },
+          { name: '@c', type: 'int', value: null },
+        ]),
+        doneBytes('le', 0, 1),
+      ]);
+      expect(builder.outputParams).toEqual([
+        { name: '@b', value: 'out5' },
+        { name: '@c', value: null },
+      ]);
+      const result = builder.result();
+      expect(result).toMatchObject({ returnStatus: 7, rows: [{ a: 5 }], rowCounts: [1, 1] });
+      expect(result).not.toHaveProperty('outputParams');
+    });
+
+    it('takes PARAMFMT (narrow) and positional names alike', () => {
+      const builder = build([
+        returnStatusBytes('le', 0),
+        ...outputParamsBytes('le', [{ name: '', type: 'int', value: 4 }], false),
+        doneBytes('le'),
+      ]);
+      expect(builder.outputParams).toEqual([{ name: '', value: 4 }]);
+    });
+
+    it('takes RETURNVALUE tokens, one per parameter, without WIDETABLE', () => {
+      const builder = build([
+        returnStatusBytes('le', 42),
+        returnValueBytes('le', { name: '@b', type: 'varchar', value: 'out5' }),
+        returnValueBytes('le', { name: '@c', type: 'int', value: 101 }),
+        doneBytes('le', 0, 1),
+      ]);
+      expect(builder.outputParams).toEqual([
+        { name: '@b', value: 'out5' },
+        { name: '@c', value: 101 },
+      ]);
+    });
+
+    it("leaves an EED's extra data out of them, inside a procedure too (LIVE: dup key, then the outputs)", () => {
+      const paramFmt = tokenBytes('le', TokenCode.PARAMFMT, (w) => {
+        w.u16(1).u8(5).bytes(Buffer.from('table')).u8(0).i32(2).u8(0x27).u8(4).u8(0);
+      });
+      const params = tokenBytes('le', TokenCode.PARAMS, (w) => w.u8(4).bytes(Buffer.from('tdup')));
+      const builder = build([
+        inProc(),
+        eedBytes('le', {
+          number: 2601,
+          severity: 16,
+          message: 'Attempt to insert duplicate key row',
+          status: EedStatus.FOLLOWS,
+          procedure: 'pdup',
+          line: 1,
+        }),
+        paramFmt,
+        params,
+        doneBytes('le', MORE),
+        eedBytes('le', { number: 3621, severity: 10, message: 'Command has been aborted.' }),
+        inProc(ERROR),
+        inProc(),
+        returnStatusBytes('le', 5),
+        ...outputParamsBytes('le', [{ name: '@o', type: 'varchar', value: 'after' }]),
+        doneBytes('le', 0, 1),
+      ]);
+      expect(builder.outputParams).toEqual([{ name: '@o', value: 'after' }]);
+      expect(builder.result().returnStatus).toBe(5);
+      expect(builder.error()).toMatchObject({ number: 2601, procedure: 'pdup', line: 1 });
+    });
+
+    it('an EED with extra data and no outputs after it gives none', () => {
+      const paramFmt = tokenBytes('le', TokenCode.PARAMFMT, (w) => {
+        w.u16(1).u8(0).u8(0).i32(7).u8(0x38).u8(0);
+      });
+      const builder = build([
+        returnStatusBytes('le', 0),
+        eedBytes('le', { number: 2601, severity: 16, message: 'dup', status: EedStatus.FOLLOWS }),
+        paramFmt,
+        tokenBytes('le', TokenCode.PARAMS, (w) => w.i32(42)),
+        doneBytes('le', ERROR),
+      ]);
+      expect(builder.outputParams).toEqual([]);
+    });
+
+    it('keeps those after the error that a conversion back to the caller raised (LIVE: 241)', () => {
+      const builder = build([
+        returnStatusBytes('le', 0),
+        eedBytes('le', { number: 241, severity: 16, message: 'Scale error', procedure: 'pn' }),
+        ...outputParamsBytes('le', [
+          { name: '@n', type: 'int', value: null },
+          { name: '@ch', type: 'varchar', value: 'abc' },
+        ]),
+        doneBytes('le', ERROR, 1),
+      ]);
+      expect(builder.outputParams).toEqual([
+        { name: '@n', value: null },
+        { name: '@ch', value: 'abc' },
+      ]);
+      const partial = { ...builder.result(), outputParams: { ch: 'abc' } };
+      expect(builder.error(partial)?.partial).toBe(partial);
+    });
+
+    it("are the last procedure's: a later RETURNSTATUS starts over", () => {
+      const builder = build([
+        returnStatusBytes('le', 1),
+        ...outputParamsBytes('le', [{ name: '', type: 'int', value: 1 }]),
+        doneBytes('le', MORE | 0x08, 1, { code: TokenCode.DONEPROC }),
+        returnStatusBytes('le', 2),
+        doneBytes('le', 0x08, 1, { code: TokenCode.DONEPROC }),
+      ]);
+      expect(builder.outputParams).toEqual([]);
+      expect(builder.result().returnStatus).toBe(2);
+    });
   });
 });

@@ -333,6 +333,78 @@ describe.each(ORDERS)('token decoders (%s)', (order) => {
     ]);
   });
 
+  it('decodes RETURNVALUE: a name, status, usertype and type info, no locale, then the value', () => {
+    const returnValue = (
+      name: string,
+      status: number,
+      userType: number,
+      dataType: number,
+      rest: (w: ByteWriter) => void,
+    ) =>
+      token(TokenCode.RETURNVALUE, (w) => {
+        text8(w, name).u8(status).i32(userType).u8(dataType);
+        rest(w);
+      });
+    const tokens = parse(
+      returnValue('@b', ParamStatus.RETURN, 2, DataType.VARCHAR, (w) => {
+        text8(w.u8(255), 'out5');
+      }),
+      returnValue('', ParamStatus.RETURN, 7, DataType.INT4, (w) => w.i32(-4)),
+      returnValue('@n', ParamStatus.RETURN, 28, DataType.NUMN, (w) => w.u8(17).u8(38).u8(0).u8(0)),
+      // A format left by the PARAMFMT before it isn't touched.
+      token(TokenCode.PARAMFMT, (w) => param(w.u16(1), false, '', 0, 0, DataType.INT4)),
+      returnValue('@c', ParamStatus.RETURN, 13, DataType.INTN, (w) => w.u8(4).u8(0)),
+      token(TokenCode.PARAMS, (w) => w.i32(9)),
+    );
+    expect(tokens).toEqual([
+      {
+        type: 'RETURNVALUE',
+        format: {
+          name: '@b',
+          status: ParamStatus.RETURN,
+          userType: 2,
+          dataType: DataType.VARCHAR,
+          length: 255,
+          locale: '',
+        },
+        value: 'out5',
+      },
+      {
+        type: 'RETURNVALUE',
+        format: { name: '', status: 1, userType: 7, dataType: DataType.INT4, locale: '' },
+        value: -4,
+      },
+      {
+        type: 'RETURNVALUE',
+        format: {
+          name: '@n',
+          status: 1,
+          userType: 28,
+          dataType: DataType.NUMN,
+          length: 17,
+          precision: 38,
+          scale: 0,
+          locale: '',
+        },
+        value: null,
+      },
+      expect.objectContaining({ type: 'PARAMFMT' }),
+      {
+        type: 'RETURNVALUE',
+        format: {
+          name: '@c',
+          status: 1,
+          userType: 13,
+          dataType: DataType.INTN,
+          length: 4,
+          locale: '',
+        },
+        value: null,
+      },
+      { type: 'PARAMS', values: [9] },
+    ]);
+  });
+
   it('rejects PARAMS with no format before them', () => {
     expectProtocolError(
       () => parse(token(TokenCode.PARAMS, (w) => w.i32(1))),
@@ -426,5 +498,22 @@ describe('DONE helpers', () => {
     expect(rowCount(done(DoneStatus.MORE | DoneStatus.COUNT, 3))).toBe(3);
     // The count field is stale or the spid without the bit (03 §5.5, 01 §6.2).
     expect(rowCount(done(DoneStatus.FINAL, 55))).toBeUndefined();
+  });
+});
+
+describe('RETURNVALUE from ASE 16.0 (LIVE, a session without WIDETABLE)', () => {
+  it('decodes the output parameters of `exec pp 5, @b output, @c = 100 output`', () => {
+    // As tools/tdsprobe recorded them, little-endian (03 §3.3).
+    const tokens = parseTokens(
+      Buffer.from(
+        'ac0f00024062010200000027ff046f757435' + 'ac0d0002406301070000003865000000',
+        'hex',
+      ),
+      'le',
+    );
+    expect(tokens.map((t) => t.type === 'RETURNVALUE' && [t.format.name, t.value])).toEqual([
+      ['@b', 'out5'],
+      ['@c', 101],
+    ]);
   });
 });

@@ -100,7 +100,10 @@ attention).
   `jconnect/prepared`, `jtds/prepared` and `jconnect/params` (one parameter
   of every type jConnect binds) and compares format and data per parameter,
   each documented difference a named patch (jConnect's NUMN length 54, for
-  one).
+  one). Procedure calls: `test/unit/protocol/requests.test.ts` rebuilds every
+  DBRPC request in the captures byte for byte, and
+  `test/unit/procedure.test.ts` sends `capture_p`'s call as jConnect and jTDS
+  did and replays their responses.
 
 To add or refresh fixtures: start the test server, run
 `tools/capture-reference.sh <client> <scenario>`, review the diff, and commit

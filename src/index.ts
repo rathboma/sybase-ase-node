@@ -26,7 +26,16 @@ export {
   type ServerMessage,
 } from './errors.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
-export type { QueryResult, RequestOptions, ResultSet, Row, RowMode } from './result.ts';
+export type {
+  ProcedureOptions,
+  ProcedureResult,
+  QueryResult,
+  RequestOptions,
+  ResultSet,
+  Row,
+  RowMode,
+} from './result.ts';
+export type { ProcedureParams } from './session/procedure.ts';
 export type { PasswordEncryption, ServerInfo, SessionState } from './session/session.ts';
 export type { Params } from './sql/placeholders.ts';
 export { type SqlTag, type Statement, sql } from './sql/statement.ts';

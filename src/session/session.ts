@@ -26,21 +26,23 @@ import {
 import type { Packet } from '../protocol/packet-reader.ts';
 import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
+import { encodeRpc } from '../protocol/requests/rpc.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import { hasMore, inTransaction } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
-import type { QueryResult, RowMode } from '../result.ts';
+import type { ProcedureResult, QueryResult, RowMode } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
-import { encodeParams, type ParamInput } from '../types/param-encoder.ts';
+import { type EncodedParam, encodeParams, type ParamInput } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { responseError, serverMessages } from './messages.ts';
+import { outputParams, type ProcedureParam } from './procedure.ts';
 import { ResponseBuilder } from './response.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
@@ -101,6 +103,20 @@ export interface SqlRequest {
   readonly sql: string;
   /** Named as in `sql`, each referenced there (03 §2.2). None: a plain LANGUAGE request. */
   readonly params?: readonly ParamInput[] | undefined;
+  /** Default: the config's. */
+  readonly rowMode?: RowMode | undefined;
+  /** What values decode to, and which fields of a Date parameter are its time. Default: the config's. */
+  readonly types?: TypeMapping | undefined;
+}
+
+/** A procedure call: the procedure, its parameters, and how to read its results. */
+export interface ProcedureRequest {
+  /** As `exec` takes it: `p`, `owner.p`, `db.owner.p`, `db..p`. */
+  readonly procedure: string;
+  /** Named (`@a`) or positional (empty names), in the order to send them. */
+  readonly params?: readonly ProcedureParam[] | undefined;
+  /** Compile a new plan for this call (03 §3.1). */
+  readonly recompile?: boolean | undefined;
   /** Default: the config's. */
   readonly rowMode?: RowMode | undefined;
   /** What values decode to, and which fields of a Date parameter are its time. Default: the config's. */
@@ -444,16 +460,20 @@ export class Session {
    * whatever the connection's `types`.
    */
   runSql(sql: string): Promise<SqlResponse> {
-    return this.request({ sql }, async (payload) => {
-      const tokens = await this.exchange(PacketType.NORMAL, payload);
-      return () => {
-        const messages = serverMessages(tokens);
-        for (const message of messages) this.onMessage?.(message);
-        const error = responseError(tokens);
-        if (error !== undefined) throw error;
-        return { tokens, messages };
-      };
-    });
+    return this.request(
+      () => this.encodeRequest({ sql }),
+      sql,
+      async (payload) => {
+        const tokens = await this.exchange(PacketType.NORMAL, payload);
+        return () => {
+          const messages = serverMessages(tokens);
+          for (const message of messages) this.onMessage?.(message);
+          const error = responseError(tokens);
+          if (error !== undefined) throw error;
+          return { tokens, messages };
+        };
+      },
+    );
   }
 
   /**
@@ -468,36 +488,74 @@ export class Session {
    */
   query<R>(request: SqlRequest): Promise<QueryResult<R>> {
     const { rowMode = this.config.rowMode, types = this.config.types } = request;
-    return this.request(request, async (payload) => {
-      const builder = new ResponseBuilder(rowMode);
-      await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
-      return () => {
-        const error = builder.error();
-        if (error !== undefined) throw error;
-        return builder.result<R>();
-      };
-    });
+    return this.request(
+      () => this.encodeRequest(request),
+      request.sql,
+      async (payload) => {
+        const builder = new ResponseBuilder(rowMode);
+        await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
+        return () => {
+          const error = builder.error();
+          if (error !== undefined) throw error;
+          return builder.result<R>();
+        };
+      },
+    );
   }
 
   /**
-   * Runs a SQL request once the requests before have finished (Rule 2),
-   * the session busy meanwhile. The message is built then, in the charset
-   * the session is in by that time; what can't be sent rejects before
-   * anything is. `read` sends the payload, reads the response, and
-   * returns how to settle the request. Before settling, after SQL that
+   * Calls `request.procedure` with its parameters as one DBRPC request
+   * (03 §3), after any request before it, and resolves with its results,
+   * return status and output parameters, keyed as the parameters say
+   * ({@link outputParams}). Rejects only once the whole response has been
+   * read, as {@link query} does: with a `ServerError` carrying the results
+   * as `partial`, output parameters included. A parameter or a name that
+   * can't be sent rejects before anything is sent (`EPARAM`, `ECHARSET`).
+   * A charset changed by the procedure is followed as {@link runSql} does.
+   */
+  callProcedure<R>(request: ProcedureRequest): Promise<ProcedureResult<R>> {
+    const { rowMode = this.config.rowMode, types = this.config.types, params = [] } = request;
+    return this.request(
+      () => this.encodeProcedureCall(request),
+      undefined,
+      async (payload) => {
+        const builder = new ResponseBuilder(rowMode);
+        await this.send(PacketType.NORMAL, payload, (token) => builder.push(token), types);
+        return () => {
+          const result: ProcedureResult<R> = {
+            ...builder.result<R>(),
+            outputParams: outputParams(params, builder.outputParams),
+          };
+          const error = builder.error(result);
+          if (error !== undefined) throw error;
+          return result;
+        };
+      },
+    );
+  }
+
+  /**
+   * Runs a request once the requests before have finished (Rule 2), the
+   * session busy meanwhile. `encode` builds its message then, in the
+   * charset the session is in by that time; what can't be sent rejects
+   * before anything is. `read` sends the payload, reads the response, and
+   * returns how to settle the request. Before settling, after `sql` that
    * mentions `char_convert` or a response that changed the charset, asks
    * the server which charset the session is in (02 §5.1).
    */
   private request<T>(
-    request: SqlRequest,
+    encode: () => Uint8Array,
+    sql: string | undefined,
     read: (payload: Uint8Array) => Promise<() => T>,
   ): Promise<T> {
     return this.serialize(async () => {
       const busy = this.currentState === 'ready';
       if (busy) this.setState('busy');
       try {
-        const settle = await read(this.encodeRequest(request));
-        if (this.charsetChanged || CHAR_CONVERT.test(request.sql)) await this.syncCharset();
+        const settle = await read(encode());
+        if (this.charsetChanged || (sql !== undefined && CHAR_CONVERT.test(sql))) {
+          await this.syncCharset();
+        }
         return settle();
       } finally {
         if (busy && this.currentState === 'busy') this.setState('ready');
@@ -517,18 +575,53 @@ export class Session {
     const charset = this.currentCharset;
     const text = charset.encode(sql);
     if (params === undefined || params.length === 0) return encodeLanguage(text, byteOrder);
-    const granted = this.granted.request;
-    const encoded = encodeParams(params, {
-      byteOrder,
-      charset,
-      serverCharset: this.serverCodecOrUndefined(),
-      timeZone: types.timeZone,
-      granted,
-    });
-    return encodeLanguageWithParams(text, encoded, {
+    return encodeLanguageWithParams(text, this.encodeParams(params, types), {
       byteOrder,
       encodeText: charset.encode,
+      allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
+    });
+  }
+
+  /**
+   * The message for a procedure call (03 §3.1-3.2): DBRPC (DBRPC2 for a
+   * name over 255 bytes, if the server granted it), and with parameters
+   * PARAMFMT (or PARAMFMT2) and PARAMS. The name is in the session charset.
+   */
+  private encodeProcedureCall({
+    procedure,
+    params = [],
+    recompile,
+    types = this.config.types,
+  }: ProcedureRequest): Buffer {
+    const charset = this.currentCharset;
+    const name = charset.encode(procedure);
+    const granted = this.granted.request;
+    return encodeRpc(name, params.length === 0 ? [] : this.encodeParams(params, types, true), {
+      byteOrder: this.config.byteOrder,
+      encodeText: charset.encode,
       allowWide: granted.has(RequestCapability.WIDETABLE),
+      allowDbRpc2: granted.has(RequestCapability.REQ_DBRPC2),
+      recompile,
+    });
+  }
+
+  /**
+   * Each parameter's format and value as the server can read them, knowing
+   * its charset and capabilities (src/types/param-encoder.ts), in the
+   * session charset; for a procedure call (`rpc`) or a language command.
+   */
+  private encodeParams(
+    params: readonly ParamInput[],
+    types: TypeMapping,
+    rpc = false,
+  ): EncodedParam[] {
+    return encodeParams(params, {
+      byteOrder: this.config.byteOrder,
+      charset: this.currentCharset,
+      serverCharset: this.serverCodecOrUndefined(),
+      timeZone: types.timeZone,
+      granted: this.granted.request,
+      rpc,
     });
   }
 

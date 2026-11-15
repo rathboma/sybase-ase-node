@@ -49,7 +49,14 @@ import {
 import { BlobType } from './lob.ts';
 import { MONEY_SCALE, writeMoney, writeShortMoney } from './money.ts';
 import { MAX_PRECISION, numericLength, writeNumeric } from './numeric.ts';
-import { isTypedParam, type ParamTypeName, type ResolvedType, resolveType } from './param-types.ts';
+import {
+  isTypedParam,
+  type ParamTypeName,
+  type ResolvedType,
+  resolveType,
+  takesLength,
+  takesPrecision,
+} from './param-types.ts';
 import type { TimeZoneMode } from './type-options.ts';
 import { writeValue } from './values.ts';
 
@@ -82,6 +89,16 @@ export interface ParamContext {
    * didn't grant is `EPARAM` (02 §6): an older server can't read it.
    */
   readonly granted?: ReadonlySet<number> | undefined;
+  /**
+   * The parameters are a procedure call's (DBRPC), not a language
+   * command's: a BLOB then takes the usertype of the LOB type it stands
+   * for (19 text, 20 image, 36 unitext), as a language command refuses
+   * (error 3811) and a call needs (with 0, error 3805 on 16.0, the
+   * connection dropped on 15.7; LIVE, 02 §3.13); and a numeric or decimal
+   * parameter must give its precision (`EPARAM`), as 16.0 misreads a
+   * named one of another size than the procedure's (03 §3.2).
+   */
+  readonly rpc?: boolean | undefined;
 }
 
 /** A parameter, encoded: its PARAMFMT entry and its value as PARAMS carries it. */
@@ -115,6 +132,13 @@ const LONG_DECLARED = 0x7fff_ffff;
 
 const UNICHAR = 34;
 const UNIVARCHAR = 35;
+
+/** A BLOB's usertype in a procedure call, by blob type: text, image, unitext (02 §3.13, LIVE). */
+const RPC_BLOB_USERTYPES: ReadonlyMap<number, number> = new Map([
+  [BlobType.LONG_CHAR, 19],
+  [BlobType.LONG_BINARY, 20],
+  [BlobType.UNICHAR, 36],
+]);
 
 /** A type and data to send: the encoder's result before it's framed. */
 interface Encoded {
@@ -184,13 +208,37 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
   let encoded: Encoded;
   let output = false;
   if (isTypedParam(value)) {
-    const type = resolveType(value);
+    let type = resolveType(value);
+    if (ctx.rpc) checkCallPrecision(type);
+    if (value.output !== undefined && typeof value.output !== 'boolean') {
+      throw new AseError(
+        'EPARAM',
+        `a typed parameter's output is true or false, not ${describe(value.output)}`,
+      );
+    }
     output = value.output === true;
-    encoded = encodeTyped(value.value ?? null, type, ctx);
+    let initial = value.value ?? null;
+    if (output) {
+      if (type.type === 'text' || type.type === 'unitext' || type.type === 'image') {
+        // LIVE (16.0 and 15.7): the value comes back as a BLOB 6-8 locator.
+        throw new AseError(
+          'EPARAM',
+          `a ${type.type} output parameter comes back as a LOB locator, which the driver can't read yet: select the value in the procedure instead`,
+        );
+      }
+      type = widest(type);
+      // A bit is never NULL: one passed NULL is error 245 (LIVE).
+      if (type.type === 'bit' && initial === null) initial = false;
+    }
+    encoded = encodeTyped(initial, type, ctx);
   } else {
     encoded = infer(value, ctx);
   }
-  const { info, userType = 0, data } = encoded;
+  const { info, data } = encoded;
+  let { userType = 0 } = encoded;
+  if (ctx.rpc && info.dataType === DataType.BLOB) {
+    userType = RPC_BLOB_USERTYPES.get(info.blobType ?? 0) ?? userType;
+  }
   if (ctx.granted !== undefined) checkGranted(info, userType, ctx.granted);
   const status = (data === null ? ParamStatus.NULL_ALLOWED : 0) | (output ? ParamStatus.RETURN : 0);
   const writer = new ByteWriter(ctx.byteOrder, (data?.length ?? 0) + 8);
@@ -199,6 +247,35 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
     format: { name, status, userType, ...info, locale: '' },
     data: writer.toBuffer(),
   };
+}
+
+/**
+ * A char or binary output parameter's type at the longest length where
+ * the caller gave none, since the declared length bounds what comes back
+ * (LIVE, 03 §3.2): the server answers LONGCHAR or LONGBINARY at 16 384
+ * bytes or more, and returns the value whole.
+ */
+function widest(type: ResolvedType): ResolvedType {
+  return takesLength(type.type) && type.length === undefined
+    ? { ...type, length: LONG_DECLARED }
+    : type;
+}
+
+/**
+ * In a procedure call, a numeric or decimal parameter needs its
+ * precision, and should have the procedure's precision and scale: ASE
+ * 16.0 SP03 misreads a **named** one declared otherwise, storing wrong
+ * values or killing the server task, and keeps the misreading in the
+ * procedure's cached plan (LIVE, 03 §3.2). So none goes at a size the
+ * caller didn't give.
+ */
+function checkCallPrecision(type: ResolvedType): void {
+  if (takesPrecision(type.type) && type.precision === undefined) {
+    throw new AseError(
+      'EPARAM',
+      `a ${type.type} parameter of a procedure call needs the precision and scale the procedure declares (sql.Decimal(10, 2)): ASE 16.0 misreads one of another size`,
+    );
+  }
 }
 
 /**
@@ -327,6 +404,8 @@ function infer(value: unknown, ctx: ParamContext): Encoded {
       if (value > 0n && value <= UINT64_MAX) {
         return encodeTyped(value, { type: 'unsigned bigint' }, ctx);
       }
+      // As NUMN at its own precision, which a procedure call can't take.
+      if (ctx.rpc) checkCallPrecision({ type: 'numeric' });
       return encodeTyped(value, { type: 'numeric' }, ctx);
     case 'string':
       return inferString(value, ctx);

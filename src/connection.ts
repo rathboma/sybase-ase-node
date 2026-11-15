@@ -6,8 +6,21 @@ import { type ConnectOptions, checkRowMode, resolveConfig } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
-import type { QueryResult, RequestOptions, Row } from './result.ts';
-import { openSession, type ServerInfo, type Session, type SqlRequest } from './session/session.ts';
+import type {
+  ProcedureOptions,
+  ProcedureResult,
+  QueryResult,
+  RequestOptions,
+  Row,
+} from './result.ts';
+import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
+import {
+  openSession,
+  type ProcedureRequest,
+  type ServerInfo,
+  type Session,
+  type SqlRequest,
+} from './session/session.ts';
 import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
@@ -199,12 +212,117 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     } catch (error) {
       return Promise.reject(error);
     }
-    const run = (): Promise<QueryResult<R>> => this.session.query<R>(request);
+    return this.traced(text, undefined, () => this.session.query<R>(request));
+  }
+
+  /**
+   * Calls the stored procedure `procedure` (`p`, `owner.p`, `db.owner.p`,
+   * `db..p`, as `exec` takes it) once the requests before it have
+   * finished, and resolves with every result set, row count and message,
+   * its `return` status and its output parameters. It is sent as an RPC
+   * (03 §3), so its parameters are never SQL, and their types reach the
+   * procedure as they are.
+   *
+   * `params` are an array for positional parameters, in the procedure's
+   * order (`undefined` sends NULL), or an object for named ones, by name:
+   * `{ id: 5 }` or `{ '@id': 5 }`, which the server matches
+   * case-sensitively on a case-sensitive server. Leave a parameter out, or
+   * set it `undefined`, for its default; `null` sends NULL. Values are
+   * inferred or typed as for {@link query}, and taken as they are at the
+   * call; the server converts them to the procedure's types, but not from
+   * varchar to a number (error 257): send a number as a number. A numeric
+   * or decimal type needs the procedure's precision and scale
+   * (`{ type: sql.Decimal(10, 2), value }`), or the call is `EPARAM`: ASE
+   * 16.0 misreads a named numeric parameter of another size, storing
+   * wrong values or dropping the connection.
+   *
+   * An output parameter is `sql.Output(type)`, or `sql.Output(type,
+   * value)` to pass a value in too (`{ type, value, output: true }`
+   * alike); its value comes back in `outputParams`, keyed as `params`
+   * gives it: by name, or by index for an array. Without a length, a char
+   * or binary output is as long as the server returns; with one, the
+   * server cuts it there. Only the parameters flagged as output come
+   * back, and flagging one the procedure doesn't declare `output` is an
+   * error (276). A text, unitext or image output is `EPARAM`: ASE returns
+   * a LOB locator for it, which the driver can't read yet.
+   *
+   * `options.recompile` compiles a new plan for this call; `rowMode` and
+   * `types` are as for {@link query}.
+   *
+   * When the server reports an error, rejects with a `ServerError` once
+   * the whole response is in, as {@link query} does, with what the call
+   * returned as `partial`: a missing procedure (2812) or parameter (201),
+   * or an error inside the procedure, its `procedure` and `line` saying
+   * where. A `raiserror` doesn't stop the procedure, so `partial` then has
+   * its return status and output parameters too.
+   *
+   * Otherwise rejects with an `AseError`: `EPARAM` when a value can't be
+   * sent as its type, or the name is too long for the server (over 255
+   * bytes needs DBRPC2, request capability 87); `ECHARSET` when the name
+   * or a char value can't be sent in the session charset (all before
+   * anything is sent); or `ECLOSED`, `ESOCKET`, `EPROTOCOL` as for
+   * {@link query}. A `TypeError` or `RangeError` for arguments that can't
+   * be right.
+   *
+   * Traced on the `sybase-ase-node:query` tracing channel as `exec
+   * <procedure>`, with `procedure` set.
+   */
+  callProcedure<R = unknown[]>(
+    procedure: string,
+    params: ProcedureParams | undefined,
+    options: ProcedureOptions & { readonly rowMode: 'array' },
+  ): Promise<ProcedureResult<R>>;
+  callProcedure<R = Row>(
+    procedure: string,
+    params?: ProcedureParams,
+    options?: ProcedureOptions,
+  ): Promise<ProcedureResult<R>>;
+  callProcedure<R>(
+    procedure: string,
+    params?: ProcedureParams,
+    options?: ProcedureOptions,
+  ): Promise<ProcedureResult<R>> {
+    let request: ProcedureRequest;
+    try {
+      if (typeof procedure !== 'string' || procedure === '') {
+        throw new TypeError('procedure must be the name of a procedure, a non-empty string');
+      }
+      const recompile = options?.recompile;
+      if (recompile !== undefined && typeof recompile !== 'boolean') {
+        throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
+      }
+      const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+      const types = resolveTypeMapping(options?.types, this.session.config.types);
+      request = {
+        procedure,
+        params: bindProcedureParams(params),
+        recompile,
+        rowMode,
+        types,
+      };
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.traced(`exec ${procedure}`, procedure, () =>
+      this.session.callProcedure<R>(request),
+    );
+  }
+
+  /**
+   * Runs `run` through the `sybase-ase-node:query` tracing channel when it
+   * has subscribers, with `sql` (and `procedure`, for a call) in the context.
+   */
+  private traced<T extends QueryResult<unknown>>(
+    sql: string,
+    procedure: string | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
     if (!queryChannel.hasSubscribers) return run();
     const { session } = this;
     const { host, port, user } = session.config;
     const context: QueryTraceContext = {
-      sql: text,
+      sql,
+      ...(procedure !== undefined && { procedure }),
       connection: this,
       host,
       port,
@@ -255,7 +373,7 @@ function paramInput({ name, key, value }: BoundParameter): ParamInput {
   if (isTypedParam(value) && value.output !== undefined && value.output !== false) {
     throw new AseError(
       'EPARAM',
-      `parameter ${label}: output parameters are for procedure calls; a query returns none (assign the value to a variable and select it)`,
+      `parameter ${label}: output parameters are for callProcedure(); a query returns none (assign the value to a variable and select it)`,
     );
   }
   return { name, value: snapshotParam(value), label };
