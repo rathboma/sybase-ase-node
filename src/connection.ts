@@ -2,21 +2,30 @@
 // the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
-import { type ConnectOptions, checkRowMode, resolveConfig } from './config.ts';
+import {
+  type ConnectOptions,
+  checkErrorMode,
+  checkHighWaterMark,
+  checkRowMode,
+  resolveConfig,
+} from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
+  Execution,
   ProcedureOptions,
   ProcedureResult,
   QueryResult,
   RequestOptions,
   Row,
 } from './result.ts';
+import { ExecutionStream } from './session/execution.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
 import {
   openSession,
   type ProcedureRequest,
+  type ResultOptions,
   type ServerInfo,
   type Session,
   type SqlRequest,
@@ -151,7 +160,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * is in, so the connection stays usable. Its `messages` holds every
    * message, and `partial` what the batch returned: the result sets before
    * the error, and after it when the batch went on (`raiserror` doesn't
-   * stop it, a missing table does).
+   * stop it, a missing table does). With `options.errors: 'report'` it
+   * resolves with that result instead, the errors among its `messages`.
    *
    * Otherwise rejects with an `AseError`: `EPARAM` when the values don't
    * match the placeholders or one can't be sent as its type, `ECHARSET`
@@ -160,6 +170,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * first: `ECLOSED`, `ESOCKET`, or `EPROTOCOL` for a response that isn't
    * valid TDS. A `TypeError` or `RangeError` for arguments that can't be
    * right.
+   *
+   * The same as `execute(sql, params, options).collect()` ({@link execute}).
    *
    * Traced on the `sybase-ase-node:query` diagnostics_channel tracing
    * channel ({@link QueryTraceContext}) while it has subscribers.
@@ -188,31 +200,106 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let text: string;
     let request: SqlRequest;
     try {
-      let values: Params | undefined = params;
-      if (typeof sql === 'string') {
-        text = sql;
-      } else if (isStatement(sql)) {
-        if (params !== undefined) {
-          throw new TypeError('a Statement carries its own parameters: leave params out');
-        }
-        text = sql.sql;
-        values = sql.params;
-      } else {
-        throw new TypeError('sql must be a string, or a Statement from the sql tag');
-      }
-      const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
-      const types = resolveTypeMapping(options?.types, this.session.config.types);
-      const bound = values === undefined ? undefined : bindParameters(text, values);
-      request = {
-        sql: bound?.sql ?? text,
-        params: bound?.params.map(paramInput),
-        rowMode,
-        types,
-      };
+      [text, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(text, undefined, () => this.session.query<R>(request));
+    return this.traced(text, undefined, () => this.session.execute<R>(request).collect());
+  }
+
+  /**
+   * Runs `sql` as {@link query} does, and streams its results: an
+   * {@link Execution}, whose events (a result set's `columns`, its `row`s
+   * and `done`, `message`s, `returnStatus`) arrive as the server sends
+   * them, so a result of any size can be read in bounded memory.
+   *
+   * ```ts
+   * for await (const event of conn.execute('select * from big', [], { highWaterMark: 500 })) {
+   *   if (event.kind === 'row') write(event.row);
+   * }
+   * ```
+   *
+   * Read it once: iterate it, iterate `rows()`, or `collect()` it (which
+   * is {@link query}). While more than `options.highWaterMark` events
+   * (default 1000) wait to be read, the driver stops reading from the
+   * server, which then waits too; so read it to its end or cancel it, or
+   * the connection stays held and the requests after it wait. Leaving the
+   * loop early (`break`, `return`, a throw) cancels the request: the
+   * driver reads the rest of the response and drops it, and the next
+   * request goes ahead after that (an attention that stops the server
+   * sooner comes with M6.2).
+   *
+   * Errors the server reports arrive as `message` events, and the loop
+   * throws the `ServerError` at the end, after every event; with
+   * `options.errors: 'report'` it ends normally. A value that can't be
+   * sent, a closed connection or a response that isn't TDS throw at the
+   * point the loop reaches, as they reject {@link query}: nothing is
+   * thrown by the call itself. Its request is queued at the call, as
+   * {@link query}'s is.
+   *
+   * Not traced on the query channel yet.
+   */
+  execute<R = unknown[]>(
+    sql: string,
+    params: Params | undefined,
+    options: RequestOptions & { readonly rowMode: 'array' },
+  ): Execution<R>;
+  execute<R = Row>(sql: string, params?: Params, options?: RequestOptions): Execution<R>;
+  execute<R = unknown[]>(
+    sql: Statement,
+    params: undefined,
+    options: RequestOptions & { readonly rowMode: 'array' },
+  ): Execution<R>;
+  execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
+  execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
+    let request: SqlRequest;
+    try {
+      [, request] = this.sqlRequest(sql, params, options);
+    } catch (error) {
+      return ExecutionStream.failed<R>(error);
+    }
+    return this.session.execute<R>(request);
+  }
+
+  /**
+   * The request for `sql` and its values: the text as given, and the
+   * request with placeholders rewritten. Throws what `query()` and
+   * `execute()` fail with before anything is sent.
+   */
+  private sqlRequest(
+    sql: string | Statement,
+    params: Params | undefined,
+    options: RequestOptions | undefined,
+  ): [string, SqlRequest] {
+    let text: string;
+    let values: Params | undefined = params;
+    if (typeof sql === 'string') {
+      text = sql;
+    } else if (isStatement(sql)) {
+      if (params !== undefined) {
+        throw new TypeError('a Statement carries its own parameters: leave params out');
+      }
+      text = sql.sql;
+      values = sql.params;
+    } else {
+      throw new TypeError('sql must be a string, or a Statement from the sql tag');
+    }
+    const resultOptions = this.resultOptions(options);
+    const bound = values === undefined ? undefined : bindParameters(text, values);
+    return [
+      text,
+      { sql: bound?.sql ?? text, params: bound?.params.map(paramInput), ...resultOptions },
+    ];
+  }
+
+  /** What `options` says about the results, checked, the connection's `types` filled in. */
+  private resultOptions(options: RequestOptions | undefined): ResultOptions {
+    const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+    const types = resolveTypeMapping(options?.types, this.session.config.types);
+    const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
+    const highWaterMark =
+      options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
+    return { rowMode, types, errors, highWaterMark };
   }
 
   /**
@@ -254,7 +341,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * returned as `partial`: a missing procedure (2812) or parameter (201),
    * or an error inside the procedure, its `procedure` and `line` saying
    * where. A `raiserror` doesn't stop the procedure, so `partial` then has
-   * its return status and output parameters too.
+   * its return status and output parameters too. With `options.errors:
+   * 'report'` it resolves with that result instead.
    *
    * Otherwise rejects with an `AseError`: `EPARAM` when a value can't be
    * sent as its type, or the name is too long for the server (over 255
@@ -291,14 +379,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       if (recompile !== undefined && typeof recompile !== 'boolean') {
         throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
       }
-      const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
-      const types = resolveTypeMapping(options?.types, this.session.config.types);
       request = {
         procedure,
         params: bindProcedureParams(params),
         recompile,
-        rowMode,
-        types,
+        ...this.resultOptions(options),
       };
     } catch (error) {
       return Promise.reject(error);

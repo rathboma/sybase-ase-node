@@ -274,14 +274,29 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   with code `ELOGIN`.
   Then run the post-login setup batch (`set textsize 2147483647`, plus
   configurable `set` options).
-- **Response assembly** per request: a result set starts at
-  `ROWFMT`/`ROWFMT2`. Rows accumulate (or stream). `DONE`/`DONEINPROC` close a
-  result and carry row counts. `RETURNSTATUS` and the output parameters after
+- **Response assembly** per request: a `ResponseReader`
+  (`src/session/response.ts`) turns the tokens into result events as the
+  packets arrive and hands them to a sink. A result set starts at
+  `ROWFMT`/`ROWFMT2`. `DONE`/`DONEINPROC` close a result and carry row
+  counts. `RETURNSTATUS` and the output parameters after
   it (`PARAMFMT2` + `PARAMS`, or `RETURNVALUE` tokens without WIDETABLE)
   attach to the request; the `PARAMFMT`/`PARAMS` after an EED with extra
   data are the message's, up to the next DONE. A procedure call keys the
   outputs as its parameters were given (`src/session/procedure.ts`). `EED` messages become errors or info by severity. The request
   completes at a `DONE` without `DONE_MORE` *and* EOM.
+- **Streaming** (`src/session/execution.ts`, M6.1): every user request is
+  an `Execution`. Its events wait in a queue for the application; past
+  `highWaterMark` waiting events the execution asks the session to pause
+  the transport, and to resume once half have been taken, so the server
+  waits on TCP's window while the application catches up. `collect()`
+  switches the sink to a `ResultCollector` that builds the `QueryResult`
+  as the tokens arrive (no event objects, no pausing): `query()` and
+  `callProcedure()` are `collect()`ed executions, so there is one response
+  path. Only the request in flight may pause, and the end of its response
+  always resumes, so a paused execution can't stall the next request.
+  Server errors are kept as the response is read and decided at EOM: the
+  iterator throws after the last event, `collect()` rejects with the
+  `QueryResult` as `partial` (or both resolve, with `errors: 'report'`).
 - **Attention**: after sending ATTN, everything up to and including the
   `DONE` with `DONE_ATTN` is discarded. A cancel racing with natural
   completion is handled (no ATTN is sent if the response already finished; if
@@ -302,8 +317,12 @@ directly when `encrypt: true`. Each message goes out in one corked write;
 incoming bytes go through `PacketReader`; the end of the stream is reported
 once, with its reason (`ESOCKET`, `EPROTOCOL`, or none for a plain close).
 The connect timeout covers the socket, the login and the setup batch (D23).
-Still to come: keepalive, and `pause()`/`resume()` for row-stream
-backpressure (M6).
+`pause()`/`resume()` stop and restart reading for row-stream backpressure:
+a pause takes effect between packets (the packet being handled is
+finished, so up to one packet's rows arrive past the mark), the packets
+already received wait in the `PacketReader`, and so does the news of the
+stream's end, so it is reported after them; a socket error is reported at
+once. Still to come: keepalive.
 
 ## Public API
 

@@ -1093,6 +1093,11 @@ delivered everything after 3 s in one packet; a large `syscolumns` cross join st
 full 2048-byte packets in ~1.1 s, the first ones within milliseconds). So: emit rows to the application as soon as each packet is decoded, apply
 back-pressure by pausing socket reads, and do not expect real-time `print` output.
 
+Pausing socket reads is enough: the server simply waits on TCP's window and carries on when
+reading resumes, with no timeout seen (LIVE, M6.1, 16.0: 1M rows from a `spt_values` cross join
+to a reader sleeping 1 ms every 5 000 rows; RSS grew 14 MB with reads paused past 1 000 waiting
+rows, 193 MB without pausing).
+
 ---
 
 ## 12. Discrepancies between implementations, and open questions
