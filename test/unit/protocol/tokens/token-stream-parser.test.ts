@@ -282,6 +282,30 @@ describe('TokenStreamParser errors', () => {
     expect(() => p.endMessage()).toThrow(first);
   });
 
+  it('reset() gives up on the message: the failure and what was buffered are gone', () => {
+    const skipped: SkippedToken[] = [];
+    const p = parser('le', skipped);
+    // A token, then bytes that are none.
+    p.push(Buffer.concat([done('le', 0, 0, 1), Buffer.from([0x40, 1, 2, 3])]));
+    expect(p.next()).toEqual({ type: 'done', status: 0, tran: 0, count: 1 });
+    expectAseError(() => p.next(), 'EPROTOCOL', /^0x40 at byte 9 is not a TDS token$/);
+    p.reset();
+    // The next message parses from its first byte, offsets counted from there.
+    p.push(Buffer.concat([token('le', TokenCode.TABNAME), row('le', 'a')]));
+    expect(p.next()).toEqual({ type: 'row', values: ['a'] });
+    expect(p.next()).toBeUndefined();
+    p.endMessage();
+    expect(skipped.map((t) => t.offset)).toEqual([0]);
+
+    // Also the start of a token that was waiting for its end.
+    p.push(row('le', 'abc').subarray(0, 3));
+    expect(p.next()).toBeUndefined();
+    p.reset();
+    p.push(done('le', 1, 0, 2));
+    expect(p.next()).toEqual({ type: 'done', status: 1, tran: 0, count: 2 });
+    p.endMessage();
+  });
+
   it('rejects a message that ends inside a token', () => {
     const cut = (bytes: Buffer, end: number): Buffer => bytes.subarray(0, end);
     const cases: [Buffer, RegExp][] = [

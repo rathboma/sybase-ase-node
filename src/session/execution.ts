@@ -20,6 +20,7 @@ import type {
   RowEvent,
   RowMode,
 } from '../result.ts';
+import { abortError, onAbort } from './abort.ts';
 import { type OutputParam, ResponseReader, ResultCollector } from './response.ts';
 
 /** `highWaterMark` unless a request says otherwise. */
@@ -98,6 +99,8 @@ export class ExecutionStream<R> implements Execution<R> {
   private cancelled: AseError | undefined;
   /** {@link abort}'s promise, once called: the connection is done with the request. */
   private stopping: Promise<void> | undefined;
+  /** Stops watching the request's signal: set while there is something left to read. */
+  private unwatch: (() => void) | undefined;
   /** The iterator has ended (done, thrown or returned): it has nothing more to give. */
   private finished = false;
 
@@ -148,6 +151,18 @@ export class ExecutionStream<R> implements Execution<R> {
 
   // The session's side.
 
+  /**
+   * Cancels the execution when `signal` aborts, at once if it already
+   * has: for as long as the reader has something left to get, which can
+   * be after the whole response is in.
+   */
+  watch(signal: AbortSignal): void {
+    if (this.state === 'failed' || this.finished) return;
+    const unwatch = onAbort(signal, () => void this.abort(abortError(signal)));
+    // Unless that was the end of it already.
+    if (this.stopping === undefined) this.unwatch = unwatch;
+  }
+
   /** A token of the response. Ignored once cancelled. */
   push(token: Token): void {
     if (this.state === 'running' && this.cancelled === undefined) this.reader.push(token);
@@ -174,6 +189,7 @@ export class ExecutionStream<R> implements Execution<R> {
     if (this.state !== 'running') return;
     this.state = 'failed';
     this.failure = error;
+    this.release();
     this.collecting?.reject(error);
     this.wake();
   }
@@ -245,6 +261,7 @@ export class ExecutionStream<R> implements Execution<R> {
    */
   abort(reason: AseError): Promise<void> {
     if (this.stopping !== undefined) return this.stopping;
+    this.release();
     if (this.state !== 'running') {
       // The connection is done with the request already. What waits is
       // dropped and the reading ends with `reason`, unless the reader has
@@ -330,6 +347,7 @@ export class ExecutionStream<R> implements Execution<R> {
       return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
     }
     this.finished = true;
+    this.release();
     const error = this.endError();
     return error === undefined ? Promise.resolve(DONE) : Promise.reject(error);
   }
@@ -338,6 +356,7 @@ export class ExecutionStream<R> implements Execution<R> {
   private stop(): Promise<IteratorResult<unknown>> {
     if (!this.finished) {
       this.finished = true;
+      this.release();
       const waiters = this.waiters;
       this.waiters = [];
       for (const waiter of waiters) waiter.resolve(DONE);
@@ -395,6 +414,7 @@ export class ExecutionStream<R> implements Execution<R> {
     const [first, ...rest] = this.waiters;
     this.waiters = [];
     this.finished = true;
+    this.release();
     const error = this.endError();
     if (error === undefined) first?.resolve(DONE);
     else first?.reject(error);
@@ -407,7 +427,14 @@ export class ExecutionStream<R> implements Execution<R> {
     return this.options.errors === 'throw' ? this.reader.error() : undefined;
   }
 
+  /** The reading is over, or has been cancelled: the signal has nothing left to stop. */
+  private release(): void {
+    this.unwatch?.();
+    this.unwatch = undefined;
+  }
+
   private settleCollect(): void {
+    this.release();
     const collecting = this.collecting as PromiseWithResolvers<QueryResult<R>>;
     try {
       const collector = this.collector as ResultCollector;

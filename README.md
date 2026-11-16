@@ -95,8 +95,10 @@ await conn.ping();                                 // is the server still there?
 There is no request timeout by default: a report may run as long as it
 needs. `timeoutMs` counts from when the request is sent, not while it
 waits behind others; `AbortSignal.timeout(ms)` bounds the whole wait. A
-cancel doesn't undo what the batch had already done, so check
-`conn.inTransaction` after one. If the server doesn't acknowledge a cancel
+cancel doesn't undo the statements that had finished, but stopping one
+that changes data can make ASE roll back the whole transaction (the
+error's message then says so), so check `conn.inTransaction` after a
+cancel. If the server doesn't acknowledge a cancel
 within `cancelTimeoutMs` (5 s), the connection is closed and the request
 fails with `ECANCEL_TIMEOUT`. TCP keepalive is on (`keepAlive`), so a
 connection whose server has silently gone closes instead of hanging.

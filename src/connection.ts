@@ -176,11 +176,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * `options.timeoutMs` (or the connection's `requestTimeoutMs`) when it
    * takes longer, counted from when it is sent: the server is told to
    * stop, and the request rejects with `ECANCEL` or `ETIMEOUT` once it has
-   * acknowledged, the connection ready for the next request. What the
-   * batch had done by then stays done, so check `inTransaction`. A
+   * acknowledged, the connection ready for the next request. The
+   * statements of the batch that had finished stay done, but
+   * stopping a statement that changes data can cost the whole transaction
+   * that was open: ASE then rolls it back, and the error's message says
+   * so. Check `inTransaction` after a cancel. A
    * request still queued is never sent, and rejects at once. If the
    * server doesn't acknowledge within `cancelTimeoutMs`, the connection is
-   * closed and the request rejects with `ECANCEL_TIMEOUT`.
+   * closed and the request rejects with `ECANCEL_TIMEOUT`: rarely, ASE
+   * acknowledges a `waitfor` cancelled as it starts only when it ends.
    *
    * Otherwise rejects with an `AseError`: `EPARAM` when the values don't
    * match the placeholders or one can't be sent as its type, `ECHARSET`
@@ -443,9 +447,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   /**
    * Cancels the request in flight, if there is one: a `query()`,
    * `callProcedure()` or `ping()` then rejects with `ECANCEL`, and an
-   * `execute()` being read throws it. The server stops what it was doing;
-   * what the request had done by then stays done. Requests still waiting
-   * for their turn are left alone, and go ahead.
+   * `execute()` being read throws it. The server stops what it was doing,
+   * as for a `signal` ({@link query}). It is whatever is in flight when
+   * called: a call that comes late cancels the next request. Requests
+   * still waiting for their turn are left alone, and go ahead.
    *
    * Resolves once the connection is done with the request, at once when
    * none is in flight; never rejects. If the server doesn't acknowledge
@@ -465,7 +470,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * as `options` bound it: `ECANCEL` when `signal` aborts, `ETIMEOUT`
    * after `timeoutMs` (default: the connection's `requestTimeoutMs`). On
    * a link that may have died silently, give it a timeout: an unanswered
-   * ping otherwise waits for TCP to give up.
+   * ping otherwise waits for TCP to give up. Even so, on a dead link the
+   * cancel that follows the timeout gets no acknowledgement either, so the
+   * ping rejects with `ECANCEL_TIMEOUT` after `timeoutMs` plus
+   * `cancelTimeoutMs`, and the connection is closed.
    */
   ping(options?: PingOptions): Promise<void> {
     try {

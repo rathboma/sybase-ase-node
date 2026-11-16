@@ -30,8 +30,16 @@ import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
-import { type DoneToken, hasMore, inTransaction, isAttentionAck } from '../protocol/tokens/done.ts';
+import {
+  DoneStatus,
+  type DoneToken,
+  hasMore,
+  inTransaction,
+  isAttentionAck,
+  TranState,
+} from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
+import { TokenCode } from '../protocol/tokens/index.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
 import type { RowToken } from '../protocol/tokens/row.ts';
@@ -42,7 +50,6 @@ import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import { type EncodedParam, encodeParams, type ParamInput } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
-import { abortError, onAbort } from './abort.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
@@ -269,10 +276,14 @@ interface PendingResponse {
   readonly onToken: (token: Token) => void;
   /** The last token so far, which must end the response (03 §5.6). */
   last: Token | undefined;
+  /** The last bytes of the message being read, as many as a DONE token has: where a cancel's acknowledgement is. */
+  tail: Buffer;
   readonly resolve: () => void;
   readonly reject: (error: AseError) => void;
   /** The streamed request it is, if any: only it may pause reading, and be cancelled. */
   readonly turn: Turn | undefined;
+  /** A transaction was open when the request was sent. */
+  readonly inTransaction: boolean;
   /** The cancel under way, once an attention has been sent for it. */
   attention: Attention | undefined;
 }
@@ -302,6 +313,13 @@ interface Attention {
   readonly timer: NodeJS.Timeout | undefined;
   /** The acknowledgement is in: a DONE with ATTN, or a packet with ATTNACK. */
   acked: boolean;
+  /** The DONE that acknowledged, which says what became of the transaction (03 §8.3). */
+  ack: DoneToken | undefined;
+  /**
+   * Why the message being read can't be parsed, once it can't: the rest
+   * of it is only looked at for the acknowledgement at its end (03 §8.1).
+   */
+  unreadable: unknown;
   /** The probes sent since, by their numbers: each one's answer names it. */
   readonly probes: number[];
   /** The probe the message being read answers, if it answers one. */
@@ -692,6 +710,8 @@ export class Session {
       this.current = turn;
       try {
         await this.perform(encode, sql, async (payload) => {
+          // Cancelled since its turn began, by the debug hook on hearing of it: not sent after all.
+          if (turn.cancelled !== undefined) throw turn.cancelled;
           const onToken = (token: Token): void => execution.push(token);
           const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
           const timer = timeoutMs > 0 ? setTimeout(timedOut, timeoutMs) : undefined;
@@ -708,12 +728,10 @@ export class Session {
     })
       .then(
         () => {
-          unwatch();
           turn.over.resolve();
           execution.end();
         },
         (error: unknown) => {
-          unwatch();
           turn.over.resolve();
           execution.fail(error);
         },
@@ -722,8 +740,7 @@ export class Session {
       // nothing it throws may become an unhandled rejection.
       .catch((error: unknown) => execution.fail(error));
     // Last: a signal that has already aborted cancels at once.
-    const unwatch =
-      signal === undefined ? noop : onAbort(signal, () => void execution.abort(abortError(signal)));
+    if (signal !== undefined) execution.watch(signal);
     return execution;
   }
 
@@ -741,6 +758,7 @@ export class Session {
   private interrupt(turn: Turn, reason: AseError): void {
     const pending = this.pending;
     if (pending === undefined || pending.turn !== turn || pending.attention !== undefined) return;
+    if (this.transport.closed) return;
     const { cancelTimeoutMs } = this.config;
     const giveUp = (): void => {
       const late = `the server did not acknowledge the cancel within ${cancelTimeoutMs} ms, so the connection was closed`;
@@ -750,6 +768,8 @@ export class Session {
       reason,
       timer: cancelTimeoutMs > 0 ? setTimeout(giveUp, cancelTimeoutMs) : undefined,
       acked: false,
+      ack: undefined,
+      unreadable: undefined,
       probes: [],
       answer: undefined,
       remaining: undefined,
@@ -988,7 +1008,16 @@ export class Session {
       return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
     }
     return new Promise((resolve, reject) => {
-      this.pending = { onToken, last: undefined, resolve, reject, turn, attention: undefined };
+      this.pending = {
+        onToken,
+        last: undefined,
+        tail: NO_BYTES,
+        resolve,
+        reject,
+        turn,
+        inTransaction: this.transactionOpen,
+        attention: undefined,
+      };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
       this.parser.context.types = types;
@@ -1012,40 +1041,45 @@ export class Session {
       );
     }
     const { parser } = this;
-    const { debug } = this.config;
+    pending.tail = messageTail(pending.tail, packet.payload);
     if (pending.attention !== undefined && (packet.status & PacketStatus.ATTNACK) !== 0) {
       // The spec's acknowledgement, which ASE never sends (01 §10).
       pending.attention.acked = true;
     }
-    parser.push(packet.payload);
-    for (let token = parser.next(); token !== undefined; token = parser.next()) {
-      if (debug !== undefined) emitDebug(debug, { kind: 'token', token });
-      // Also in a response being dropped: what the request did stays done.
-      if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
-      pending.last = token;
-      // Read anew for each token: the debug hook may have cancelled the request.
-      const attention = pending.attention;
-      if (attention === undefined) {
-        if (isDone(token) && isAttentionAck(token)) {
-          // Reading it as the response would put every later request one answer out of step.
-          throw new AseError(
-            'EPROTOCOL',
-            'the server acknowledged a cancel (a DONE with ATTN) that no request had sent',
-          );
-        }
-        pending.onToken(token);
-      } else if (isDone(token)) {
-        if (isAttentionAck(token)) attention.acked = true;
-      } else {
-        const probe = probeAnswered(token);
-        if (probe !== undefined) attention.answer = probe;
+    if (pending.attention?.unreadable === undefined) {
+      try {
+        parser.push(packet.payload);
+        this.readTokens(pending);
+        if (packet.eom) parser.endMessage();
+      } catch (error) {
+        // A response being dropped may not parse to its end: ASE cuts a
+        // text value it was converting short, and what follows it in the
+        // message is out of place (03 §8.1). Anything else must parse.
+        const attention = pending.attention;
+        if (attention === undefined || attention.probes.length > 0) throw error;
+        attention.unreadable = error;
       }
     }
     if (!packet.eom) return;
 
-    parser.endMessage();
-    const last = pending.last;
     const attention = pending.attention;
+    if (attention !== undefined && attention.probes.length === 0) {
+      // The acknowledgement ends its message, readable or not.
+      const ack = attentionAck(pending.tail, this.config.byteOrder);
+      if (ack !== undefined) {
+        attention.acked = true;
+        attention.ack = ack;
+        if (attention.unreadable !== undefined) pending.last = ack;
+      } else if (attention.unreadable !== undefined) {
+        throw attention.unreadable;
+      }
+      if (attention.unreadable !== undefined) {
+        attention.unreadable = undefined;
+        parser.reset();
+      }
+    }
+    pending.tail = NO_BYTES;
+    const last = pending.last;
     if (attention !== undefined) {
       if (!this.cancelStep(attention)) return;
     } else if (!(last !== undefined && isFinalDone(last))) {
@@ -1067,7 +1101,45 @@ export class Session {
     }
     clearTimeout(attention.timer);
     if (this.currentState === 'cancelling') this.setState('busy');
-    pending.reject(attention.reason);
+    // Stopping a statement that was changing data can cost the whole
+    // transaction, and the server says so nowhere but in the DONE (03 §8.3).
+    const rolledBack =
+      pending.inTransaction &&
+      !this.transactionOpen &&
+      attention.ack?.tranState === TranState.ABORTED;
+    pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
+  }
+
+  /** Takes the tokens that are complete so far: to the request, or dropped once it is being cancelled. */
+  private readTokens(pending: PendingResponse): void {
+    const { parser } = this;
+    const { debug } = this.config;
+    for (let token = parser.next(); token !== undefined; token = parser.next()) {
+      if (debug !== undefined) emitDebug(debug, { kind: 'token', token });
+      // Also in a response being dropped: what the request did stays done.
+      if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
+      pending.last = token;
+      // Read anew for each token: the debug hook may have cancelled the request.
+      const attention = pending.attention;
+      if (attention === undefined) {
+        if (isDone(token) && isAttentionAck(token)) {
+          // Reading it as the response would put every later request one answer out of step.
+          throw new AseError(
+            'EPROTOCOL',
+            'the server acknowledged a cancel (a DONE with ATTN) that no request had sent',
+          );
+        }
+        pending.onToken(token);
+      } else if (isDone(token)) {
+        if (isAttentionAck(token)) {
+          attention.acked = true;
+          attention.ack = token;
+        }
+      } else {
+        const probe = probeAnswered(token);
+        if (probe !== undefined) attention.answer = probe;
+      }
+    }
   }
 
   /**
@@ -1199,14 +1271,62 @@ export class Session {
 
   private finish(error: AseError | undefined): void {
     if (this.currentState === 'closed') return;
-    this.setState('closed');
+    // First: nothing is in flight any more, whoever hears of the close.
     const pending = this.pending;
     this.pending = undefined;
     clearTimeout(pending?.attention?.timer);
+    this.setState('closed');
     pending?.reject(error ?? new AseError('ECLOSED', 'the connection was closed'));
     this.closed.resolve();
     this.onClose?.(error);
   }
+}
+
+/**
+ * `reason`, saying also that the cancel cost the open transaction: the
+ * same code and cause, for a caller who would otherwise carry on as if
+ * the transaction's earlier work were still there.
+ */
+function withRollback(reason: AseError): AseError {
+  const message = `${reason.message}; the transaction that was open has been rolled back`;
+  return new AseError(reason.code, message, { cause: reason.cause });
+}
+
+const NO_BYTES: Buffer = Buffer.alloc(0);
+
+/** A DONE token's length, its token byte included (03 §5.5). */
+const DONE_LENGTH = 9;
+
+/** The last bytes of a message, up to a DONE token's worth, after `payload` is added to it. */
+function messageTail(tail: Buffer, payload: Buffer): Buffer {
+  if (payload.length >= DONE_LENGTH) return payload.subarray(payload.length - DONE_LENGTH);
+  return Buffer.concat([tail, payload]).subarray(-DONE_LENGTH);
+}
+
+/**
+ * The DONE, DONEPROC or DONEINPROC with ATTN that a message's last bytes
+ * are, if they are one: a cancel's acknowledgement, which ASE puts at the
+ * very end of the message even when what comes before can't be parsed
+ * (03 §8.1).
+ */
+function attentionAck(tail: Buffer, byteOrder: ByteOrder): DoneToken | undefined {
+  if (tail.length !== DONE_LENGTH) return undefined;
+  const code = tail[0];
+  const type =
+    code === TokenCode.DONE
+      ? 'DONE'
+      : code === TokenCode.DONEPROC
+        ? 'DONEPROC'
+        : code === TokenCode.DONEINPROC
+          ? 'DONEINPROC'
+          : undefined;
+  if (type === undefined) return undefined;
+  const le = byteOrder === 'le';
+  const status = le ? tail.readUInt16LE(1) : tail.readUInt16BE(1);
+  if ((status & DoneStatus.ATTN) === 0) return undefined;
+  const tranState = le ? tail.readUInt16LE(3) : tail.readUInt16BE(3);
+  const count = le ? tail.readInt32LE(5) : tail.readInt32BE(5);
+  return { type, status, tranState, count };
 }
 
 /** The number of the probe `token` answers: error 137 for a probe's variable. */

@@ -112,8 +112,9 @@ export interface ConnectOptions {
    * TCP keepalive: probes on an idle connection, so that one whose peer
    * has gone (a firewall dropped it, the server host died) closes with
    * `ESOCKET` rather than hanging the next request. `true` (the default)
-   * starts probing after 30 s idle, `{ initialDelayMs }` after that long,
-   * `false` never. Not applied to a stream the `socket` hook opens.
+   * starts probing after 30 s idle, `{ initialDelayMs }` after that long
+   * (1000 or more: the system counts whole seconds), `false` never. Not
+   * applied to a stream the `socket` hook opens.
    */
   readonly keepAlive?: boolean | { readonly initialDelayMs: number } | undefined;
   /**
@@ -318,7 +319,8 @@ function keepAliveDelay(
     throw new TypeError('keepAlive must be a boolean or { initialDelayMs }');
   }
   const { initialDelayMs } = keepAlive;
-  checkInteger('keepAlive.initialDelayMs', initialDelayMs, 1, MAX_TIMEOUT_MS);
+  // The system counts it in seconds: under one it would mean its own default, hours.
+  checkInteger('keepAlive.initialDelayMs', initialDelayMs, 1000, MAX_TIMEOUT_MS);
   return initialDelayMs;
 }
 

@@ -226,6 +226,30 @@ describe('Transport attention()', () => {
     expect(bytes.subarray(request.length).toString('hex')).toBe('0605000800000000');
   });
 
+  it('a hook that asks for it on hearing a packet gets it after the whole message all the same', async () => {
+    const chunks: Buffer[] = [];
+    const stream = new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        callback();
+      },
+    });
+    let heard = 0;
+    const transport: Transport = new Transport(stream, { packet() {}, closed() {} }, (event) => {
+      if (event.kind === 'packet' && heard++ === 0) transport.attention();
+    });
+    const payload = Buffer.alloc(504 * 3, 1);
+    transport.send(PacketType.NORMAL, payload);
+    await tick();
+    const request = Buffer.concat(new PacketWriter(512).encode(PacketType.NORMAL, payload));
+    const bytes = Buffer.concat(chunks);
+    expect(bytes.subarray(0, request.length)).toEqual(request);
+    expect(bytes.subarray(request.length).toString('hex')).toBe('0605000800000000');
+    // The hook heard the request's three packets, and the attention as it went.
+    expect(heard).toBe(4);
+  });
+
   it('throws ECLOSED once the transport is closed', () => {
     const { transport } = written();
     transport.destroy();

@@ -224,6 +224,23 @@ export class TokenStreamParser<T extends { readonly type: string }> {
     this.offset = 0;
   }
 
+  /**
+   * Gives up on the current message: drops what is buffered of it and
+   * any failure, so the next message parses from its first byte. For a
+   * message that can't be read but whose end is known some other way: a
+   * cancelled response (03 §8.1). The format state is kept; the next
+   * response brings its own.
+   */
+  reset(): void {
+    for (const reader of [this.reader, this.body]) {
+      reader.commit();
+      reader.skip(reader.available());
+      reader.compact();
+    }
+    this.offset = 0;
+    this.failure = undefined;
+  }
+
   /** The body's length, read from the prefix if there is one, or `undefined` until the whole body is buffered. */
   private bodyLength(length: Exclude<TokenLength, { kind: 'none' }>): number | undefined {
     const reader = this.reader;

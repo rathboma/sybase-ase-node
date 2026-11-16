@@ -3,6 +3,7 @@
 // thresholds, the end of the stream, errors, cancel (M6.2: the reading
 // ends once the session is done with the request) and the single reader.
 
+import { getEventListeners } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
@@ -538,6 +539,78 @@ describe('ExecutionStream cancel', () => {
     control.cancelled.resolve();
     execution.end();
     expect(await rejection(execution.collect())).toMatchObject({ code: 'ECANCEL' });
+  });
+});
+
+describe('ExecutionStream watch(signal)', () => {
+  it('aborting cancels with ECANCEL, the reason as its cause; an aborted signal at once', async () => {
+    const { execution, control } = execution_();
+    const controller = new AbortController();
+    execution.watch(controller.signal);
+    const collected = execution.collect();
+    expect(control.calls).toEqual([]);
+    const reason = new Error('stop');
+    controller.abort(reason);
+    expect(control.calls).toEqual(['cancel']);
+    expect(control.reason).toMatchObject({ code: 'ECANCEL', cause: reason });
+    control.cancelled.resolve();
+    execution.end();
+    expect(await rejection(collected)).toBe(control.reason);
+
+    const late = execution_({ queued: true });
+    late.execution.watch(AbortSignal.abort());
+    expect(await rejection(late.execution.collect())).toMatchObject({ code: 'ECANCEL' });
+  });
+
+  it('still counts after the whole response is in, while events wait to be read', async () => {
+    const { execution, control, push } = execution_();
+    const controller = new AbortController();
+    execution.watch(controller.signal);
+    push(...select(3, 0));
+    execution.end();
+    const iterator = execution.rows();
+    expect(await iterator.next()).toEqual({ done: false, value: { a: 1 } });
+    controller.abort();
+    expect(await rejection(iterator.next())).toMatchObject({ code: 'ECANCEL' });
+    // The session was done with the request: nothing to ask of it.
+    expect(control.calls).toEqual([]);
+  });
+
+  it('stops watching once the reading is over, however it ended', async () => {
+    const watching = (signal: AbortSignal): number => getEventListeners(signal, 'abort').length;
+    // Each on a signal of its own: the one listener stays, so count the cancels instead.
+    const read = execution_();
+    const first = new AbortController();
+    read.execution.watch(first.signal);
+    read.push(...select(1, 0));
+    read.execution.end();
+    expect(await all(read.execution.rows())).toEqual([{ a: 1 }]);
+
+    const collected = execution_();
+    const second = new AbortController();
+    collected.execution.watch(second.signal);
+    collected.push(...select(1, 0));
+    const result = collected.execution.collect();
+    collected.execution.end();
+    await result;
+
+    const failed = execution_();
+    const third = new AbortController();
+    failed.execution.watch(third.signal);
+    failed.execution.fail(new AseError('ESOCKET', 'reset'));
+
+    const left = execution_();
+    const fourth = new AbortController();
+    left.execution.watch(fourth.signal);
+    left.push(...select(2));
+    for await (const _ of left.execution.rows()) break;
+    left.control.calls.length = 0;
+
+    for (const controller of [first, second, third, fourth]) {
+      expect(watching(controller.signal)).toBe(1);
+      controller.abort();
+    }
+    for (const { control } of [read, collected, failed, left]) expect(control.calls).toEqual([]);
   });
 });
 

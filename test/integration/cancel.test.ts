@@ -169,7 +169,7 @@ describeIntegration('cancel, live', () => {
     expect((await bounded.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
   });
 
-  it('what the request did before the cancel stays done, an open transaction included', async () => {
+  it('statements that had finished stay done, and a transaction left open by a waitfor stays open', async () => {
     const conn = await connection();
     await conn.query('create table #cancel (i int)');
     const queried = outcome(
@@ -184,6 +184,64 @@ describeIntegration('cancel, live', () => {
     await conn.query('rollback');
     expect(conn.inTransaction).toBe(false);
     expect((await conn.query('select count(*) as n from #cancel')).rows).toEqual([{ n: 0 }]);
+  });
+
+  it('stopping DML inside a transaction rolls it back, and the error says so (03 §8.1)', async () => {
+    const conn = await connection();
+    await conn.query('create table #kept (i int) create table #work (i int)');
+    await conn.query(
+      "insert #work select number from master..spt_values where type = 'P' and number < 200",
+    );
+    // An update that takes seconds: for each row, a cross join that finds nothing.
+    const slow =
+      'update #work set i = i + 1 where not exists (select 1 from master..spt_values a, ' +
+      "master..spt_values b where a.type = 'P' and b.type = 'P' and a.number + b.number = -1 " +
+      'and a.number = #work.i)';
+    await conn.query('begin tran insert #kept values (1)');
+    const error = await conn.query(slow, undefined, { timeoutMs: 150 }).catch((e: unknown) => e);
+    // As ASE did every time on both servers; a statement-only undo would leave it open.
+    expect(error).toMatchObject({
+      code: 'ETIMEOUT',
+      message:
+        'the request took over 150 ms and was cancelled; the transaction that was open has been rolled back',
+    });
+    expect(conn.inTransaction).toBe(false);
+    const { rows } = await conn.query(
+      'select @@trancount as tc, (select count(*) from #kept) as kept, (select count(*) from #work where i >= 200) as moved',
+    );
+    expect(rows).toEqual([{ tc: 0, kept: 0, moved: 0 }]);
+    await expectInStep(conn);
+  });
+
+  it('cancelling a result of converted text values keeps the connection (03 §8.1)', async () => {
+    // A client charset other than the server's makes the server convert
+    // text: utf8 against 16.0's iso_1, iso_1 against 15.7's utf8. Cut short
+    // in a converted value, the response no longer parses.
+    const setup = await connection();
+    const table = 'cancel_text_t';
+    await setup.query(`if object_id('${table}') is not null drop table ${table}`);
+    await setup.query(
+      `create table ${table} (id int, t text null, v varchar(30) null, t2 text null)`,
+    );
+    const big = 'abcdefghij'.repeat(3000);
+    for (let i = 0; i < 20; i++) {
+      await setup.query(`insert ${table} values (?, ?, ?, ?)`, [i, big, `row ${i}`, big]);
+    }
+    try {
+      for (const charset of ['utf8', 'iso_1']) {
+        const conn = await connection({ charset });
+        for (let i = 0; i < 12; i++) {
+          let seen = 0;
+          const sql = `select a.id, a.t, a.v, a.t2 from ${table} a, ${table} b`;
+          for await (const _ of conn.execute(sql, undefined, { highWaterMark: 5 }).rows()) {
+            if (++seen === 1 + i) break;
+          }
+          await expectInStep(conn, i);
+        }
+      }
+    } finally {
+      await setup.query(`drop table ${table}`);
+    }
   });
 
   it('a cancel racing the end of the request: either outcome, and the connection in step', async () => {

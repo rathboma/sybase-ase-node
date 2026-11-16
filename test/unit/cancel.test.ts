@@ -295,6 +295,244 @@ describe('cancelling a request in flight', () => {
   });
 });
 
+describe('a cancelled response that does not parse to its end (03 §8.1)', () => {
+  // What ASE sends when the attention lands in a text value it was
+  // converting: rows, then bytes that are no tokens, and the DONE(ATTN) as
+  // the very last bytes of the message all the same.
+  const rows = [rowFmt2Bytes('le', A), rowBytes('le', A, [1])];
+
+  it.each([
+    ['bytes that are no token', Buffer.alloc(40)],
+    // 0x61 is ROWFMT2: a 4-byte length of 2 GB, which never arrives.
+    [
+      'a token that never ends, over several packets',
+      Buffer.concat([Buffer.from('61ffffff7f', 'hex'), Buffer.alloc(5000, 'abcdefghij')]),
+    ],
+    // A DONE with ATTN in the middle of it: only the one at the end counts.
+    ['a DONE with ATTN among them', Buffer.concat([doneBytes('le', ATTN), Buffer.alloc(30)])],
+    // Short enough that the message's last packet holds less than a DONE.
+    ['a message whose last packet is a few bytes', Buffer.alloc(2040 - 37 + 5)],
+  ])('%s, then DONE(ATTN): the cancel ends as any other', async (_, garbage) => {
+    const fake = server({
+      attention: () => [[...rows, garbage, doneBytes('le', ATTN | INXACT, 7)]],
+      probe: (__, sql) => [syncAnswer(sql, 'le', INXACT)],
+    });
+    const conn = await open(fake);
+    const queried = rejection(conn.query(WAIT));
+    await untilSent(fake);
+    await conn.cancel();
+    expect(await queried).toMatchObject({ code: 'ECANCEL' });
+    expect(sent(fake)).toEqual([WAIT, 'ATTN', 'SYNC 1']);
+    // From the acknowledgement, though nothing before it could be read.
+    expect(conn.inTransaction).toBe(true);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
+  it('without a DONE(ATTN) at its end it is a protocol error, as it would be uncancelled', async () => {
+    const fake = server({ attention: () => [[...rows, Buffer.alloc(40), doneBytes('le')]] });
+    const conn = await open(fake);
+    const queried = rejection(conn.query(WAIT));
+    await untilSent(fake);
+    await conn.cancel();
+    const error = await queried;
+    expect(error).toMatchObject({ code: 'EPROTOCOL' });
+    expect(error.message).toMatch(/0x00 at byte \d+ is not a TDS token/);
+    expect(conn.state).toBe('closed');
+  });
+
+  it("only the response being dropped may be unreadable: a probe's answer must parse", async () => {
+    const fake = server({ probe: () => [[Buffer.alloc(20), doneBytes('le', ATTN)]] });
+    const conn = await open(fake);
+    const queried = rejection(conn.query(WAIT));
+    await untilSent(fake);
+    await conn.cancel();
+    expect(await queried).toMatchObject({ code: 'EPROTOCOL' });
+    expect(conn.state).toBe('closed');
+  });
+
+  it('a response that is not being cancelled must parse too', async () => {
+    const conn = await open(scripted(() => [Buffer.alloc(20), doneBytes('le', ATTN)]));
+    expect(await rejection(conn.query('select 1'))).toMatchObject({ code: 'EPROTOCOL' });
+    expect(conn.state).toBe('closed');
+  });
+});
+
+describe('a cancel that costs the transaction (03 §8.3)', () => {
+  /** A server in a transaction, which acknowledges an attention with `tranState` and `status`. */
+  function inTransaction(tranState: number, status: number): FakeServer {
+    return scripted((sql) => (sql.includes('waitfor') ? null : [doneBytes('le', INXACT)]), {
+      attention: () => [[doneBytes('le', ATTN | status, 0, { tranState })]],
+      probe: (_, sql) => [syncAnswer(sql, 'le', status)],
+    });
+  }
+
+  it('says so on the error when the server rolled the transaction back', async () => {
+    // What ASE answers when the attention stops an update: no INXACT, transaction state 3.
+    const fake = inTransaction(3, 0);
+    const conn = await open(fake);
+    await conn.query('begin tran');
+    expect(conn.inTransaction).toBe(true);
+    const controller = new AbortController();
+    const queried = rejection(
+      conn.query(`update t ${WAIT}`, undefined, { signal: controller.signal }),
+    );
+    await untilSent(fake, 2);
+    const reason = new Error('stop');
+    controller.abort(reason);
+    const error = await queried;
+    expect(error).toBeInstanceOf(AseError);
+    expect(error).toMatchObject({
+      code: 'ECANCEL',
+      message: 'the request was aborted; the transaction that was open has been rolled back',
+    });
+    expect(error.cause).toBe(reason);
+    expect(conn.inTransaction).toBe(false);
+    await conn.close();
+  });
+
+  it('a timeout says it too', async () => {
+    const fake = inTransaction(3, 0);
+    const conn = await open(fake);
+    await conn.query('begin tran');
+    const error = await rejection(conn.query(`update t ${WAIT}`, undefined, { timeoutMs: 20 }));
+    expect(error).toMatchObject({
+      code: 'ETIMEOUT',
+      message:
+        'the request took over 20 ms and was cancelled; the transaction that was open has been rolled back',
+    });
+    await conn.close();
+  });
+
+  it('says nothing of it when the transaction is still open, or was not open before', async () => {
+    const open1 = inTransaction(1, INXACT);
+    const kept = await open(open1);
+    await kept.query('begin tran');
+    const queried = rejection(kept.query(WAIT));
+    await untilSent(open1, 2);
+    await kept.cancel();
+    expect((await queried).message).toBe('the request was cancelled');
+    expect(kept.inTransaction).toBe(true);
+    await kept.close();
+
+    // No transaction before the request: one the batch itself began and lost is its own affair.
+    const none = server({ attention: () => [[doneBytes('le', ATTN, 0, { tranState: 3 })]] });
+    const conn = await open(none);
+    const cancelled = rejection(conn.query(WAIT));
+    await untilSent(none);
+    await conn.cancel();
+    expect((await cancelled).message).toBe('the request was cancelled');
+    await conn.close();
+  });
+
+  it('a transaction the batch committed before it was cancelled was not rolled back', async () => {
+    // Transaction state 2: completed.
+    const fake = inTransaction(2, 0);
+    const conn = await open(fake);
+    await conn.query('begin tran');
+    const queried = rejection(conn.query(`commit ${WAIT}`));
+    await untilSent(fake, 2);
+    await conn.cancel();
+    expect((await queried).message).toBe('the request was cancelled');
+    expect(conn.inTransaction).toBe(false);
+    await conn.close();
+  });
+});
+
+describe('cancelling from the debug hook', () => {
+  it('as the request takes its turn: it is not sent after all', async () => {
+    const fake = server();
+    let conn: Connection | undefined;
+    let armed = false;
+    conn = await openWith(fake, {
+      debug: (event) => {
+        if (armed && event.kind === 'state' && event.to === 'busy') {
+          armed = false;
+          void conn?.cancel();
+        }
+      },
+    });
+    armed = true;
+    expect(await rejection(conn.query(WAIT, undefined, { timeoutMs: 50 }))).toMatchObject({
+      code: 'ECANCEL',
+    });
+    expect(sent(fake)).toEqual([]);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
+  it('on a packet of a request of several: the attention follows the whole request', async () => {
+    const fake = server();
+    let conn: Connection | undefined;
+    let armed = false;
+    conn = await openWith(fake, {
+      debug: (event) => {
+        // The first packet of the request, which has no EOM.
+        if (armed && event.kind === 'packet' && event.dir === 'c2s' && event.bytes[1] === 0) {
+          armed = false;
+          void conn?.cancel();
+        }
+      },
+    });
+    armed = true;
+    const sql = `${WAIT} /* ${'x'.repeat(5000)} */`;
+    expect(await rejection(conn.query(sql))).toMatchObject({ code: 'ECANCEL' });
+    expect(sent(fake)).toEqual([sql, 'ATTN', 'SYNC 1']);
+    // Three packets of 2048 bytes at most, then the attention's eight.
+    expect(fake.received[2]?.packetLengths).toEqual([2048, 2048, 965]);
+    expect(fake.received[3]?.packetLengths).toEqual([8]);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
+  it('on a token of the response: what follows is dropped, and the cancel goes its way', async () => {
+    const fake = scripted((sql) => (sql === 'select 3' ? null : select(2)), {
+      attention: () => [[doneBytes('le', ATTN)]],
+    });
+    let conn: Connection | undefined;
+    let armed = false;
+    conn = await openWith(fake, {
+      debug: (event) => {
+        if (armed && event.kind === 'token' && event.token.type === 'ROW') {
+          armed = false;
+          void conn?.cancel();
+        }
+      },
+    });
+    armed = true;
+    const queried = rejection(conn.query('select 3'));
+    await untilSent(fake);
+    // Its rows, without the end of the response.
+    fake.send(
+      serverPackets([rowFmt2Bytes('le', A), rowBytes('le', A, [1]), rowBytes('le', A, [2])], 0),
+    );
+    expect(await queried).toMatchObject({ code: 'ECANCEL' });
+    expect(sent(fake)).toEqual(['select 3', 'ATTN', 'SYNC 1']);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
+  it('as the connection closes: nothing to cancel, and nothing thrown', async () => {
+    const fake = server();
+    let conn: Connection | undefined;
+    const cancels: Promise<void>[] = [];
+    conn = await openWith(fake, {
+      debug: (event) => {
+        if (event.kind === 'state' && event.to === 'closed' && conn !== undefined) {
+          cancels.push(conn.cancel());
+        }
+      },
+    });
+    const queried = rejection(conn.query(WAIT));
+    await untilSent(fake);
+    fake.send([], true);
+    expect(await queried).toMatchObject({ code: 'ECLOSED' });
+    expect(cancels).toHaveLength(1);
+    await Promise.all(cancels);
+    expect(sent(fake)).toEqual([WAIT]);
+  });
+});
+
 describe('leaving a streaming loop', () => {
   it('break cancels on the wire; the next request waits for the acknowledgement', async () => {
     const fake = scripted((sql) => (sql === 'select 3000' ? select(3000) : select(1)));
@@ -550,6 +788,32 @@ describe('signal', () => {
     await conn.close();
   });
 
+  it('stops a loop that is still reading what arrived, after the whole response is in', async () => {
+    const fake = server();
+    const conn = await open(fake);
+    const controller = new AbortController();
+    const execution = conn.execute('select 500', undefined, { signal: controller.signal });
+    await untilSent(fake);
+    await tick();
+    await tick();
+    // The response has been read; its rows wait for the loop.
+    expect(conn.state).toBe('ready');
+    let seen = 0;
+    const error = await rejection(
+      (async () => {
+        for await (const _ of execution.rows()) {
+          if (++seen === 3) controller.abort();
+        }
+      })(),
+    );
+    expect(error).toMatchObject({ code: 'ECANCEL', message: 'the request was aborted' });
+    expect(seen).toBe(3);
+    // Nothing is in flight: nothing to cancel on the wire.
+    expect(sent(fake)).toEqual(['select 500']);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
   it('must be an AbortSignal', async () => {
     const conn = await open(server());
     const signal = { aborted: false } as unknown as AbortSignal;
@@ -736,13 +1000,13 @@ function recorded(file: string): { fake: FakeServer; capture: Capture } {
   return { fake, capture };
 }
 
-/** `tokens` as one response of the scripted server. */
-function serverPackets(tokens: readonly Buffer[]): Buffer[] {
+/** `tokens` as one packet of the scripted server: a whole response, unless `status` says otherwise. */
+function serverPackets(tokens: readonly Buffer[], status: number = PacketStatus.EOM): Buffer[] {
   const body = Buffer.concat(tokens);
   const packet = Buffer.alloc(8 + body.length);
   writeHeader(packet, 0, {
     type: PacketType.RESPONSE,
-    status: PacketStatus.EOM,
+    status,
     length: packet.length,
   });
   body.copy(packet, 8);

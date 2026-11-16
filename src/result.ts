@@ -241,10 +241,12 @@ export interface Execution<R = Row> extends AsyncIterable<ResultEvent<R>>, Async
    * with `ECANCEL` (an iteration throws it, `collect()` rejects with it)
    * unless it has already ended. A request still queued is never sent,
    * and its reading ends at once. One in flight is cancelled on the
-   * server, which stops what it was doing (work already done stays done:
-   * earlier statements of the batch, a transaction left open); its
-   * reading ends once the server has acknowledged, when the connection is
-   * ready for the next request and `inTransaction` is up to date. If the
+   * server, which stops what it was doing. The statements of the batch
+   * that had finished stay done, but stopping one that changes data can
+   * cost the whole transaction that was open: ASE then rolls it back, and
+   * the error's message says so. The reading ends once the server has
+   * acknowledged, when the connection is ready for the next request and
+   * `inTransaction` is up to date. If the
    * server doesn't acknowledge within `cancelTimeoutMs`, the connection
    * is closed and the reading ends with `ECANCEL_TIMEOUT`.
    *

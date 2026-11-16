@@ -151,9 +151,10 @@ describe('resolveConfig', () => {
     ['a fractional cancel timeout', { cancelTimeoutMs: 0.5 }, /cancelTimeoutMs must be an integer/],
     ['a keepAlive that is neither', { keepAlive: 30 as never }, /keepAlive must be a boolean or/],
     [
-      'a keepAlive delay of 0',
-      { keepAlive: { initialDelayMs: 0 } },
-      /keepAlive.initialDelayMs must be an integer from 1/,
+      // The system counts whole seconds, and takes less than one for "its own default".
+      'a keepAlive delay under a second',
+      { keepAlive: { initialDelayMs: 999 } },
+      /keepAlive.initialDelayMs must be an integer from 1000 to 2147483647, not 999/,
     ],
     ['a signal that is none', { signal: {} as never }, /signal must be an AbortSignal/],
     ['a text size over 2^31 - 1', { textSize: 2 ** 31 }, /textSize/],
