@@ -11,10 +11,11 @@ bridge and no ODBC/FreeTDS.
 > batch with its parameters and returns its result sets, row counts and
 > messages, `conn.execute(sql, params)` streams them with backpressure,
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
-> its output parameters and return status too, and `close()` logs out. A
-> `debug` hook and diagnostics_channel tracing show what goes on. Cancel
-> and timeouts come in later milestones. Nothing is published yet. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> its output parameters and return status too, and `close()` logs out.
+> Any request can be cancelled or timed out, leaving the connection
+> usable. A `debug` hook and diagnostics_channel tracing show what goes
+> on. TLS, transactions and the pool come in later milestones. Nothing is
+> published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -63,14 +64,44 @@ for await (const event of conn.execute('select * from big_table', [], { rowMode:
 for await (const row of conn.execute('select * from big_table').rows()) write(row);
 ```
 
-Read an execution to its end or leave the loop (`break` cancels it, and so
-does `await using` at the end of its scope): one left unread holds the
-connection. Don't run another query on the same connection inside the
+Read an execution to its end or leave the loop (`break` cancels it on the
+server, and so does `await using` at the end of its scope): one left unread
+holds the connection. Don't run another query on the same connection inside the
 loop: it waits for the loop, which waits for it. A server error comes as a `message`
 event, and the loop throws a `ServerError` after the last event. Pass
 `errors: 'report'` to `execute()` or `query()` to keep going instead,
 every result set around a failing statement kept and the error among the
 messages, the way a script runner shows them.
+
+## Cancel and timeouts
+
+Any request can be stopped: with an `AbortSignal`, a timeout, the
+execution's `cancel()`, or `conn.cancel()` for whatever is in flight. The
+server is told to stop (a TDS attention), and the request fails with
+`ECANCEL` or `ETIMEOUT` once it has, so the connection is ready for the
+next request by then.
+
+```ts
+const controller = new AbortController();
+const report = conn.query('select ... from big_report', [], { signal: controller.signal });
+stopButton.onclick = () => controller.abort();     // report rejects with ECANCEL
+
+await conn.query('exec nightly_rollup', [], { timeoutMs: 30_000 });   // ETIMEOUT after 30 s
+
+const conn2 = await connect({ ...options, requestTimeoutMs: 60_000 }); // a default for every request
+await conn.ping();                                 // is the server still there?
+```
+
+There is no request timeout by default: a report may run as long as it
+needs. `timeoutMs` counts from when the request is sent, not while it
+waits behind others; `AbortSignal.timeout(ms)` bounds the whole wait. A
+cancel doesn't undo the statements that had finished, but stopping one
+that changes data can make ASE roll back the whole transaction (the
+error's message then says so), so check `conn.inTransaction` after a
+cancel. If the server doesn't acknowledge a cancel
+within `cancelTimeoutMs` (5 s), the connection is closed and the request
+fails with `ECANCEL_TIMEOUT`. TCP keepalive is on (`keepAlive`), so a
+connection whose server has silently gone closes instead of hanging.
 
 ## Stored procedures
 

@@ -73,8 +73,10 @@ sockets, timers or promises. This is what lets us:
 
 TDS 5.0 is half-duplex per dialog: a client sends a request message and must
 read the whole response before sending the next request. The one exception
-is the attention (cancel) packet. `Connection` keeps a FIFO queue of
-requests and runs one at a time. Concurrency comes from `Pool`.
+is the attention (cancel) packet, and the probes that follow it, which the
+session sends itself before the next request gets its turn. `Connection`
+keeps a FIFO queue of requests and runs one at a time. Concurrency comes
+from `Pool`.
 
 (The packet header has a "channel" field and go-dblib implements multiplexed
 channels. We don't. Every packet uses channel 0.)
@@ -169,7 +171,8 @@ messages). Rules:
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for names over 255 bytes, + `PARAMFMT` (or `PARAMFMT2`) + `PARAMS`, named (`@a`) or positional, outputs flagged `TDS_PARAM_RETURN` (`src/protocol/requests/rpc.ts`, D39) |
 | `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
-| `cancel()` | attention packet (type 0x06), then drain to `DONE` with `DONE_ATTN` |
+| `cancel()`, an aborted `signal`, a timeout, `break` | attention packet (type 0x06), drain to `DONE` with `DONE_ATTN`, then probes (`select @sybase_ase_node_sync_<n>`, answered with error 137) until the server answers in step (03 §8.4, D41) |
+| `ping()` | `TDS_OPTIONCMD` (0xA6) LIST of one option, answered with its INFO: no SQL is parsed or run (03 §7.2) |
 | `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE` (2 s at most), then socket end |
 
 Why language + params by default: both jConnect and jTDS first try a dynamic
@@ -297,11 +300,27 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   Server errors are kept as the response is read and decided at EOM: the
   iterator throws after the last event, `collect()` rejects with the
   `QueryResult` as `partial` (or both resolve, with `errors: 'report'`).
-- **Attention**: after sending ATTN, everything up to and including the
-  `DONE` with `DONE_ATTN` is discarded. A cancel racing with natural
-  completion is handled (no ATTN is sent if the response already finished; if
-  the ATTN was sent, we still wait for its ack).
-- **State**: `connecting → loggingIn → ready ⇄ busy → (cancelling) → closed`.
+- **Cancel** (M6.2, D41; 03 §8): every streamed request can be cancelled,
+  by its `Execution` (`cancel()`, leaving the loop), by its `signal`, by
+  its timeout (`timeoutMs`, or the connection's `requestTimeoutMs`, counted
+  from the send) and by `conn.cancel()`. All four end in
+  `ExecutionStream.abort(reason)`, which drops the events waiting and asks
+  the session to stop the request. One still queued is never sent and
+  fails at once. For one in flight the session sends the attention (never
+  when nothing is in flight: an idle attention is acknowledged too, and
+  would have to be read), then reads and drops the response up to the
+  message with `DONE_ATTN`; a response that had already completed comes
+  first, the acknowledgement after it in a message of its own. Then it
+  **puts the connection back in step**: after the acknowledgement ASE
+  sometimes sends one more `DONE`, or throws the next request away and
+  answers it with a bare `DONE`, so the session sends probes whose answer
+  names them (`select @sybase_ase_node_sync_<n>` → error 137) until one is
+  answered. Only then does the request fail, with the cancel's reason
+  (`ECANCEL`, `ETIMEOUT`), so by the time the caller hears of it the
+  connection is ready and `inTransaction` is right. `cancelTimeoutMs`
+  bounds the whole of it; past that the connection is destroyed with
+  `ECANCEL_TIMEOUT`. A `DONE_ATTN` nobody asked for is `EPROTOCOL`.
+- **State**: `loggingIn → ready ⇄ busy (⇄ cancelling) → closing → closed`.
   Any protocol violation or socket error moves to `closed` and fails all
   queued requests. A connection is never reused after an `EPROTOCOL` error.
 - Tracks `ENVCHANGE` (current database), and transaction state from `DONE`'s
@@ -322,7 +341,12 @@ a pause takes effect between packets (the packet being handled is
 finished, so up to one packet's rows arrive past the mark), the packets
 already received wait in the `PacketReader`, and so does the news of the
 stream's end, so it is reported after them; a socket error is reported at
-once. Still to come: keepalive.
+once. `attention()` writes the cancel packet; as a message is always
+written whole, it can't land between two packets of a request. TCP
+keepalive is on for the sockets the driver opens (`keepAlive`, probing
+after 30 s idle by default), so a connection whose peer has silently gone
+closes with `ESOCKET` instead of hanging the next request; a stream from
+the `socket` hook is the caller's to configure.
 
 ## Public API
 
@@ -355,15 +379,17 @@ p.returnStatus; p.outputParams.total; p.resultSets;
 // Cancel / timeout; the connection stays usable
 const ac = new AbortController();
 const q = conn.query("waitfor delay '00:01:00'", [], { signal: ac.signal, timeoutMs: 5000 });
-ac.abort();   // sends ATTN, q rejects with code 'ECANCEL'
+ac.abort();   // sends ATTN; q rejects with code 'ECANCEL' once the server has stopped
+await conn.cancel();   // the same for whatever is in flight
+await conn.ping();     // a round trip that runs no SQL
 
 await conn.transaction(async (c) => { await c.query('...'); });
 await conn.close();   // LOGOUT
 ```
 
 Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
-`ETIMEOUT`, `ECANCEL`, `ESOCKET`, `ECLOSED`, `EPROTOCOL`, `ECHARSET`,
-`EPARAM`, `ESERVER`, `EPOOL_TIMEOUT`...). Server errors (severity > 10) are a
+`ETIMEOUT`, `ECANCEL`, `ECANCEL_TIMEOUT`, `ESOCKET`, `ECLOSED`,
+`EPROTOCOL`, `ECHARSET`, `EPARAM`, `ESERVER`, `EPOOL_TIMEOUT`...). Server errors (severity > 10) are a
 `ServerError` subclass carrying `number`, `severity`, `state`, `procedure`,
 `line`, `server`, all `messages` and the partial results. `query()` rejects
 only after the response is drained to its final DONE, so the connection is

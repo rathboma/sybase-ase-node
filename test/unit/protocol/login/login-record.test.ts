@@ -157,6 +157,8 @@ describe('encodeLoginRecord against SAP clients and jTDS, field by field', () =>
     ase157: ['ldmpld', 'lbufsize', 'lsetlang', 'lhalogin'],
     jtds: [],
     'node-spike': [],
+    // Our own logins (M6.2's cancel captures).
+    driver: [],
   };
 
   it.each(listCaptures())('%s', (file) => {

@@ -1,6 +1,6 @@
 // The public connect options (docs/research/ecosystem.md §4.3), checked and
-// with their defaults applied. Options for later milestones (TLS, timeouts
-// per request...) join as they land.
+// with their defaults applied. Options for later milestones (TLS, the
+// pool...) join as they land.
 
 import { hostname } from 'node:os';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
@@ -92,6 +92,32 @@ export interface ConnectOptions {
    */
   readonly connectTimeoutMs?: number | undefined;
   /**
+   * Time allowed for each request, from when it is sent until its whole
+   * response has been read, unless the request says otherwise (`timeoutMs`).
+   * A request that runs out is cancelled and fails with `ETIMEOUT`; the
+   * connection stays usable. Time spent waiting for the requests before
+   * it doesn't count; reading a streamed result does, so leave it unset
+   * for results read slowly. 0 for none, the default: a query may run as
+   * long as it likes.
+   */
+  readonly requestTimeoutMs?: number | undefined;
+  /**
+   * Time allowed for the server to acknowledge a cancel (`cancel()`, an
+   * aborted `signal`, a request timeout, leaving a streaming loop). If it
+   * doesn't, the connection is closed with `ECANCEL_TIMEOUT`, as nothing
+   * more can be read from it. 0 for none. Default 5000.
+   */
+  readonly cancelTimeoutMs?: number | undefined;
+  /**
+   * TCP keepalive: probes on an idle connection, so that one whose peer
+   * has gone (a firewall dropped it, the server host died) closes with
+   * `ESOCKET` rather than hanging the next request. `true` (the default)
+   * starts probing after 30 s idle, `{ initialDelayMs }` after that long
+   * (1000 or more: the system counts whole seconds), `false` never. Not
+   * applied to a stream the `socket` hook opens.
+   */
+  readonly keepAlive?: boolean | { readonly initialDelayMs: number } | undefined;
+  /**
    * `set textsize`: the most bytes of a text, image or unitext value the
    * server sends. ASE's default, 32768, truncates large values silently.
    * Default 2147483647 (D8).
@@ -123,7 +149,11 @@ export interface ConnectOptions {
    * `AbortSignal` that fires if the connect times out or is aborted.
    */
   readonly socket?: SocketFactory | undefined;
-  /** Aborts the connect, which then rejects with `ECANCEL`. No effect once connected. */
+  /**
+   * Aborts the connect, which then rejects with `ECANCEL` (its `cause` the
+   * signal's reason) and closes what it had opened. No effect once
+   * connected: a request takes its own `signal`.
+   */
   readonly signal?: AbortSignal | undefined;
   /**
    * Hears every packet sent and received (`{ kind: 'packet', dir, bytes }`),
@@ -145,6 +175,11 @@ export interface ConnectOptions {
 
 export const DEFAULT_PORT = 5000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+export const DEFAULT_CANCEL_TIMEOUT_MS = 5000;
+/** How long a connection is idle before `keepAlive: true` starts probing. */
+export const DEFAULT_KEEP_ALIVE_DELAY_MS = 30_000;
+/** The longest delay a timer takes: 2^31 - 1 ms, some 24 days. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The largest `set textsize`: 2^31 - 1. */
 export const MAX_TEXT_SIZE = 2_147_483_647;
 const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['auto', 'require', 'disable'];
@@ -165,7 +200,12 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   const packetSize = options.packetSize ?? DEFAULT_LOGIN_PACKET_SIZE;
   checkInteger('packetSize', packetSize, 512, 65535);
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  checkInteger('connectTimeoutMs', connectTimeoutMs, 0, 2_147_483_647);
+  checkInteger('connectTimeoutMs', connectTimeoutMs, 0, MAX_TIMEOUT_MS);
+  const requestTimeoutMs = checkTimeout('requestTimeoutMs', options.requestTimeoutMs ?? 0);
+  const cancelTimeoutMs = checkTimeout(
+    'cancelTimeoutMs',
+    options.cancelTimeoutMs ?? DEFAULT_CANCEL_TIMEOUT_MS,
+  );
   const textSize = options.textSize ?? MAX_TEXT_SIZE;
   checkInteger('textSize', textSize, 0, MAX_TEXT_SIZE);
   const passwordEncryption = options.passwordEncryption ?? 'auto';
@@ -213,7 +253,10 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     rowMode,
     types,
     connectTimeoutMs,
-    signal: options.signal,
+    requestTimeoutMs,
+    cancelTimeoutMs,
+    keepAliveDelayMs: keepAliveDelay(options.keepAlive ?? true),
+    signal: options.signal === undefined ? undefined : checkSignal(options.signal),
     socket: options.socket,
     byteOrder: 'le',
     debug: options.debug,
@@ -244,6 +287,41 @@ export function checkHighWaterMark(value: number): number {
     throw new RangeError(`highWaterMark must be a whole number, 0 or more, not ${String(value)}`);
   }
   return value;
+}
+
+/** `value` if it is a time in ms a timer can take, 0 for none; throws a `RangeError` otherwise. */
+export function checkTimeout(name: string, value: number): number {
+  checkInteger(name, value, 0, MAX_TIMEOUT_MS);
+  return value;
+}
+
+/** `value` if it is an `AbortSignal`, of any realm; throws a `TypeError` otherwise. */
+export function checkSignal(value: AbortSignal): AbortSignal {
+  const signal = value as Partial<AbortSignal> | null;
+  if (
+    typeof signal !== 'object' ||
+    signal === null ||
+    typeof signal.aborted !== 'boolean' ||
+    typeof signal.addEventListener !== 'function'
+  ) {
+    throw new TypeError('signal must be an AbortSignal');
+  }
+  return value;
+}
+
+/** How long idle before keepalive probes start, or `undefined` for no keepalive. */
+function keepAliveDelay(
+  keepAlive: boolean | { readonly initialDelayMs: number },
+): number | undefined {
+  if (keepAlive === false) return undefined;
+  if (keepAlive === true) return DEFAULT_KEEP_ALIVE_DELAY_MS;
+  if (typeof keepAlive !== 'object' || keepAlive === null) {
+    throw new TypeError('keepAlive must be a boolean or { initialDelayMs }');
+  }
+  const { initialDelayMs } = keepAlive;
+  // The system counts it in seconds: under one it would mean its own default, hours.
+  checkInteger('keepAlive.initialDelayMs', initialDelayMs, 1000, MAX_TIMEOUT_MS);
+  return initialDelayMs;
 }
 
 function checkInteger(name: string, value: number, min: number, max: number): void {

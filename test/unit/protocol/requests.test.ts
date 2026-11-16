@@ -13,6 +13,7 @@ import {
   LanguageStatus,
 } from '../../../src/protocol/requests/language.ts';
 import { encodeLogout } from '../../../src/protocol/requests/logout.ts';
+import { encodeOptionList } from '../../../src/protocol/requests/optioncmd.ts';
 import {
   DBRPC2_MAX_NAME,
   encodeDbRpc,
@@ -45,7 +46,9 @@ const languageRequests = captures.flatMap((capture) =>
 describe('encodeLanguage', () => {
   it('has requests from every client to compare with', () => {
     const clients = new Set(languageRequests.map((r) => r.file.split(/[\\/]/).at(-2)));
-    expect(clients).toEqual(new Set(['isql', 'jconnect', 'jtds', 'ase157', 'node-spike']));
+    expect(clients).toEqual(
+      new Set(['isql', 'jconnect', 'jtds', 'ase157', 'node-spike', 'driver']),
+    );
   });
 
   it('matches every LANGUAGE request in the captures', () => {
@@ -330,5 +333,14 @@ describe('encodeLogout', () => {
     expect(new PacketWriter(2048).encode(PacketType.NORMAL, encodeLogout())).toEqual(
       last?.map((p) => p.bytes),
     );
+  });
+});
+
+describe('encodeOptionList', () => {
+  it('is OPTIONCMD LIST for the option, with no argument (03 §7.2)', () => {
+    // What ASE 16.0 and 15.7 answered with the option's INFO (LIVE).
+    expect(encodeOptionList(3).toString('hex')).toBe('a60300030300');
+    expect(encodeOptionList(3, 'be').toString('hex')).toBe('a60003030300');
+    expect(encodeOptionList(21, 'le').toString('hex')).toBe('a60300031500');
   });
 });

@@ -1,8 +1,8 @@
 // Opening the TCP stream, against servers in this process: refused,
 // silent, aborted. No ASE needed.
 
-import { createServer, type Server, type Socket } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createServer, type Server, Socket } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connect } from '../../../src/connection.ts';
 import { AseError } from '../../../src/errors.ts';
 import { openStream } from '../../../src/transport/socket.ts';
@@ -48,6 +48,23 @@ describe('openStream over TCP', () => {
     stream.destroy();
   });
 
+  it('turns TCP keepalive on with the delay it is given, and leaves it off without one', async () => {
+    const setKeepAlive = vi.spyOn(Socket.prototype, 'setKeepAlive');
+    try {
+      const port = await silentServer();
+      const signal = new AbortController().signal;
+      const plain = await openStream({ host: '127.0.0.1', port, signal });
+      expect(setKeepAlive).not.toHaveBeenCalled();
+      const kept = await openStream({ host: '127.0.0.1', port, signal }, undefined, 30_000);
+      expect(setKeepAlive.mock.calls).toEqual([[true, 30_000]]);
+      expect(setKeepAlive.mock.contexts[0]).toBe(kept);
+      plain.destroy();
+      kept.destroy();
+    } finally {
+      setKeepAlive.mockRestore();
+    }
+  });
+
   it('ECONNECT for a closed port, the socket error as the cause', async () => {
     const port = await closedPort();
     const error = await openStream({
@@ -71,6 +88,22 @@ describe('openStream over TCP', () => {
 });
 
 describe('connect() over TCP', () => {
+  it('keepAlive: on after 30 s idle by default, off when false', async () => {
+    const setKeepAlive = vi.spyOn(Socket.prototype, 'setKeepAlive');
+    try {
+      const port = await silentServer();
+      const options = { host: '127.0.0.1', port, user: 'u', connectTimeoutMs: 50 };
+      await connect(options).catch(() => {});
+      expect(setKeepAlive.mock.calls).toEqual([[true, 30_000]]);
+      await connect({ ...options, keepAlive: { initialDelayMs: 1000 } }).catch(() => {});
+      expect(setKeepAlive.mock.calls.at(-1)).toEqual([true, 1000]);
+      await connect({ ...options, keepAlive: false }).catch(() => {});
+      expect(setKeepAlive).toHaveBeenCalledTimes(2);
+    } finally {
+      setKeepAlive.mockRestore();
+    }
+  });
+
   it('ETIMEOUT when the server accepts but never answers the login', async () => {
     const port = await silentServer();
     const started = Date.now();

@@ -26,6 +26,11 @@ import {
   loginStatus,
 } from '../../../../src/protocol/tokens/loginack.ts';
 import { MsgId, MsgStatus } from '../../../../src/protocol/tokens/msg.ts';
+import {
+  type OptionCmdToken,
+  OptionCommand,
+  SessionOption,
+} from '../../../../src/protocol/tokens/optioncmd.ts';
 import { ParamStatus } from '../../../../src/protocol/tokens/paramfmt.ts';
 import { DataType } from '../../../../src/types/datatypes.ts';
 import { parseTokens, text8, text16, tokenBytes } from '../../../helpers/tokens.ts';
@@ -205,6 +210,22 @@ describe.each(ORDERS)('token decoders (%s)', (order) => {
   it('decodes MSG', () => {
     const msg = token(TokenCode.MSG, (w) => w.u8(MsgStatus.HAS_ARGS).u16(MsgId.SEC_ENCRYPT3));
     expect(parse(msg)).toEqual([{ type: 'MSG', status: 1, id: 30 }]);
+  });
+
+  it('decodes OPTIONCMD: the INFO that answers a LIST (03 §7.2)', () => {
+    // As ASE answered LIST STAT_TIME and LIST TEXTSIZE (LIVE): a boolean, an int in the session byte order.
+    const statTime = token(TokenCode.OPTIONCMD, (w) => w.u8(4).u8(3).u8(1).u8(0));
+    const textSize = token(TokenCode.OPTIONCMD, (w) => w.u8(4).u8(2).u8(4).i32(32768));
+    const [first, second] = parse(statTime, textSize);
+    expect(first).toEqual({
+      type: 'OPTIONCMD',
+      command: OptionCommand.INFO,
+      option: SessionOption.STAT_TIME,
+      arg: Buffer.from([0]),
+    });
+    expect(second).toMatchObject({ command: 4, option: 2 });
+    const arg = (second as OptionCmdToken).arg;
+    expect(order === 'le' ? arg.readInt32LE() : arg.readInt32BE()).toBe(32768);
   });
 
   it('decodes CONTROL and RETURNSTATUS', () => {

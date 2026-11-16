@@ -31,6 +31,10 @@ describe('resolveConfig', () => {
       rowMode: 'object',
       types: { bigint: 'bigint', decimal: 'string', dateTime: 'string', timeZone: 'utc' },
       connectTimeoutMs: 15_000,
+      // No limit on a request by default: a GUI's report may run for minutes.
+      requestTimeoutMs: 0,
+      cancelTimeoutMs: 5000,
+      keepAliveDelayMs: 30_000,
       signal: undefined,
       socket: undefined,
       byteOrder: 'le',
@@ -54,6 +58,9 @@ describe('resolveConfig', () => {
       codec,
       packetSize: 4096,
       connectTimeoutMs: 0,
+      requestTimeoutMs: 30_000,
+      cancelTimeoutMs: 0,
+      keepAlive: { initialDelayMs: 5000 },
       textSize: 65536,
       session: { quotedIdentifier: false, chained: true, ansiNull: true, init: 'set rowcount 5' },
       rowMode: 'array',
@@ -73,6 +80,9 @@ describe('resolveConfig', () => {
       codec,
       packetSize: 4096,
       connectTimeoutMs: 0,
+      requestTimeoutMs: 30_000,
+      cancelTimeoutMs: 0,
+      keepAliveDelayMs: 5000,
       textSize: 65536,
       quotedIdentifier: false,
       chained: true,
@@ -99,6 +109,9 @@ describe('resolveConfig', () => {
       codec: unset,
       packetSize: unset,
       connectTimeoutMs: unset,
+      requestTimeoutMs: unset,
+      cancelTimeoutMs: unset,
+      keepAlive: unset,
       textSize: unset,
       session: { quotedIdentifier: unset, chained: unset, ansiNull: unset, init: unset },
       rowMode: unset,
@@ -109,6 +122,13 @@ describe('resolveConfig', () => {
     });
     expect(config).toEqual(resolveConfig(BASE));
     expect(resolveConfig({ ...BASE, session: unset, types: unset })).toEqual(resolveConfig(BASE));
+  });
+
+  it('keepAlive: on after 30 s idle by default, after a given delay, or off', () => {
+    expect(resolveConfig({ ...BASE, keepAlive: true }).keepAliveDelayMs).toBe(30_000);
+    expect(resolveConfig({ ...BASE, keepAlive: false }).keepAliveDelayMs).toBeUndefined();
+    const delayed = resolveConfig({ ...BASE, keepAlive: { initialDelayMs: 1000 } });
+    expect(delayed.keepAliveDelayMs).toBe(1000);
   });
 
   it('treats an empty database or a blank init as none', () => {
@@ -123,6 +143,20 @@ describe('resolveConfig', () => {
     ['a fractional port', { port: 50.5 }, /port must be/],
     ['a packet size under 512', { packetSize: 256 }, /packetSize must be an integer from 512/],
     ['a negative timeout', { connectTimeoutMs: -1 }, /connectTimeoutMs/],
+    [
+      'a request timeout no timer takes',
+      { requestTimeoutMs: 2 ** 31 },
+      /requestTimeoutMs must be an integer from 0 to 2147483647/,
+    ],
+    ['a fractional cancel timeout', { cancelTimeoutMs: 0.5 }, /cancelTimeoutMs must be an integer/],
+    ['a keepAlive that is neither', { keepAlive: 30 as never }, /keepAlive must be a boolean or/],
+    [
+      // The system counts whole seconds, and takes less than one for "its own default".
+      'a keepAlive delay under a second',
+      { keepAlive: { initialDelayMs: 999 } },
+      /keepAlive.initialDelayMs must be an integer from 1000 to 2147483647, not 999/,
+    ],
+    ['a signal that is none', { signal: {} as never }, /signal must be an AbortSignal/],
     ['a text size over 2^31 - 1', { textSize: 2 ** 31 }, /textSize/],
     [
       'an unknown password encryption',

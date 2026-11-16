@@ -7,13 +7,14 @@ import { Connection, connect } from '../../src/connection.ts';
 import type { ByteOrder } from '../../src/protocol/bytes/byte-reader.ts';
 import { type Capabilities, encodeCapabilityToken } from '../../src/protocol/capabilities.ts';
 import { PacketType } from '../../src/protocol/packet.ts';
+import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
 import { openSession, type Session } from '../../src/session/session.ts';
 import { type Capture, loadCapture } from './captures.ts';
 import { type ClientMessage, FakeServer, serverMessage } from './fake-server.ts';
-import { doneBytes, eedBytes, envChangeBytes, loginAckBytes } from './tokens.ts';
+import { doneBytes, eedBytes, envChangeBytes, loginAckBytes, optionInfoBytes } from './tokens.ts';
 
 /**
  * The SQL of a LANGUAGE request, or `undefined` for any other message:
@@ -36,19 +37,83 @@ export interface ScriptedLogin {
   readonly serverCharset?: string | null;
   /** What the login's CAPABILITY token grants; none when left out. */
   readonly capabilities?: Capabilities;
+  /**
+   * The answer to an attention: messages, each its tokens; none to keep
+   * quiet. By default the acknowledgement, a DONE with ATTN (03 §8.1).
+   */
+  readonly attention?: () => Buffer[][];
+  /**
+   * The answer to the `n`th probe the client sent after a cancel (from 0),
+   * `select @sybase_ase_node_sync_<N>`: messages, each its tokens. By
+   * default one, with error 137 naming the variable ({@link syncAnswer}).
+   */
+  readonly probe?: (n: number, sql: string) => Buffer[][];
+  /**
+   * The answer to an OPTIONCMD LIST of `option`, which is a ping:
+   * messages, each its tokens. By default one, with the option's INFO and
+   * a DONE (03 §7.2).
+   */
+  readonly ping?: (option: number) => Buffer[][];
+}
+
+/** The variable a probe after a cancel selects, or `undefined` for any other SQL. */
+export function syncVariable(sql: string | undefined): string | undefined {
+  return /^select (@sybase_ase_node_sync_\d+)$/.exec(sql ?? '')?.[1];
+}
+
+/**
+ * ASE's answer to a probe after a cancel (03 §8.4): error 137 for the
+ * variable it selects, which was never declared, then DONE(ERROR).
+ */
+export function syncAnswer(sql: string, order: ByteOrder = 'le', doneStatus = 0): Buffer[] {
+  const message = `Must declare variable '${syncVariable(sql)}'.`;
+  return [
+    eedBytes(order, { number: 137, severity: 15, message, line: 1 }),
+    doneBytes(order, DoneStatus.ERROR | doneStatus),
+  ];
+}
+
+/** The option an OPTIONCMD LIST request asks for, or `undefined` for any other message. */
+export function listedOption({ payload }: ClientMessage | { payload: Buffer }): number | undefined {
+  return payload[0] === TokenCode.OPTIONCMD && payload[3] === 3 ? payload[4] : undefined;
+}
+
+/** An attention: a header-only packet of type 6 (01 §10). */
+export function isAttention(message: ClientMessage): boolean {
+  return message.type === PacketType.ATTN && message.payload.length === 0;
+}
+
+/** The answer to an OPTIONCMD LIST of `option`: its INFO, then a DONE. */
+export function optionInfo(option: number, order: ByteOrder = 'le', doneStatus = 0): Buffer[] {
+  return [optionInfoBytes(order, option), doneBytes(order, doneStatus)];
 }
 
 /**
  * A server that logs in, answers the setup batch with a DONE and the
- * logout with a DONE and a close, and every other request as `answer`
- * says: tokens for one response, or `null` to keep quiet. `answer` gets
- * the text of a LANGUAGE request, with parameters or not.
+ * logout with a DONE and a close, an attention with its acknowledgement
+ * and an OPTIONCMD LIST with the option's INFO (unless `options` say
+ * otherwise), and every other request as `answer` says: tokens for one
+ * response, or `null` to keep quiet. `answer` gets the text of a LANGUAGE
+ * request, with parameters or not.
  */
 export function scripted(
   answer: (sql: string, message: ClientMessage) => Buffer[] | null,
-  { serverCharset = 'iso_1', capabilities }: ScriptedLogin = {},
+  { serverCharset = 'iso_1', capabilities, attention, probe, ping }: ScriptedLogin = {},
 ): FakeServer {
+  let probes = 0;
+  const messages = (each: Buffer[][]): { packets: Buffer[] } => ({
+    packets: each.flatMap((tokens) => serverMessage(tokens, 2048)),
+  });
   return new FakeServer((message, index) => {
+    if (isAttention(message)) {
+      return messages(attention?.() ?? [[doneBytes('le', DoneStatus.ATTN)]]);
+    }
+    const option = listedOption(message);
+    if (option !== undefined) return messages(ping?.(option) ?? [optionInfo(option)]);
+    const sync = sqlOf(message);
+    if (syncVariable(sync) !== undefined) {
+      return messages(probe?.(probes++, sync as string) ?? [syncAnswer(sync as string)]);
+    }
     if (message.type === PacketType.LOGIN) {
       return {
         packets: serverMessage([
@@ -80,6 +145,35 @@ export function scripted(
 
 export function open(server: FakeServer, rowMode?: 'object' | 'array'): Promise<Connection> {
   return connect({ host: 'fake', user: 'u', socket: server.socket, ...(rowMode && { rowMode }) });
+}
+
+/** {@link open}, with connect options. */
+export function openWith(
+  server: FakeServer,
+  options: Partial<ConnectOptions>,
+): Promise<Connection> {
+  return connect({ host: 'fake', user: 'u', socket: server.socket, ...options });
+}
+
+/**
+ * What the client sent after the login and the setup batch, in order:
+ * `ATTN` for an attention, `SYNC <n>` for the probe numbered n after a
+ * cancel, `LIST <option>` for an OPTIONCMD LIST, `LOGOUT`, the SQL of a
+ * LANGUAGE request, `exec <procedure>` for a call.
+ */
+export function sent(server: FakeServer): string[] {
+  return server.received.slice(2).map((message) => {
+    if (isAttention(message)) return 'ATTN';
+    const option = listedOption(message);
+    if (option !== undefined) return `LIST ${option}`;
+    if (message.payload[0] === TokenCode.LOGOUT) return 'LOGOUT';
+    const procedure = procedureOf(message);
+    if (procedure !== undefined) return `exec ${procedure}`;
+    const sql = sqlOf(message, 'le', true);
+    const variable = syncVariable(sql);
+    if (variable !== undefined) return `SYNC ${variable.slice(variable.lastIndexOf('_') + 1)}`;
+    return sql ?? '?';
+  });
 }
 
 export async function rejection(promise: Promise<unknown>): Promise<Error> {
@@ -115,6 +209,11 @@ export function jConnectNames(sql: string): string {
  * client's but for jConnect's names (`@p0` for the driver's `@p1`); the
  * setup batch gets a DONE. A procedure call gets the captured response to
  * the client's first call of the same procedure.
+ *
+ * A request the capture's client cancelled gets no answer until the
+ * driver's attention arrives, then the captured one (the acknowledgement).
+ * The driver's probe after a cancel and its ping (an OPTIONCMD LIST),
+ * which the captures' clients never sent, get what ASE answers them.
  */
 export async function replay(
   file: string,
@@ -123,9 +222,24 @@ export async function replay(
   const capture = loadCapture(file);
   const order = capture.byteOrder;
   const { c2s, s2c } = capture.messages;
-  const packets = (index: number): Buffer[] => (s2c[index]?.packets ?? []).map((p) => p.bytes);
+  // The response to the client's message `index`: an attention is a
+  // message with no response of its own.
+  const packets = (index: number): Buffer[] => {
+    const attentions = c2s.slice(0, index).filter((m) => m.type === PacketType.ATTN).length;
+    return (s2c[index - attentions]?.packets ?? []).map((p) => p.bytes);
+  };
+  /** Held until the attention: the response to a request the capture's client cancelled. */
+  let cancelled: Buffer[] | undefined;
   const server = new FakeServer((message, index) => {
     if (message.type === PacketType.LOGIN) return { packets: packets(0) };
+    if (isAttention(message)) {
+      if (cancelled === undefined) throw new Error(`${file}: an attention with nothing to cancel`);
+      const held = cancelled;
+      cancelled = undefined;
+      return { packets: held };
+    }
+    const option = listedOption(message);
+    if (option !== undefined) return { packets: serverMessage(optionInfo(option, order)) };
     if (message.payload[0] === TokenCode.LOGOUT) {
       return { packets: serverMessage([doneBytes(order)]), close: true };
     }
@@ -136,10 +250,17 @@ export async function replay(
       throw new Error(`${file}: no captured response to a call of ${procedure}`);
     }
     let sql = sqlOf(message, order);
+    if (syncVariable(sql) !== undefined) {
+      return { packets: serverMessage(syncAnswer(sql as string, order)) };
+    }
     let at = c2s.findIndex((m) => sql !== undefined && sqlOf(m, order) === sql);
     if (at === -1 && message.payload[5] === 0x01) {
       sql = jConnectNames(sqlOf(message, order, true) ?? '');
       at = c2s.findIndex((m) => m.payload[5] === 0x01 && sqlOf(m, order, true) === sql);
+    }
+    if (at > 0 && c2s[at + 1]?.type === PacketType.ATTN) {
+      cancelled = packets(at);
+      return undefined;
     }
     if (at > 0) return { packets: packets(at) };
     if (index === 1) return { packets: serverMessage([doneBytes(order)]) };

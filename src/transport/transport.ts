@@ -78,12 +78,29 @@ export class Transport {
   send(type: number, payload: Uint8Array): void {
     if (this.done) throw new AseError('ECLOSED', 'the connection is closed');
     const { stream, debug } = this;
+    const packets = this.writer.encode(type, payload);
     stream.cork();
-    for (const packet of this.writer.encode(type, payload)) {
-      stream.write(packet);
-      if (debug !== undefined) emitDebug(debug, { kind: 'packet', dir: 'c2s', bytes: packet });
-    }
+    for (const packet of packets) stream.write(packet);
     stream.uncork();
+    // Once the message is written whole: a hook that cancels the request
+    // on hearing one of its packets must not put the attention between two.
+    if (debug !== undefined) {
+      for (const packet of packets) emitDebug(debug, { kind: 'packet', dir: 'c2s', bytes: packet });
+    }
+  }
+
+  /**
+   * Writes the attention packet, which cancels the request in flight
+   * (01 §10). In band, after the request it cancels: `send()` writes a
+   * message whole, so an attention never lands between two of its packets.
+   * Throws `ECLOSED` once closed.
+   */
+  attention(): void {
+    if (this.done) throw new AseError('ECLOSED', 'the connection is closed');
+    const packet = this.writer.attention();
+    this.stream.write(packet);
+    if (this.debug !== undefined)
+      emitDebug(this.debug, { kind: 'packet', dir: 'c2s', bytes: packet });
   }
 
   /**

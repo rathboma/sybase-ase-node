@@ -1,7 +1,9 @@
 // The Execution behind conn.execute() (M6.1, docs/research/ecosystem.md
 // §2.4, §4.3), with a fake session: events in order, the backpressure
-// thresholds, the end of the stream, errors, cancel and the single reader.
+// thresholds, the end of the stream, errors, cancel (M6.2: the reading
+// ends once the session is done with the request) and the single reader.
 
+import { getEventListeners } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
@@ -27,30 +29,41 @@ const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
 /** A fake session: records what the execution asks of it. */
 class FakeControl implements ExecutionControl {
   readonly calls: string[] = [];
+  /** Settles when the session is done with a request cancelled in flight. */
   readonly cancelled = Promise.withResolvers<void>();
+  /** What the execution was cancelled with. */
+  reason: AseError | undefined;
+  /** The request has been sent: false for one still in the queue. */
+  private readonly sent: boolean;
+  constructor(sent: boolean) {
+    this.sent = sent;
+  }
   pause(): void {
     this.calls.push('pause');
   }
   resume(): void {
     this.calls.push('resume');
   }
-  cancel(): Promise<void> {
+  cancel(reason: AseError): Promise<void> | undefined {
     this.calls.push('cancel');
-    return this.cancelled.promise;
+    this.reason = reason;
+    return this.sent ? this.cancelled.promise : undefined;
   }
 }
 
 interface Options {
   highWaterMark?: number;
   errors?: ErrorMode;
+  /** The request is still in the queue. */
+  queued?: boolean;
 }
 
-function execution({ highWaterMark = 1000, errors = 'throw' }: Options = {}): {
+function execution({ highWaterMark = 1000, errors = 'throw', queued = false }: Options = {}): {
   execution: ExecutionStream<Row>;
   control: FakeControl;
   push(...tokens: Buffer[]): void;
 } {
-  const control = new FakeControl();
+  const control = new FakeControl(!queued);
   const execution = new ExecutionStream<Row>({ rowMode: 'object', highWaterMark, errors }, control);
   // One parser for the whole response: a ROW needs the format pushed before it.
   const parser = new TokenStreamParser({
@@ -82,6 +95,8 @@ async function all<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   for await (const item of iterable) items.push(item);
   return items;
 }
+
+const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 async function rejection(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(
@@ -339,7 +354,7 @@ describe('ExecutionStream errors', () => {
 
 describe('ExecutionStream collect() with a finish hook', () => {
   it('a hook that throws rejects collect(), never leaving it pending', async () => {
-    const control = new FakeControl();
+    const control = new FakeControl(true);
     const execution = new ExecutionStream<Row>(
       {
         rowMode: 'object',
@@ -374,64 +389,107 @@ describe('ExecutionStream: read once', () => {
 });
 
 describe('ExecutionStream cancel', () => {
-  it('drops what waits; the iteration then throws ECANCEL; asks the session to stop', async () => {
+  it('in flight: drops what waits, asks the session to stop, and ends with ECANCEL once it has', async () => {
     const { execution, control, push } = execution_({ highWaterMark: 1 });
     push(...select(3));
     const iterator = execution[Symbol.asyncIterator]();
     await iterator.next();
     const cancelled = execution.cancel();
     expect(control.calls).toEqual(['pause', 'resume', 'cancel']);
+    expect(control.reason).toMatchObject({ code: 'ECANCEL' });
     push(...select(3, 0)); // the rest of the response: dropped
-    const error = await rejection(iterator.next());
-    expect(error).toMatchObject({ code: 'ECANCEL' });
-    expect(await iterator.next()).toEqual({ done: true, value: undefined });
 
     let settled = false;
+    let ended = false;
     void cancelled.then(() => {
       settled = true;
     });
-    await Promise.resolve();
-    expect(settled).toBe(false); // until the session is done with the request
+    const next = iterator.next();
+    next.catch(() => {
+      ended = true;
+    });
+    await tick();
+    // Until the session is done with the request: the server has acknowledged.
+    expect([settled, ended]).toEqual([false, false]);
     control.cancelled.resolve();
-    await cancelled;
     execution.end();
+    await cancelled;
+    expect(await rejection(next)).toBe(control.reason);
+    expect(await iterator.next()).toEqual({ done: true, value: undefined });
   });
 
-  it('rejects a waiting reader and a pending collect() with ECANCEL', async () => {
-    const { execution } = execution_();
-    const waiting = execution[Symbol.asyncIterator]().next();
+  it('in flight: a pending collect() rejects once the session is done', async () => {
+    const { execution, control } = execution_();
+    const collected = execution.collect();
     void execution.cancel();
-    expect(await rejection(waiting)).toMatchObject({ code: 'ECANCEL' });
-
-    const other = execution_().execution;
-    const collected = other.collect();
-    void other.cancel();
+    control.cancelled.resolve();
+    execution.end();
     expect(await rejection(collected)).toMatchObject({ code: 'ECANCEL' });
   });
 
+  it('in flight: ends with what closed the connection, if the cancel was never acknowledged', async () => {
+    const { execution } = execution_();
+    const collected = execution.collect();
+    void execution.cancel();
+    const late = new AseError('ECANCEL_TIMEOUT', 'no acknowledgement');
+    execution.fail(late);
+    expect(await rejection(collected)).toBe(late);
+  });
+
+  it('still queued: never sent, and the reading ends at once', async () => {
+    const waiting = execution_({ queued: true });
+    const next = waiting.execution[Symbol.asyncIterator]().next();
+    await waiting.execution.cancel();
+    expect(await rejection(next)).toMatchObject({ code: 'ECANCEL' });
+
+    const collecting = execution_({ queued: true });
+    const collected = collecting.execution.collect();
+    await collecting.execution.cancel();
+    expect(await rejection(collected)).toMatchObject({ code: 'ECANCEL' });
+
+    const unread = execution_({ queued: true });
+    await unread.execution.cancel();
+    expect(await rejection(unread.execution.collect())).toMatchObject({ code: 'ECANCEL' });
+    unread.execution.end(); // the session passing its turn: nothing changes
+    expect(unread.control.calls).toEqual(['cancel']);
+  });
+
+  it('abort(reason): the reading ends with the reason; the first one counts', async () => {
+    const { execution, control } = execution_();
+    const collected = execution.collect();
+    const timeout = new AseError('ETIMEOUT', 'too slow');
+    const first = execution.abort(timeout);
+    expect(execution.cancel()).toBe(first);
+    expect(control.calls).toEqual(['cancel']);
+    control.cancelled.resolve();
+    execution.end();
+    expect(await rejection(collected)).toBe(timeout);
+  });
+
   it('after the response was read but not all taken: what is left is dropped, ECANCEL', async () => {
-    const { execution, push } = execution_();
+    const { execution, control, push } = execution_();
     push(...select(2, 0));
     execution.end();
     const iterator = execution.rows();
     expect(await iterator.next()).toEqual({ done: false, value: { a: 1 } });
-    void execution.cancel();
+    await execution.cancel();
     expect(await rejection(iterator.next())).toMatchObject({ code: 'ECANCEL' });
+    // The session is done with the request: there is nothing to ask of it.
+    expect(control.calls).toEqual([]);
   });
 
   it('changes nothing once the reader has seen the end, or after a failure', async () => {
-    const { execution, control, push } = execution_();
+    const { execution, push } = execution_();
     push(...select(1, 0));
     execution.end();
     const result = await execution.collect();
-    control.cancelled.resolve();
     await execution.cancel();
     expect(result.rows).toEqual([{ a: 1 }]);
 
     const failed = execution_();
     const failure = new AseError('ESOCKET', 'reset');
     failed.execution.fail(failure);
-    void failed.execution.cancel();
+    await failed.execution.cancel();
     expect(await rejection(failed.execution.collect())).toBe(failure);
   });
 
@@ -441,7 +499,6 @@ describe('ExecutionStream cancel', () => {
     ok.execution.end();
     const iterator = ok.execution.rows();
     expect(await iterator.next()).toEqual({ done: false, value: { a: 1 } });
-    ok.control.cancelled.resolve();
     await ok.execution.cancel();
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
 
@@ -467,20 +524,93 @@ describe('ExecutionStream cancel', () => {
     expect(control.calls).toEqual(['cancel']);
 
     const read = execution_();
-    read.control.cancelled.resolve();
     read.push(...select(1, 0));
     read.execution.end();
     {
       await using ex = read.execution;
       expect(await all(ex.rows())).toEqual([{ a: 1 }]);
     }
-    expect(read.control.calls).toEqual(['cancel']);
+    expect(read.control.calls).toEqual([]);
   });
 
   it('cancelled before it is read: reading it throws ECANCEL', async () => {
-    const { execution } = execution_();
+    const { execution, control } = execution_();
     void execution.cancel();
+    control.cancelled.resolve();
+    execution.end();
     expect(await rejection(execution.collect())).toMatchObject({ code: 'ECANCEL' });
+  });
+});
+
+describe('ExecutionStream watch(signal)', () => {
+  it('aborting cancels with ECANCEL, the reason as its cause; an aborted signal at once', async () => {
+    const { execution, control } = execution_();
+    const controller = new AbortController();
+    execution.watch(controller.signal);
+    const collected = execution.collect();
+    expect(control.calls).toEqual([]);
+    const reason = new Error('stop');
+    controller.abort(reason);
+    expect(control.calls).toEqual(['cancel']);
+    expect(control.reason).toMatchObject({ code: 'ECANCEL', cause: reason });
+    control.cancelled.resolve();
+    execution.end();
+    expect(await rejection(collected)).toBe(control.reason);
+
+    const late = execution_({ queued: true });
+    late.execution.watch(AbortSignal.abort());
+    expect(await rejection(late.execution.collect())).toMatchObject({ code: 'ECANCEL' });
+  });
+
+  it('still counts after the whole response is in, while events wait to be read', async () => {
+    const { execution, control, push } = execution_();
+    const controller = new AbortController();
+    execution.watch(controller.signal);
+    push(...select(3, 0));
+    execution.end();
+    const iterator = execution.rows();
+    expect(await iterator.next()).toEqual({ done: false, value: { a: 1 } });
+    controller.abort();
+    expect(await rejection(iterator.next())).toMatchObject({ code: 'ECANCEL' });
+    // The session was done with the request: nothing to ask of it.
+    expect(control.calls).toEqual([]);
+  });
+
+  it('stops watching once the reading is over, however it ended', async () => {
+    const watching = (signal: AbortSignal): number => getEventListeners(signal, 'abort').length;
+    // Each on a signal of its own: the one listener stays, so count the cancels instead.
+    const read = execution_();
+    const first = new AbortController();
+    read.execution.watch(first.signal);
+    read.push(...select(1, 0));
+    read.execution.end();
+    expect(await all(read.execution.rows())).toEqual([{ a: 1 }]);
+
+    const collected = execution_();
+    const second = new AbortController();
+    collected.execution.watch(second.signal);
+    collected.push(...select(1, 0));
+    const result = collected.execution.collect();
+    collected.execution.end();
+    await result;
+
+    const failed = execution_();
+    const third = new AbortController();
+    failed.execution.watch(third.signal);
+    failed.execution.fail(new AseError('ESOCKET', 'reset'));
+
+    const left = execution_();
+    const fourth = new AbortController();
+    left.execution.watch(fourth.signal);
+    left.push(...select(2));
+    for await (const _ of left.execution.rows()) break;
+    left.control.calls.length = 0;
+
+    for (const controller of [first, second, third, fourth]) {
+      expect(watching(controller.signal)).toBe(1);
+      controller.abort();
+    }
+    for (const { control } of [read, collected, failed, left]) expect(control.calls).toEqual([]);
   });
 });
 

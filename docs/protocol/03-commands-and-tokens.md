@@ -63,7 +63,10 @@ cited as `CAP-jconnect`, `CAP-jtds`, `CAP-isql`.
    `ATTNACK` header bit) whose last token is `DONE` with `DONE_ATTN` (0x20). It stops on a
    token boundary, so you can keep parsing and discard until that DONE. An attention sent when
    the connection is idle still produces exactly one ack message that must be consumed
-   (LIVE L6).
+   (LIVE L6). **The ack does not leave the connection in step**: afterwards ASE sometimes sends
+   one more `DONE` nobody asked for, or throws the next request away and answers it with a bare
+   `DONE` (LIVE L18). After every ack, send a probe whose answer is unmistakable and read until
+   it is answered (§8.4).
 8. **Streaming.** ASE only flushes when a packet is full or the request ends (LIVE L11), so
    row streaming granularity is one packet; plain language results + socket back-pressure are
    enough for a v1. Cursors (§9) and bulk copy (§10) can wait; for fast multi-row inserts the
@@ -854,6 +857,13 @@ Options (spec numbering — **verified** for the ones marked ✓):
   textsize / rowcount / isolation before a query; and a parse-free ping (AdoNetCore pings with
   `LIST STAT_TIME`, `adonet/Internal/InternalConnection.cs:266`). Plain SQL `set …` is equivalent
   and more readable; prefer it in the post-login batch.
+* **`LIST` is the driver's `ping()`** (M6.2): `A6 03 00 03 03 00` (`LIST STAT_TIME`) is answered
+  with `OPTIONCMD(INFO, 3, 00)` + `DONE(FINAL)` in well under a millisecond. LIVE L18, 16.0 and
+  15.7, for options 1-5, 7, 8, 13, 14, 18, 21, 25 and 35: the server answers under `set noexec
+  on` and `set parseonly on` (where a `select` or a `print` returns a bare `DONE`), begins no
+  transaction in chained mode, and leaves an open transaction as it is (the `DONE` keeps
+  `INXACT`). A SQL ping can promise none of that: on 15.7 `select @@trancount` itself begins a
+  transaction in chained mode.
 
 ---
 
@@ -877,23 +887,56 @@ Options (spec numbering — **verified** for the ones marked ✓):
   `RETURNSTATUS(0)`, `DONEINPROC` and then `DONE(ATTN)`.
 * Latency: the ack for a `waitfor` arrived within ~10 ms; while streaming a large result ASE
   first flushed the packet it was building (plus at most one more) before the ack.
+* ASE 15.7 acknowledges the same way (LIVE L18): `DONE(ATTN)`, never ATTNACK, token-aligned.
+  In several thousand cancels of large results on each server, with rows spanning packets,
+  the cut stream parsed, **except while the server converts a `text` value** (LIVE L18, found
+  by the M6.2 review, both servers): with a client charset other than the server's, a cancel
+  that lands in a `text` value spanning packets leaves the rest of the message unparseable in
+  most cases (36 of 40 with 30 KB values, 15 of 60 with 3 KB, none at 1 KB or less). The value
+  in flight is zero-filled to its declared length and what follows is out of place. `image`,
+  `unitext` and unconverted `text` were fine. **The message still ends with `DONE(ATTN)`, its
+  last 9 bytes**, 100 of 100: so a driver dropping a cancelled response must fall back to the
+  spec's tail check rather than fail (§8.2 step 3).
+* The `DONE(ATTN)` carries the transaction state: `0x24` (`INXACT|ATTN`) inside a transaction,
+  `0x20` outside, and so do the `DONE`s after it (LIVE L18). **Stopping a statement that
+  changes data can roll the whole transaction back** (LIVE L18, found by the M6.2 review, both
+  servers): an `update`, `delete` or `insert … select` inside `begin tran` cancelled mid-way
+  was acknowledged with `DONE(ATTN)` status `0x20`, TranState 3 (aborted), `@@trancount` 0,
+  and the rows the transaction had written before it were gone. No EED says so. Sometimes
+  only the statement is undone instead (status `0x34`, TranState 4: the transaction goes on).
+  Cancelling a `waitfor` or a `select` left the transaction open every time.
+* The attention's status byte makes no difference: `0x05`, `0x01` and `0x04` were handled alike
+  on both servers, §8.4's behaviour included (LIVE L18).
 
 ### 8.2 Driver algorithm
 
-1. On cancel (user request, timeout, or iterator abandoned): if a request is outstanding and no
-   attention is pending, send the attention packet; set `attentionPending`.
+As implemented (`src/session/session.ts`, M6.2):
+
+1. On cancel (user request, timeout, aborted signal, iterator abandoned): if the request's
+   response is still being read and no attention is pending, send the attention packet. A
+   request still queued is just never sent. **Never send an attention when nothing is in
+   flight**: it is acknowledged all the same (§8.3), which would have to be read.
 2. Keep reading and **parsing** tokens but discard rows/messages (you still need format state
-   and EOM tracking). Each time an EOM-terminated message ends, check whether its last token
-   was a DONE-family token with `DONE_ATTN`:
-   * yes → the connection is idle again; resolve the cancel; the request ends as "cancelled";
+   and EOM tracking; an `ENVCHANGE` still applies, as the request did run that far). Each time
+   an EOM-terminated message ends, check whether it held a DONE-family token with `DONE_ATTN`:
+   * yes → the attention is acknowledged: go to step 4;
    * no → this was the (already complete) response of the request; keep reading — **one more
      message containing the DONE(ATTN) will follow**.
-3. Defensive extras for other servers/versions: also treat a packet header with `ATTNACK`
-   (0x02) as the acknowledgement (then discard the rest of that message); if a message does not
-   parse, fall back to the spec's tail check (last 9 bytes of the EOM message =
-   `FD xx2x …`).
-4. If no acknowledgement arrives within a grace period (e.g. 5–30 s, configurable), destroy the
-   socket; the session is unusable.
+3. A message being dropped that **doesn't parse** (§8.1: a converted `text` value cut short):
+   stop parsing it, and when it ends look at its last 9 bytes, the spec's tail check. A
+   DONE-family token with `DONE_ATTN` there is the acknowledgement (the driver takes the
+   transaction state from it); then reset the parser, whose errors are otherwise sticky, and
+   go on to step 4. Without it, the parse error stands (`EPROTOCOL`). Only the dropped
+   response gets this leeway: the probes' answers must parse. Defensively, for other
+   servers/versions: a packet header with `ATTNACK` (0x02) counts as the acknowledgement too.
+4. **Get back in step (§8.4)**: send a probe, and another for every message that doesn't answer
+   one, until a probe is answered; then read the answers to the probes sent after it. Only then
+   is the connection idle: the request ends as "cancelled".
+5. If steps 2-4 take longer than a grace period (`cancelTimeoutMs`, 5 s by default), destroy
+   the socket; the session is unusable (`ECANCEL_TIMEOUT`).
+
+A `DONE` with `DONE_ATTN` when no attention was sent is a protocol error (`EPROTOCOL`), never a
+response: taking it for one would put every later request one answer out of step.
 
 ### 8.3 Edge cases (LIVE L6)
 
@@ -901,16 +944,74 @@ Options (spec numbering — **verified** for the ones marked ✓):
 |---|---|
 | Attention while the connection is idle (previous response fully read) | replied with a separate message `DONE(ATTN)` (count from the last statement). The client must consume it before or as part of the next request — so never send an attention when idle, or track it as pending |
 | Request completes just as the attention is sent (race) | two messages: the normal complete response, then `DONE(ATTN)` |
-| Attention during `waitfor` | immediate `DONE(ATTN)` |
+| Attention during `waitfor` | immediate `DONE(ATTN)`; **but now and then only when the `waitfor` ends** (L18, both servers: 16 of 3 000 `waitfor delay '00:00:03'` cancelled in the same tick as the send or the next, acknowledged after ~2.95 s; none of 300 cancelled 0-100 ms later). Sending the attention again every 300 ms didn't hurry it (25 of 3 000, all still at the end). A driver has to wait, or give up after its cancel timeout |
 | Attention during a large select | ≤ 2 more full packets, then `… ROW DONE(ATTN)` in the final packet |
-| Next request after an acknowledged cancel | works normally |
+| Next request after an acknowledged cancel | usually works normally; **not always**: §8.4 |
+| Attention in the same TCP write as a one-packet request (L18) | 16.0 and 15.7: a lone `DONE(ATTN)`, the request never run; or, when the server was quicker, the whole response and then `DONE(ATTN)` in a message of its own |
+| Attention while the server still reads a multi-packet request (L18; the spec says it reads to EOM first, FS p.22) | **the request is cut short** at a packet boundary. 16.0: `EED 4224` "An interruption occurred…" (class 16) + `EED 3618` (class 10) + `DONE(ERROR\|ATTN)`, or the error of parsing the truncated text (113 for a comment left open, 105 for a string) + `DONE(ERROR\|ATTN)`. 15.7: a lone `DONE(ATTN)`. **Nothing of the cut request runs**: a statement built so that any truncation at a packet boundary would insert a row inserted none in 600 cancels on each server, ATTN sent 0-15 ms after the request. An open transaction stays open (`INXACT` on the ack), despite 3618's wording |
+| Attention during a transaction (L18) | while a `waitfor` or `select` runs: `DONE(INXACT\|ATTN)`, `@@trancount` unchanged. While DML runs: often the whole transaction is rolled back, `DONE(ATTN)` with TranState 3 and no `INXACT`, no message (§8.1) |
 
-Notes: a cancel does not undo work already done — earlier statements of the batch and a
-transaction's state remain (cursors: the spec recommends `CURINFO(INQUIRE)` afterwards,
-FS p.22–23). AdoNetCore treats a header with ATTN/ATTNACK as "cancelled" and synthesises a
+Notes: a cancel does not undo statements that had finished, but it can roll back the
+transaction they ran in (above); a driver should say so when a transaction open before the
+request is gone after it (the driver adds it to the cancel's error message). Cursors: the spec
+recommends `CURINFO(INQUIRE)` afterwards (FS p.22–23). AdoNetCore treats a header with ATTN/ATTNACK as "cancelled" and synthesises a
 `DONE(ATTN)` (`adonet/Internal/TokenReceiveStream.cs:190`, `adonet/Internal/TokenReader.cs:41-49`);
 with ASE 16 that header bit never comes, so it relies on the real DONE. FreeTDS's TDS 5 cancel
 handling just reads until a DONE with the cancelled flag (`freetds/src/tds/token.c:2560-2590`).
+
+### 8.4 After the acknowledgement: getting back in step (LIVE L18)
+
+**The acknowledgement is not always the last thing the server says about a cancel**, and a
+driver that sends its next request straight after it will sometimes read the wrong answer.
+Seen on both servers, with every attention status byte, with jConnect-style timing or not:
+
+| Server | What happens after `DONE(ATTN)` | When |
+|---|---|---|
+| ASE 15.7 | **one more message, a bare `DONE(FINAL)` nobody asked for**, within ~10 ms (`INXACT` set inside a transaction) | after a cut multi-packet request (13-25 % of them), and now and then after a cancel in the middle of a result or of a one-packet request (1-6 %) |
+| ASE 15.7 | **the next LANGUAGE command is thrown away**, answered with a bare `DONE(FINAL)`: no rows, no error, nothing run. An OPTIONCMD sent before it is answered normally and doesn't clear the state | after a request cut short inside a string literal (every time, 140 of 140; with the stray `DONE` on top in 10 more) |
+| ASE 16.0 | **the next request of any kind is thrown away**, answered with a bare `DONE(FINAL)` (seen for LANGUAGE and OPTIONCMD); it stays so until a request arrives, however long that takes | 1-8 % of cancels of every kind: a `waitfor`, a one-row select, the middle of a result, a cut request |
+
+Taken for the next request's response, the stray `DONE` leaves every later request reading the
+answer to the one before it; a request thrown away is an `insert` that silently never ran.
+Neither server says anything else, and the count of such cancels is far from negligible: in
+1 200 cancels per server across request kinds, 2-10 % needed more than one probe (below).
+
+The remedy is a round trip whose answer can't be mistaken, after every acknowledgement:
+
+1. Send a **probe**: `select @sybase_ase_node_sync_<n>`, a variable that was never declared,
+   numbered as no probe of the session before it.
+2. Its answer is `EED 137` (class 15) "Must declare variable '@sybase_ase_node_sync_<n>'." +
+   `DONE(ERROR)`: recognised by the message number and the name in its text (a message's
+   wording follows the session's language; the name in it is the request's own).
+3. A message that answers no probe (the stray `DONE`, or the bare `DONE` that stands for a
+   probe thrown away) → send the next probe. Give up after a few (the driver: 6; the servers
+   needed 3 at most, for a stray `DONE` and a discarded probe together).
+4. Once probe k is answered, the server is past whatever it was doing: read one more message
+   for each probe sent after k (each is answered normally), and the connection is in step.
+
+Why that statement: it has to be a **language command** (an OPTIONCMD probe is answered by
+15.7 while the next language command is still thrown away), and it has to be answered
+whatever state the session is in. A compile error is: 137 comes back, identically on both
+servers, under `set noexec on`, `set parseonly on`, `set fmtonly on`, `set nocount on`, `set
+rowcount 1`, in chained mode (no transaction begins: the `DONE` has no `INXACT`) and inside a
+transaction (which stays open and usable, `@@transtate` 0). A probe that has to *run* (`select
+<nonce>`, `print`) returns nothing under `noexec` or `parseonly`, and in chained mode a
+`select <nonce>` begins a transaction on 15.7 (not on 16.0).
+
+Evidence the probes suffice (the driver against both servers, `test/integration/cancel.test.ts`
+runs a smaller version): 1 200 cancels per server (cut language requests, cut RPCs with a
+15 KB parameter, language requests with parameters, a large result, `waitfor`, one-row selects,
+leaving a streaming loop), each followed by a request with a marker of its own, as a language
+command, an RPC or a language command with parameters in turn. Every marker came back in its
+own response. Probes needed per cancel: 16.0: one in 92-98 %, two otherwise. 15.7: one in
+94-100 % except after a request cut inside a string (two in 93 %, three in 7 %).
+`test/fixtures/captures/driver/` holds one recorded session for each behaviour.
+
+The probe leaves `@@error` at 137 for the next batch to read; nothing else of the session
+changes (`@@transtate`, `@@trancount`, options).
+
+SAP's own client doesn't do this: jConnect sends its next request straight after the
+`DONE(ATTN)` (`jconnect/cancel.jsonl`), so it is presumably exposed.
 
 ---
 
@@ -1133,9 +1234,9 @@ rows, 193 MB without pausing).
 | V2 | Does severity ≥ 19/20 close the connection, and what tokens precede the close? | `raiserror` cannot exceed 16; use a fatal condition in a scratch DB. **Partly answered (LIVE, 16.0 and 15.7):** `kill <spid>` from a second session makes the server close an idle session's TCP connection with no token first, so the client sees only the close (integration test "a killed session"). A session killed mid-request is still to check |
 | V3 | Effect of `TDS_RES_CUMULATIVE_DONE` (71) and `TDS_DONE_CUMULATIVE` (0x80) | granted but no difference in L16; try nested procs with `set nocount on`, and multi-row RPC batches (`TDS_REQ_RPC_BATCH` was refused) |
 | V4 | Can `TDS_EED_INFO` (status 2) appear without HA/cluster features? | only with `TDS_CAP_CLUSTERFAILOVER`; needs a cluster edition — out of scope; keep the "hide" rule |
-| V5 | ASE 15.x behaviour for the same matrix (ROWFMT2 default, RETURNVALUE, attention ack, transtate encoding) | rerun Appendix A experiments against an ASE 15.7 image if one is available |
+| V5 | ASE 15.x behaviour for the same matrix (ROWFMT2 default, RETURNVALUE, attention ack, transtate encoding) | rerun Appendix A experiments against an ASE 15.7 image if one is available. **Attention answered (LIVE L18):** 15.7 acknowledges as 16.0 does, and differs in what follows the ack (§8.4) |
 | V6 | Behaviour of `TDS_DYNAMIC_SUPPRESS_FMT` with `TDS_RES_SUPPRESS_FMT` (62) and `TDS_DYNAMIC_SUPPRESS_PARAMFMT` (104) | prepare, execute twice with the bits set, check whether ROWFMT2 is omitted / PARAMFMT may be omitted (jConnect does the latter) |
-| V7 | Attention while the client is still *sending* a large request (multi-packet LANGUAGE) | send half of a 100 KB request, then ATTN with EOM; FS p.22 says the server reads to EOM first |
+| V7 | ~~Attention while the client is still *sending* a large request (multi-packet LANGUAGE)~~ | **Answered (LIVE L18, 16.0 and 15.7)** for an attention that follows the whole request: the server does *not* read to EOM first (FS p.22). It cuts the request short, runs nothing of it, and may then answer out of step (§8.3, §8.4). The driver never puts an attention between the packets of a request, so a request truncated by the client itself stays untested |
 | V8 | Statement-cache interaction: are parameterized language batches with different literal types cached separately? | `sp_configure 'statement cache size'`, run the same parameterized text twice, check `sp_monitorconfig 'statement cache size'` / `monCachedStatement` |
 | V9 | ~~Whether `PARAMFMT` (narrow) from the client is enough for long strings (>255) or PARAMFMT2 is required~~ | **Answered (LIVE, M5.3, 16.0 and 15.7):** PARAMFMT is enough. A LONGCHAR or LONGBINARY parameter is cut to 16 384 bytes under either format (70 000 bytes sent in each), so values past that go as BLOB, which PARAMFMT describes too (02 §3.9, §3.13) |
 | V10 | Exact meaning of `0x10` (UPDATABLE) on ordinary ROWFMT2 columns | compare with a read-only view and an updatable cursor |
@@ -1162,6 +1263,7 @@ rows, 193 MB without pausing).
 | L14 | ROWFMT2 label/catalog/schema/table/column fields | §5.1 |
 | L15 | chained mode: select/insert/commit, `set chained` in tran, ATTN during RPC | §11.4, §8.1 |
 | L16 | response cap 71 (CUMULATIVE_DONE) vs none, DML batch and RPC | no observable difference |
+| L18 | (M6.2, 16.0 and 15.7; `tools/tdsprobe`, then the driver) attention: status bytes 0x01/0x04/0x05; in the same write as a request of 1, 2, 5 and 42 packets and 0.3-15 ms after it; inside a transaction; while idle; racing completion; in the middle of results; what follows the ack (stray DONE, discarded requests), with OPTIONCMD and SQL probes; OPTIONCMD LIST and `select @undeclared` under noexec, parseonly, fmtonly, chained mode, in a transaction | §7.2, §8.1, §8.3, §8.4; the ack keeps INXACT; a cut request never runs; the connection is in step only after a probe is answered |
 | L17 | (M5.4, 16.0 and 15.7) DBRPC: output order, names and case, unflagged and wrongly flagged outputs, in/out values, declared sizes (VARCHAR/LONGCHAR/CHAR/NUMN/LONGBINARY) of outputs, RETURNVALUE without WIDETABLE, nested procedures, errors (raiserror, dup key, 249, 241, 201, 2812), DBRPC2 and qualified names, BLOB parameters by usertype, bit parameters, numeric parameters of other sizes named and positional into a table | §3.1-3.3; BLOBs need usertype 19/20/36 in a call; bit is never NULL; 16.0 misreads named numerics of another size |
 
 ## Appendix B — capabilities used by the probe

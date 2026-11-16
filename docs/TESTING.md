@@ -60,6 +60,16 @@ const server = new FakeServer((message, index) =>
               : { packets: serverMessage([doneBytes('le')]) });
 const conn = await connect({ host: 'fake', user: 'u', socket: server.socket });
 server.received; // the client's messages: type, payload, packet lengths
+
+// The same with the login, setup and logout already scripted
+// (test/helpers/connections.ts): `answer` gets each request's SQL and
+// returns its response's tokens, or null to stay silent, as a `waitfor`
+// would. It acknowledges an attention and answers the probe after it the
+// way ASE does, unless told otherwise (a stray DONE, a probe thrown away).
+const server = scripted((sql) => (sql.startsWith('waitfor') ? null : [doneBytes('le')]), {
+  attention: () => [[doneBytes('le', DoneStatus.ATTN)], [doneBytes('le')]],
+});
+sent(server); // ['waitfor ...', 'ATTN', 'SYNC 1', 'SYNC 2']: what the client sent, in words
 ```
 
 `drainAll` adapts any parser with `push(chunk)` / `next()`; for another
@@ -84,7 +94,9 @@ Golden byte streams recorded from SAP's own clients live in
 per TDS packet, see `tools/capture-proxy.mjs`). Clients: `isql` (Open Client
 16), `jconnect` (jConnect 16, big-endian session), `jtds` (jTDS 1.3.1), and
 `node-spike` (the due-diligence spike's golden login, encrypted login and
-attention).
+attention), and `driver` (this driver's own cancels on 16.0 and 15.7,
+recorded with `captureTraffic()`: what ASE does after an attention,
+docs/protocol/03 §8.4).
 
 - **Server→client replay**: feed the recorded responses through
   `PacketReader` + `TokenStreamParser` and assert the decoded tokens and
@@ -104,6 +116,12 @@ attention).
   DBRPC request in the captures byte for byte, and
   `test/unit/procedure.test.ts` sends `capture_p`'s call as jConnect and jTDS
   did and replays their responses.
+
+  Cancels: `test/unit/cancel.test.ts` replays the clients' `cancel`
+  captures (the request gets its recorded `DONE(ATTN)` once the driver's
+  attention arrives) and the driver's own, message for message: each
+  message the driver sends gets what the server sent before the driver's
+  next one, and the driver must send again exactly what it sent then.
 
 To add or refresh fixtures: start the test server, run
 `tools/capture-reference.sh <client> <scenario>`, review the diff, and commit

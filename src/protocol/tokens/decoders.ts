@@ -20,6 +20,7 @@ import { decodeError, decodeInfo, type ErrorInfoToken } from './error-info.ts';
 import { TokenCode } from './index.ts';
 import { decodeLoginAck, type LoginAckToken } from './loginack.ts';
 import { decodeMsg, type MsgToken } from './msg.ts';
+import { decodeOptionCmd, type OptionCmdToken } from './optioncmd.ts';
 import { decodeOrderBy, decodeOrderBy2, type OrderByToken } from './orderby.ts';
 import { decodeParamFmt, decodeParamFmt2, type ParamFormatToken } from './paramfmt.ts';
 import { decodeParams, type ParamsToken } from './params.ts';
@@ -43,6 +44,7 @@ export type Token =
   | ErrorInfoToken
   | LoginAckToken
   | MsgToken
+  | OptionCmdToken
   | OrderByToken
   | ParamFormatToken
   | ParamsToken
@@ -72,6 +74,7 @@ export const TOKEN_DECODERS: ReadonlyMap<number, TokenDecoder<Token>> = new Map<
   [TokenCode.KEY, decodeKey],
   [TokenCode.LOGINACK, decodeLoginAck],
   [TokenCode.MSG, decodeMsg],
+  [TokenCode.OPTIONCMD, decodeOptionCmd],
   [TokenCode.ORDERBY, decodeOrderBy],
   [TokenCode.ORDERBY2, decodeOrderBy2],
   [TokenCode.PARAMFMT, decodeParamFmt],

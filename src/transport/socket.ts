@@ -23,14 +23,19 @@ export type SocketFactory = (options: SocketOptions) => Promise<Duplex>;
 
 /**
  * Opens the stream: with `factory` if given, else a TCP connection with
- * Nagle off (requests are whole messages written at once). Rejects with
- * `ECONNECT`, or with `signal.reason` once the signal aborts; a stream that
- * opens after that is destroyed.
+ * Nagle off (requests are whole messages written at once) and, when
+ * `keepAliveDelayMs` is given, TCP keepalive probes after that long idle.
+ * Rejects with `ECONNECT`, or with `signal.reason` once the signal aborts;
+ * a stream that opens after that is destroyed.
  */
-export async function openStream(options: SocketOptions, factory?: SocketFactory): Promise<Duplex> {
+export async function openStream(
+  options: SocketOptions,
+  factory?: SocketFactory,
+  keepAliveDelayMs?: number,
+): Promise<Duplex> {
   const { host, port, signal } = options;
   signal.throwIfAborted();
-  if (factory === undefined) return await openTcp(options);
+  if (factory === undefined) return await openTcp(options, keepAliveDelayMs);
   let stream: Duplex;
   try {
     stream = await untilAborted(factory(options), signal, (late) => late.destroy());
@@ -50,7 +55,10 @@ export async function openStream(options: SocketOptions, factory?: SocketFactory
   return stream;
 }
 
-function openTcp({ host, port, signal }: SocketOptions): Promise<Duplex> {
+function openTcp(
+  { host, port, signal }: SocketOptions,
+  keepAliveDelayMs: number | undefined,
+): Promise<Duplex> {
   return new Promise((resolve, reject) => {
     const socket = tcpConnect({ host, port });
     const settle = (): void => {
@@ -61,6 +69,7 @@ function openTcp({ host, port, signal }: SocketOptions): Promise<Duplex> {
     const onConnect = (): void => {
       settle();
       socket.setNoDelay(true);
+      if (keepAliveDelayMs !== undefined) socket.setKeepAlive(true, keepAliveDelayMs);
       resolve(socket);
     };
     const onError = (error: Error): void => {
