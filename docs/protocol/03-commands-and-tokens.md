@@ -889,9 +889,22 @@ Options (spec numbering — **verified** for the ones marked ✓):
   first flushed the packet it was building (plus at most one more) before the ack.
 * ASE 15.7 acknowledges the same way (LIVE L18): `DONE(ATTN)`, never ATTNACK, token-aligned.
   In several thousand cancels of large results on each server, with rows spanning packets,
-  the cut stream always parsed.
+  the cut stream parsed, **except while the server converts a `text` value** (LIVE L18, found
+  by the M6.2 review, both servers): with a client charset other than the server's, a cancel
+  that lands in a `text` value spanning packets leaves the rest of the message unparseable in
+  most cases (36 of 40 with 30 KB values, 15 of 60 with 3 KB, none at 1 KB or less). The value
+  in flight is zero-filled to its declared length and what follows is out of place. `image`,
+  `unitext` and unconverted `text` were fine. **The message still ends with `DONE(ATTN)`, its
+  last 9 bytes**, 100 of 100: so a driver dropping a cancelled response must fall back to the
+  spec's tail check rather than fail (§8.2 step 3).
 * The `DONE(ATTN)` carries the transaction state: `0x24` (`INXACT|ATTN`) inside a transaction,
-  `0x20` outside, and so do the `DONE`s after it (LIVE L18). A cancel doesn't roll back.
+  `0x20` outside, and so do the `DONE`s after it (LIVE L18). **Stopping a statement that
+  changes data can roll the whole transaction back** (LIVE L18, found by the M6.2 review, both
+  servers): an `update`, `delete` or `insert … select` inside `begin tran` cancelled mid-way
+  was acknowledged with `DONE(ATTN)` status `0x20`, TranState 3 (aborted), `@@trancount` 0,
+  and the rows the transaction had written before it were gone. No EED says so. Sometimes
+  only the statement is undone instead (status `0x34`, TranState 4: the transaction goes on).
+  Cancelling a `waitfor` or a `select` left the transaction open every time.
 * The attention's status byte makes no difference: `0x05`, `0x01` and `0x04` were handled alike
   on both servers, §8.4's behaviour included (LIVE L18).
 
@@ -909,9 +922,13 @@ As implemented (`src/session/session.ts`, M6.2):
    * yes → the attention is acknowledged: go to step 4;
    * no → this was the (already complete) response of the request; keep reading — **one more
      message containing the DONE(ATTN) will follow**.
-3. Defensively, for other servers/versions: a packet header with `ATTNACK` (0x02) counts as the
-   acknowledgement too. (The spec's tail check for a message that doesn't parse, last 9 bytes =
-   `FD xx2x …`, isn't implemented: ASE's cut streams always parsed, §8.1.)
+3. A message being dropped that **doesn't parse** (§8.1: a converted `text` value cut short):
+   stop parsing it, and when it ends look at its last 9 bytes, the spec's tail check. A
+   DONE-family token with `DONE_ATTN` there is the acknowledgement (the driver takes the
+   transaction state from it); then reset the parser, whose errors are otherwise sticky, and
+   go on to step 4. Without it, the parse error stands (`EPROTOCOL`). Only the dropped
+   response gets this leeway: the probes' answers must parse. Defensively, for other
+   servers/versions: a packet header with `ATTNACK` (0x02) counts as the acknowledgement too.
 4. **Get back in step (§8.4)**: send a probe, and another for every message that doesn't answer
    one, until a probe is answered; then read the answers to the probes sent after it. Only then
    is the connection idle: the request ends as "cancelled".
@@ -927,16 +944,17 @@ response: taking it for one would put every later request one answer out of step
 |---|---|
 | Attention while the connection is idle (previous response fully read) | replied with a separate message `DONE(ATTN)` (count from the last statement). The client must consume it before or as part of the next request — so never send an attention when idle, or track it as pending |
 | Request completes just as the attention is sent (race) | two messages: the normal complete response, then `DONE(ATTN)` |
-| Attention during `waitfor` | immediate `DONE(ATTN)` |
+| Attention during `waitfor` | immediate `DONE(ATTN)`; **but now and then only when the `waitfor` ends** (L18, both servers: 16 of 3 000 `waitfor delay '00:00:03'` cancelled in the same tick as the send or the next, acknowledged after ~2.95 s; none of 300 cancelled 0-100 ms later). Sending the attention again every 300 ms didn't hurry it (25 of 3 000, all still at the end). A driver has to wait, or give up after its cancel timeout |
 | Attention during a large select | ≤ 2 more full packets, then `… ROW DONE(ATTN)` in the final packet |
 | Next request after an acknowledged cancel | usually works normally; **not always**: §8.4 |
 | Attention in the same TCP write as a one-packet request (L18) | 16.0 and 15.7: a lone `DONE(ATTN)`, the request never run; or, when the server was quicker, the whole response and then `DONE(ATTN)` in a message of its own |
 | Attention while the server still reads a multi-packet request (L18; the spec says it reads to EOM first, FS p.22) | **the request is cut short** at a packet boundary. 16.0: `EED 4224` "An interruption occurred…" (class 16) + `EED 3618` (class 10) + `DONE(ERROR\|ATTN)`, or the error of parsing the truncated text (113 for a comment left open, 105 for a string) + `DONE(ERROR\|ATTN)`. 15.7: a lone `DONE(ATTN)`. **Nothing of the cut request runs**: a statement built so that any truncation at a packet boundary would insert a row inserted none in 600 cancels on each server, ATTN sent 0-15 ms after the request. An open transaction stays open (`INXACT` on the ack), despite 3618's wording |
-| Attention during a transaction (L18) | `DONE(INXACT\|ATTN)`; `@@trancount` unchanged; statements before the cancelled one stay done |
+| Attention during a transaction (L18) | while a `waitfor` or `select` runs: `DONE(INXACT\|ATTN)`, `@@trancount` unchanged. While DML runs: often the whole transaction is rolled back, `DONE(ATTN)` with TranState 3 and no `INXACT`, no message (§8.1) |
 
-Notes: a cancel does not undo work already done — earlier statements of the batch and a
-transaction's state remain (cursors: the spec recommends `CURINFO(INQUIRE)` afterwards,
-FS p.22–23). AdoNetCore treats a header with ATTN/ATTNACK as "cancelled" and synthesises a
+Notes: a cancel does not undo statements that had finished, but it can roll back the
+transaction they ran in (above); a driver should say so when a transaction open before the
+request is gone after it (the driver adds it to the cancel's error message). Cursors: the spec
+recommends `CURINFO(INQUIRE)` afterwards (FS p.22–23). AdoNetCore treats a header with ATTN/ATTNACK as "cancelled" and synthesises a
 `DONE(ATTN)` (`adonet/Internal/TokenReceiveStream.cs:190`, `adonet/Internal/TokenReader.cs:41-49`);
 with ASE 16 that header bit never comes, so it relies on the real DONE. FreeTDS's TDS 5 cancel
 handling just reads until a DONE with the cancelled flag (`freetds/src/tds/token.c:2560-2590`).
@@ -988,6 +1006,9 @@ command, an RPC or a language command with parameters in turn. Every marker came
 own response. Probes needed per cancel: 16.0: one in 92-98 %, two otherwise. 15.7: one in
 94-100 % except after a request cut inside a string (two in 93 %, three in 7 %).
 `test/fixtures/captures/driver/` holds one recorded session for each behaviour.
+
+The probe leaves `@@error` at 137 for the next batch to read; nothing else of the session
+changes (`@@transtate`, `@@trancount`, options).
 
 SAP's own client doesn't do this: jConnect sends its next request straight after the
 `DONE(ATTN)` (`jconnect/cancel.jsonl`), so it is presumably exposed.
