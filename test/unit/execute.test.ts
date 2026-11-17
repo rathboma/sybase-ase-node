@@ -240,7 +240,9 @@ describe('execute()', () => {
       })(),
     );
     expect(kinds).toEqual(['columns', 'row', 'row', 'done']);
-    expect(error).toMatchObject({ code: 'EPROTOCOL' });
+    // A disconnect, as when ASE closes a killed session's connection mid-send.
+    expect(error).toMatchObject({ code: 'ECLOSED', cause: { code: 'EPROTOCOL' } });
+    expect(error.message).toMatch(/^the server closed the connection part-way through a message/);
     expect(error.message).toMatch(/inside a message/);
     expect(conn.state).toBe('closed');
   });

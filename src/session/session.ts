@@ -370,6 +370,8 @@ export class Session {
   private tail: Promise<unknown> = Promise.resolve();
   private closing: Promise<void> | undefined;
   private readonly closed = Promise.withResolvers<void>();
+  /** Why the session closed, once it has: `undefined` after `close()` or a `destroy()` without reason. */
+  private closeReason: AseError | undefined;
 
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
@@ -804,6 +806,8 @@ export class Session {
     sql: string | undefined,
     read: (payload: Uint8Array) => Promise<() => T>,
   ): Promise<T> {
+    // A request queued behind the close: it fails as never sent, whatever its values.
+    if (this.state === 'closed') throw this.closedError();
     const busy = this.currentState === 'ready';
     if (busy) this.setState('busy');
     try {
@@ -922,7 +926,10 @@ export class Session {
     const tokens = await this.language('select @@client_csname');
     const row = tokens.find((t): t is RowToken => t.type === 'ROW');
     if (row === undefined) {
-      throw new AseError('EPROTOCOL', 'the server sent no row for select @@client_csname');
+      // Nothing after could be read right; and an EPROTOCOL connection is never reused.
+      const error = new AseError('EPROTOCOL', 'the server sent no row for select @@client_csname');
+      this.destroy(error);
+      throw error;
     }
     const [value] = row.values;
     const name = typeof value === 'string' ? value.trim() : this.serverCharset;
@@ -1004,9 +1011,7 @@ export class Session {
     types: TypeMapping = DEFAULT_TYPE_MAPPING,
     turn?: Turn,
   ): Promise<void> {
-    if (this.currentState === 'closed') {
-      return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
-    }
+    if (this.currentState === 'closed') return Promise.reject(this.closedError());
     return new Promise((resolve, reject) => {
       this.pending = {
         onToken,
@@ -1269,8 +1274,21 @@ export class Session {
     if (debug !== undefined && from !== to) emitDebug(debug, { kind: 'state', from, to });
   }
 
+  /**
+   * What a request fails with once the session has closed: `ECLOSED`,
+   * saying why it closed when something failed, that error as its cause.
+   */
+  private closedError(): AseError {
+    const reason = this.closeReason;
+    if (reason === undefined) return new AseError('ECLOSED', 'the connection is closed');
+    return new AseError('ECLOSED', `the connection is closed: ${reason.message}`, {
+      cause: reason,
+    });
+  }
+
   private finish(error: AseError | undefined): void {
     if (this.currentState === 'closed') return;
+    this.closeReason = error;
     // First: nothing is in flight any more, whoever hears of the close.
     const pending = this.pending;
     this.pending = undefined;

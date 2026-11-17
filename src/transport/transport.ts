@@ -19,9 +19,12 @@ export interface TransportHandler {
    */
   packet(packet: Packet): void;
   /**
-   * The stream ended by itself: `error` says why when it failed (`ESOCKET`,
-   * or `EPROTOCOL` for bytes that aren't TDS), and is `undefined` when the
-   * server simply closed it. Called at most once, and never after `destroy()`.
+   * The stream ended by itself: `error` says why when it failed (`ESOCKET`;
+   * `ECLOSED` when the server closed it part-way through a packet or a
+   * message, as ASE does to a session killed while it sends; `EPROTOCOL`
+   * for bytes that aren't TDS), and is `undefined` when the server simply
+   * closed it between messages. Called at most once, and never after
+   * `destroy()`.
    */
   closed(error: AseError | undefined): void;
 }
@@ -186,10 +189,17 @@ export class Transport {
     }
     let error: AseError | undefined;
     try {
-      // A server that stops in the middle of a packet or a message.
       this.reader.end();
     } catch (thrown) {
-      error = thrown as AseError;
+      // A server that stops in the middle of a packet or a message: a
+      // disconnect (ASE closes a killed session's connection wherever it
+      // is, LIVE), not bytes that aren't TDS. Those fail as they arrive.
+      const detail = describe(thrown);
+      error = new AseError(
+        'ECLOSED',
+        `the server closed the connection part-way through a message (${detail})`,
+        { cause: thrown },
+      );
     }
     this.finish(error);
   }

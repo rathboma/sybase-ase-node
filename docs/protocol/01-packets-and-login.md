@@ -719,6 +719,7 @@ Then run the identical TDS code on the TLS socket. Because SSL ports are separat
 - **Server:** `DONE(FINAL)`, for example `fd 00 00 02 00 01 00 00 00`, then it **closes the TCP connection** (LIVE). Read the DONE, wait briefly for the FIN, then destroy the socket.
 - **LIVE:** a header-only `TDS_BUF_LOGOUT` (0x0D) packet also gets `DONE(FINAL)`, but no reference client uses it.
 - Logout is only legal while idle. If a request is in flight, cancel it first (§10), or simply destroy the socket.
+- **LIVE (16.0 SP03 and 15.7):** a session ended from elsewhere (`kill <spid>` by `sa`) gets **no message**: the server closes the connection with a FIN wherever it is. During a `waitfor` the stream just ends. While it is sending a result, it stops part-way through a message (seen at byte 1 262 528 of a 400 000-row select on 16.0, 4 395 774 on 15.7: the last packet without EOM). So a stream that ends inside a packet or a message is a disconnect, not malformed TDS: the driver reports `ECLOSED` (with the framing detail as the cause), and keeps `EPROTOCOL` for bytes that can't be TDS, which fail as soon as their header is read (M6.3, D42).
 
 ---
 
