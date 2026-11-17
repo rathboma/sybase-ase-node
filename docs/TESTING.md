@@ -19,7 +19,29 @@ Pure tests of the sans-I/O core (`src/protocol`, `src/types`, `src/charset`,
   (`test/helpers/chunked.ts`) instead of writing ad-hoc loops.
 - **Fuzz/robustness**: random truncation and corruption of fixtures must
   produce an `EPROTOCOL` error (or `NEED_MORE_DATA` for truncation), never an
-  infinite loop or an uncaught exception.
+  infinite loop or an uncaught exception. `test/unit/fuzz/` (M6.3, fast-check):
+  - `protocol.test.ts` takes every capture's server side, corrupts it (bytes
+    flipped or set to edge values, junk inserted, bytes dropped, the end cut
+    off) either as received, framing and all, or in one message's payload
+    framed again, so the corruption reaches the tokens; feeds it through
+    `PacketReader` and `TokenStreamParser` with the driver's decoders and a
+    random type mapping; and expects tokens, a wait for more or `EPROTOCOL`,
+    the same however the bytes are chunked.
+  - `session.test.ts` sends a corrupted response from a capture to a
+    connection on a scripted server, then closes, cancels, or both, and
+    expects every request to settle with what happened (a result,
+    `ESERVER`, `ECANCEL`, `ECLOSED`, `EPROTOCOL`, `ECHARSET`), a connection
+    that read something it can't make sense of to be closed and say so
+    once, and one still open to answer the next request with its own
+    response.
+
+  Each case has a time limit (`withinTime()` in `test/helpers/fuzz.ts` runs
+  it under Node's vm watchdog, which stops even a synchronous infinite
+  loop; a promise race does for the session's). `npm test` runs some 5 300
+  cases from a fixed seed in a few seconds. `FUZZ_RUNS=20000 npm run
+  test:fuzz` runs that many per property, from a new seed each time unless
+  `FUZZ_SEED` is set; a failure prints the seed and path, and `FUZZ_SEED`
+  with `FUZZ_PATH` replays it.
 
 Helpers (`test/helpers/`):
 

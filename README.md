@@ -226,6 +226,10 @@ npm test                   # unit tests (Vitest), no server needed
 npm run check:package      # build, then publint and arethetypeswrong
 ```
 
+`npm test` includes a few thousand fuzz cases from a fixed seed; run them at
+length, from a new seed, with `FUZZ_RUNS=20000 npm run test:fuzz`
+([`docs/TESTING.md`](docs/TESTING.md) §1).
+
 Integration tests need a live ASE. They skip when `ASE_HOST` is unset:
 
 ```sh
