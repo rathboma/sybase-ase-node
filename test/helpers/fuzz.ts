@@ -7,7 +7,7 @@
 // takes `FUZZ_RUNS` cases per property, from `FUZZ_SEED` when given (else a
 // new seed each time):
 //
-//   FUZZ_RUNS=20000 npm run test:fuzz
+//   FUZZ_RUNS=2000 npm run test:fuzz     # some five minutes
 //
 // A failure prints fast-check's seed and path; set `FUZZ_SEED` and
 // `FUZZ_PATH` to replay that case alone.

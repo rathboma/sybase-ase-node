@@ -42,11 +42,18 @@ async function rejection(promise: Promise<unknown>): Promise<AseError> {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Some 400 000 rows of about 60 bytes: a response that takes a while to read. */
+/** How many rows {@link ROWS} returns, on 16.0 and 15.7 alike. */
+const ROW_COUNT = 1_000_000;
+
+/**
+ * A million rows of about 60 bytes: far more than the socket buffers hold,
+ * so the server is still sending when the test cuts it off.
+ */
 const ROWS =
-  "select a.number as a, b.number as b, 'row of the cross join, padded out a little' as filler " +
-  "from master..spt_values a, master..spt_values b where a.type = 'P' and b.type = 'P' " +
-  'and a.number < 200';
+  "select a.number as a, b.number as b, c.number as c, 'padding, padding' as filler " +
+  'from master..spt_values a, master..spt_values b, master..spt_values c ' +
+  "where a.type = 'P' and b.type = 'P' and c.type = 'P' " +
+  'and a.number < 100 and b.number < 100 and c.number < 100';
 
 /** Kills `spid` from a connection of its own, as `sa`. */
 async function kill(spid: number): Promise<void> {
@@ -100,8 +107,7 @@ describeIntegration('a session killed by an administrator', () => {
       thrown = error;
     }
     expect(rows).toBeGreaterThanOrEqual(100);
-    // Not all of them: 200 times the 2 048 numbers of type P.
-    expect(rows).toBeLessThan(200 * 2048);
+    expect(rows).toBeLessThan(ROW_COUNT);
     // Cut part-way through a packet or a message: a disconnect.
     expect(thrown).toMatchObject({ code: 'ECLOSED' });
     expect(await queued).toMatchObject({ code: 'ECLOSED', cause: thrown });

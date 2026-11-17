@@ -22,9 +22,9 @@ export interface TransportHandler {
    * The stream ended by itself: `error` says why when it failed (`ESOCKET`;
    * `ECLOSED` when the server closed it part-way through a packet or a
    * message, as ASE does to a session killed while it sends; `EPROTOCOL`
-   * for bytes that aren't TDS), and is `undefined` when the server simply
-   * closed it between messages. Called at most once, and never after
-   * `destroy()`.
+   * for bytes that aren't TDS, and for an end before one whole packet
+   * came), and is `undefined` when the server simply closed it between
+   * messages. Called at most once, and never after `destroy()`.
    */
   closed(error: AseError | undefined): void;
 }
@@ -44,6 +44,8 @@ export class Transport {
   private pumping = false;
   /** The stream ended while packets received before the end were held by a pause. */
   private ended: StreamEnd | undefined;
+  /** A whole packet has come: the peer speaks TDS, so an end part-way is a disconnect. */
+  private spoken = false;
 
   /** `debug` hears every packet sent and received, before the handler sees a received one. */
   constructor(stream: Duplex, handler: TransportHandler, debug?: DebugHook) {
@@ -65,6 +67,11 @@ export class Transport {
   /** Reading is paused: see {@link pause}. */
   get paused(): boolean {
     return this.isPaused;
+  }
+
+  /** Bytes received that haven't been handed over as packets yet. */
+  get buffered(): number {
+    return this.reader.buffered;
   }
 
   /**
@@ -161,6 +168,7 @@ export class Transport {
       while (!this.isPaused && !this.done) {
         const packet = reader.next();
         if (packet === undefined) break;
+        this.spoken = true;
         if (debug !== undefined) {
           const bytes = Buffer.concat([packet.header, packet.payload]);
           emitDebug(debug, { kind: 'packet', dir: 's2c', bytes });
@@ -193,13 +201,17 @@ export class Transport {
     } catch (thrown) {
       // A server that stops in the middle of a packet or a message: a
       // disconnect (ASE closes a killed session's connection wherever it
-      // is, LIVE), not bytes that aren't TDS. Those fail as they arrive.
-      const detail = describe(thrown);
-      error = new AseError(
-        'ECLOSED',
-        `the server closed the connection part-way through a message (${detail})`,
-        { cause: thrown },
-      );
+      // is, 01 §9), not bytes that aren't TDS, which mostly fail as they
+      // arrive. Unless not one whole packet came: a peer that sends a few
+      // bytes and closes (a TLS port's alert) isn't speaking TDS.
+      error = thrown as AseError;
+      if (this.spoken) {
+        error = new AseError(
+          'ECLOSED',
+          `the server closed the connection part-way through a message (${error.message})`,
+          { cause: error },
+        );
+      }
     }
     this.finish(error);
   }

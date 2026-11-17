@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { Connection } from '../../src/connection.ts';
-import { AseError } from '../../src/errors.ts';
+import type { AseError } from '../../src/errors.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import type { ResultEvent, Row } from '../../src/result.ts';
 import { open, openWith, rejection, scripted, sent } from '../helpers/connections.ts';
@@ -85,7 +85,7 @@ describe('a socket error', () => {
     const server = scripted((sql) => (sql.startsWith('waitfor') ? null : [doneBytes('le')]), {
       attention: () => [],
     });
-    const conn = await openWith(server, { cancelTimeoutMs: 50 });
+    const conn = await openWith(server, { cancelTimeoutMs: 300 });
     const heard = closes(conn);
     const controller = new AbortController();
     const request = conn.query("waitfor delay '00:01:00'", undefined, {
@@ -97,7 +97,7 @@ describe('a socket error', () => {
     expect(conn.state).toBe('cancelling');
     server.stream.destroy(new Error('read ECONNRESET'));
     expect(await rejection(request)).toMatchObject({ code: 'ESOCKET' });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 400));
     expect(heard.map((error) => error?.code)).toEqual(['ESOCKET']);
   });
 });
@@ -228,15 +228,51 @@ describe('a response that is not TDS', () => {
     other.destroy();
   });
 
-  it('no row for select @@client_csname after set char_convert: EPROTOCOL, and the connection is closed', async () => {
+  it('no row for select @@client_csname (noexec, parseonly): the charset stays, the connection too', async () => {
+    // Under `set noexec on` ASE runs nothing, and answers with a bare DONE (LIVE).
     const server = scripted(() => [doneBytes('le')]);
     const conn = await open(server);
     const heard = closes(conn);
-    const error = await rejection(conn.query('set char_convert off'));
-    expect(error).toMatchObject({ code: 'EPROTOCOL', message: /@@client_csname/ });
-    expect(conn.state).toBe('closed');
+    expect(
+      (await conn.query("select name from sysobjects where name = 'char_convert'")).rows,
+    ).toEqual([]);
+    expect(sent(server).at(-1)).toBe('select @@client_csname');
+    expect(conn.charset).toBe('utf8');
+    expect(conn.state).toBe('ready');
+    expect(heard).toEqual([]);
+    await conn.close();
+  });
+});
+
+describe('bytes the server sends with no request in flight', () => {
+  it('right behind a response: EPROTOCOL, not the start of the next answer', async () => {
+    const server = scripted((sql) => (sql === 'select 1' ? null : [doneBytes('le')]));
+    const conn = await open(server);
+    const heard = closes(conn);
+    const first = rejection(conn.query('select 1'));
+    const next = rejection(conn.query('select 2'));
+    await received(server, 3);
+    // A whole response, then a byte: the start of a header that never ends.
+    const [packet] = serverMessage([doneBytes('le')]);
+    server.send([Buffer.concat([packet as Buffer, Buffer.from([0x04])])]);
+    const error = await first;
+    expect(error).toMatchObject({ code: 'EPROTOCOL', message: /1 byte.* after the response/ });
+    expect(await next).toMatchObject({ code: 'ECLOSED', cause: error });
     expect(heard).toEqual([error]);
-    expect(await rejection(conn.query('select 1'))).toMatchObject({ code: 'ECLOSED' });
-    expect(error).toBeInstanceOf(AseError);
+    expect(sent(server)).toEqual(['select 1']);
+  });
+
+  it('while idle, short of a packet: EPROTOCOL at the next request, which is never sent', async () => {
+    const server = silentOnWaitfor();
+    const conn = await open(server);
+    const heard = closes(conn);
+    server.send([Buffer.from([0x04, 0x01, 0x00])]);
+    await tick();
+    await tick();
+    const error = await rejection(conn.query('select 1'));
+    expect(error).toMatchObject({ code: 'ECLOSED', cause: { code: 'EPROTOCOL' } });
+    expect((error.cause as Error).message).toMatch(/3 bytes with no request in flight/);
+    expect(heard).toEqual([error.cause]);
+    expect(sent(server)).toEqual([]);
   });
 });

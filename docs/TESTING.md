@@ -33,15 +33,21 @@ Pure tests of the sans-I/O core (`src/protocol`, `src/types`, `src/charset`,
     `ESERVER`, `ECANCEL`, `ECLOSED`, `EPROTOCOL`, `ECHARSET`), a connection
     that read something it can't make sense of to be closed and say so
     once, and one still open to answer the next request with its own
-    response.
+    response (a marked row). A request may wait for the rest of a packet
+    or message the corruption cut short, so the server hangs up on one
+    still waiting; that must then fail as cut off part-way (`ECLOSED`, the
+    framing error as its cause): failing as closed between messages, it
+    was waiting on a response that had ended.
 
-  Each case has a time limit (`withinTime()` in `test/helpers/fuzz.ts` runs
-  it under Node's vm watchdog, which stops even a synchronous infinite
-  loop; a promise race does for the session's). `npm test` runs some 5 300
-  cases from a fixed seed in a few seconds. `FUZZ_RUNS=20000 npm run
-  test:fuzz` runs that many per property, from a new seed each time unless
-  `FUZZ_SEED` is set; a failure prints the seed and path, and `FUZZ_SEED`
-  with `FUZZ_PATH` replays it.
+  Each case has a time limit. `withinTime()` in `test/helpers/fuzz.ts`
+  runs a protocol case under Node's vm watchdog, which stops even a
+  synchronous infinite loop; a session case races a timer, which catches a
+  request that never settles but not a synchronous loop (the parser's are
+  the protocol cases' to find). `npm test` runs some 5 100 cases from a
+  fixed seed in a few seconds. `FUZZ_RUNS=2000 npm run test:fuzz` runs
+  that many per property (some five minutes), from a new seed each time
+  unless `FUZZ_SEED` is set; a failure prints the seed and path, and
+  `FUZZ_SEED` with `FUZZ_PATH` replays it.
 
 Helpers (`test/helpers/`):
 

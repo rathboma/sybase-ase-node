@@ -685,7 +685,7 @@ Expose the raw metadata on every column: TDS token, usertype, maxlen, precision,
      | `set char_convert utf8` while on utf8 | `utf8 → utf8` | utf8 |
      | `set char_convert off` while off | none | iso_1 |
 
-   - So ENVCHANGE can be missing or wrong after `set char_convert`. The driver re-queries `select @@client_csname` after any batch that mentions `char_convert` and after any CHARSET ENVCHANGE, and uses the ENVCHANGE only for the rest of its own response (`Session.runSql`, D26). The OPTIONCMD route (`TDS_OPT_CHARSET` = 10, spec Table 54) is untested; **VERIFY LIVE** whether it emits a correct ENVCHANGE.
+   - So ENVCHANGE can be missing or wrong after `set char_convert`. The driver re-queries `select @@client_csname` after any batch that mentions `char_convert` and after any CHARSET ENVCHANGE, and uses the ENVCHANGE only for the rest of its own response (`Session.runSql`, D26). **LIVE:** under `set noexec on` or `set parseonly on` that select gets a bare DONE, no row: nothing ran, `set char_convert` included, so the charset stays as it was (M6.3). The OPTIONCMD route (`TDS_OPT_CHARSET` = 10, spec Table 54) is untested; **VERIFY LIVE** whether it emits a correct ENVCHANGE.
 5. **The server's own charset:** read it with:
 
    ```sql
