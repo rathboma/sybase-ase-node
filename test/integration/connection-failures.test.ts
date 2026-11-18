@@ -65,8 +65,8 @@ describeIntegration('a session killed by an administrator', () => {
   it('during a waitfor: ECLOSED for it and the requests queued, the close event, ECLOSED after', async () => {
     const conn = await connection();
     const heard = closes(conn);
-    const inFlight = conn.query("waitfor delay '00:01:00'");
-    // Handled from the start: they fail as soon as the connection closes.
+    // Handled from the start: the connection may close before kill() returns.
+    const inFlight = rejection(conn.query("waitfor delay '00:01:00'"));
     const queued = [conn.query('select 1'), conn.ping(), conn.execute('select 2').collect()].map(
       rejection,
     );
@@ -75,7 +75,7 @@ describeIntegration('a session killed by an administrator', () => {
     await kill(conn.spid);
 
     // ASE closes the connection without a word (LIVE: no message, a FIN).
-    const error = await rejection(inFlight);
+    const error = await inFlight;
     expect(error.code).toBe('ECLOSED');
     expect(Date.now() - started).toBeLessThan(5000);
     for (const request of queued) {
@@ -181,9 +181,9 @@ describeIntegration('the link cut', () => {
     expect((await conn.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
 
     proxy.finMidResponse();
-    const inFlight = conn.query(ROWS);
+    const inFlight = rejection(conn.query(ROWS));
     const queued = rejection(conn.query('select 2'));
-    const error = await rejection(inFlight);
+    const error = await inFlight;
     expect(error.code, error.message).toBe('ECLOSED');
     expect(error.message).toMatch(/^the server closed the connection part-way through a message/);
     expect(await queued).toMatchObject({ code: 'ECLOSED', cause: error });
@@ -198,11 +198,11 @@ describeIntegration('the link cut', () => {
     const proxy = await cuttingProxy();
     const conn = await connection({ host: '127.0.0.1', port: proxy.port });
     const heard = closes(conn);
-    const inFlight = conn.query("waitfor delay '00:01:00'");
+    const inFlight = rejection(conn.query("waitfor delay '00:01:00'"));
     const queued = rejection(conn.query('select 2'));
     await sleep(200);
     proxy.reset();
-    const error = await rejection(inFlight);
+    const error = await inFlight;
     expect(error.code, error.message).toBe('ESOCKET');
     expect(error.message).toMatch(/ECONNRESET/);
     expect(await queued).toMatchObject({ code: 'ECLOSED', cause: error });
