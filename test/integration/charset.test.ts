@@ -92,6 +92,22 @@ describeIntegration('set char_convert', () => {
     await withCafe(s);
     expect(await rows(s, 'set char_convert off select name from #names')).toEqual([['café']]);
   });
+
+  it('mentioned under noexec or parseonly: nothing runs, and the connection carries on', async () => {
+    // The check after SQL naming char_convert gets a bare DONE there (no row).
+    const conn = await connect({ host, port, user, password, database });
+    open.push(conn);
+    for (const mode of ['noexec', 'parseonly']) {
+      await conn.query(`set ${mode} on`);
+      const result = await conn.query("select name from sysobjects where name = 'char_convert'");
+      expect(result.resultSets).toEqual([]);
+      await conn.query('set char_convert off -- under noexec: not run');
+      await conn.query(`set ${mode} off`);
+      expect(conn.state).toBe('ready');
+      expect(conn.charset).toBe('utf8');
+      expect((await conn.query("select 'é' as e")).rows).toEqual([{ e: 'é' }]);
+    }
+  });
 });
 
 /** A connection with the test login and `charset`, closed after the test. */

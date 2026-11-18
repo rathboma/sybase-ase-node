@@ -42,10 +42,12 @@ import { resolveTypeMapping } from './types/type-options.ts';
 export interface ConnectionEvents {
   /**
    * The connection closed. `error` says why when it wasn't `close()` or a
-   * `destroy()` without reason: the server dropped it (`ECLOSED`), the
-   * socket failed (`ESOCKET`), the server sent something that isn't TDS
-   * (`EPROTOCOL`), or it didn't acknowledge a cancel in time
-   * (`ECANCEL_TIMEOUT`).
+   * `destroy()` without reason: the server dropped it (`ECLOSED`, also
+   * when it stops part-way through a response, as for a killed session),
+   * the socket failed (`ESOCKET`), the server sent something that isn't
+   * TDS (`EPROTOCOL`) or a charset the driver can't convert (`ECHARSET`),
+   * or it didn't acknowledge a cancel in time (`ECANCEL_TIMEOUT`). Emitted
+   * once, with the error the request in flight fails with.
    */
   close: [error?: AseError];
   /**
@@ -190,9 +192,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * match the placeholders or one can't be sent as its type, `ECHARSET`
    * when `sql` or a value given a char type can't be sent in the session
    * charset (all before anything is sent), or what closed the connection
-   * first: `ECLOSED`, `ESOCKET`, or `EPROTOCOL` for a response that isn't
-   * valid TDS. A `TypeError` or `RangeError` for arguments that can't be
-   * right.
+   * first: `ECLOSED` (the server closed it, also part-way through the
+   * response, as it does to a killed session), `ESOCKET`, or `EPROTOCOL`
+   * for a response that isn't valid TDS. A request still queued when the
+   * connection closes, or made after, rejects with `ECLOSED`, the error
+   * that closed it as its `cause`. A `TypeError` or `RangeError` for
+   * arguments that can't be right.
    *
    * The same as `execute(sql, params, options).collect()` ({@link execute}).
    *

@@ -323,6 +323,16 @@ are UTF-16 on the wire regardless of charset, in the session byte order
 - **State**: `loggingIn → ready ⇄ busy (⇄ cancelling) → closing → closed`.
   Any protocol violation or socket error moves to `closed` and fails all
   queued requests. A connection is never reused after an `EPROTOCOL` error.
+  On the way to `closed` (M6.3, D42) the request in flight fails with why
+  (`ESOCKET`, `ECLOSED`, `EPROTOCOL`, `ECHARSET`, `ECANCEL_TIMEOUT`, or
+  the reason given to `destroy()`), `close` is emitted once with it, and
+  every request queued behind, and every one made later, fails with
+  `ECLOSED` whose cause is that error (none after `close()`), as never
+  sent: whatever is wrong with its values, it isn't encoded. Bytes from
+  the server with no request in flight are `EPROTOCOL`: a whole packet as
+  it arrives, bytes left over when a response ends at once, and fewer than
+  a packet's when the next request would be sent (it isn't), since read
+  as the start of its answer they would leave it waiting for good.
 - Tracks `ENVCHANGE` (current database), and transaction state from `DONE`'s
   `DONE_INXACT` / `@@trancount`.
 
@@ -334,7 +344,10 @@ is a `net.Socket`, a `tls.TLSSocket` from M7, or any `Duplex` the caller's
 byte (no in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect` is used
 directly when `encrypt: true`. Each message goes out in one corked write;
 incoming bytes go through `PacketReader`; the end of the stream is reported
-once, with its reason (`ESOCKET`, `EPROTOCOL`, or none for a plain close).
+once, with its reason (`ESOCKET`; `EPROTOCOL` for bytes that aren't TDS,
+or an end before one whole packet came; `ECLOSED` for an end part-way
+through a packet or a message after that, which is how ASE drops a killed
+session mid-response, 01 §9; or none for a plain close between messages).
 The connect timeout covers the socket, the login and the setup batch (D23).
 `pause()`/`resume()` stop and restart reading for row-stream backpressure:
 a pause takes effect between packets (the packet being handled is

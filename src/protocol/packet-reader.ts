@@ -90,6 +90,11 @@ export class PacketReader {
     return this.messageType !== undefined;
   }
 
+  /** Bytes pushed that no packet returned so far holds: part of the next packet, or more. */
+  get buffered(): number {
+    return (this.header === undefined ? 0 : HEADER_LENGTH) + this.reader.available();
+  }
+
   /** Appends received bytes. The reader keeps a reference: don't modify the chunk afterwards. */
   push(chunk: Buffer): void {
     this.reader.push(chunk);

@@ -140,7 +140,7 @@ describe('Transport pause() and resume()', () => {
     expect(h.transport.closed).toBe(true);
   });
 
-  it('an end in the middle of a message, once resumed: EPROTOCOL', async () => {
+  it('an end in the middle of a message, once resumed: ECLOSED, the framing error its cause', async () => {
     const h = harness((packet, transport) => {
       if (packet.payload[0] === 0) transport.pause();
     });
@@ -153,8 +153,8 @@ describe('Transport pause() and resume()', () => {
     h.transport.resume();
     expect(h.received).toEqual([0, 1]);
     expect(h.closed).toHaveLength(1);
-    expect(h.closed[0]).toMatchObject({ code: 'EPROTOCOL' });
-    expect(h.closed[0]?.message).toMatch(/inside a message/);
+    expect(h.closed[0]).toMatchObject({ code: 'ECLOSED', cause: { code: 'EPROTOCOL' } });
+    expect(h.closed[0]?.message).toMatch(/part-way through a message \(.*inside a message/);
   });
 
   it('a socket error while paused is reported at once', async () => {

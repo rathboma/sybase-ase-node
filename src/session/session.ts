@@ -370,6 +370,8 @@ export class Session {
   private tail: Promise<unknown> = Promise.resolve();
   private closing: Promise<void> | undefined;
   private readonly closed = Promise.withResolvers<void>();
+  /** Why the session closed, once it has: `undefined` after `close()` or a `destroy()` without reason. */
+  private closeReason: AseError | undefined;
 
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
@@ -804,6 +806,8 @@ export class Session {
     sql: string | undefined,
     read: (payload: Uint8Array) => Promise<() => T>,
   ): Promise<T> {
+    // A request queued behind the close: it fails as never sent, whatever its values.
+    if (this.state === 'closed') throw this.closedError();
     const busy = this.currentState === 'ready';
     if (busy) this.setState('busy');
     try {
@@ -916,14 +920,16 @@ export class Session {
    * means no conversion, so the server's own charset. One the driver
    * can't convert closes the session with `ECHARSET`, as its ENVCHANGE
    * would: nothing after could be read right.
+   *
+   * No row means the server ran nothing (`set noexec on`, `set parseonly
+   * on`: LIVE, a bare DONE), so no `set char_convert` ran either: the
+   * charset stays as it is, or as an ENVCHANGE in the response set it.
    */
   private async syncCharset(): Promise<void> {
     this.charsetChanged = false;
     const tokens = await this.language('select @@client_csname');
     const row = tokens.find((t): t is RowToken => t.type === 'ROW');
-    if (row === undefined) {
-      throw new AseError('EPROTOCOL', 'the server sent no row for select @@client_csname');
-    }
+    if (row === undefined) return;
     const [value] = row.values;
     const name = typeof value === 'string' ? value.trim() : this.serverCharset;
     if (name === undefined || name === this.currentCharset.name) return;
@@ -1004,8 +1010,15 @@ export class Session {
     types: TypeMapping = DEFAULT_TYPE_MAPPING,
     turn?: Turn,
   ): Promise<void> {
-    if (this.currentState === 'closed') {
-      return Promise.reject(new AseError('ECLOSED', 'the connection is closed'));
+    if (this.currentState === 'closed') return Promise.reject(this.closedError());
+    const stray = this.transport.buffered;
+    if (stray > 0) {
+      // Bytes that came while no request was in flight, short of a packet
+      // (a whole one fails as it arrives): read as the start of this
+      // request's answer, they would leave it waiting for good.
+      const what = `the server sent ${plural(stray, 'byte')} with no request in flight`;
+      this.destroy(new AseError('EPROTOCOL', what));
+      return Promise.reject(this.closedError());
     }
     return new Promise((resolve, reject) => {
       this.pending = {
@@ -1086,6 +1099,15 @@ export class Session {
       // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
       const what = last === undefined ? 'no token' : last.type;
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
+    }
+    // Nothing may follow a response until the next request is sent (Rule
+    // 2): bytes already here would be read as the start of its answer.
+    const extra = this.transport.buffered;
+    if (extra > 0) {
+      throw new AseError(
+        'EPROTOCOL',
+        `the server sent ${plural(extra, 'byte')} after the response, with no request in flight`,
+      );
     }
     this.pending = undefined;
     // After a cancel too: the acknowledgement and the probes' answers carry it (03 §8.3).
@@ -1269,8 +1291,21 @@ export class Session {
     if (debug !== undefined && from !== to) emitDebug(debug, { kind: 'state', from, to });
   }
 
+  /**
+   * What a request fails with once the session has closed: `ECLOSED`,
+   * saying why it closed when something failed, that error as its cause.
+   */
+  private closedError(): AseError {
+    const reason = this.closeReason;
+    if (reason === undefined) return new AseError('ECLOSED', 'the connection is closed');
+    return new AseError('ECLOSED', `the connection is closed: ${reason.message}`, {
+      cause: reason,
+    });
+  }
+
   private finish(error: AseError | undefined): void {
     if (this.currentState === 'closed') return;
+    this.closeReason = error;
     // First: nothing is in flight any more, whoever hears of the close.
     const pending = this.pending;
     this.pending = undefined;
@@ -1340,6 +1375,10 @@ function probeAnswered(token: Token): number | undefined {
 /** What ends a response: a DONE or DONEPROC without MORE (03 §5.6). */
 function isFinalDone(token: Token): token is DoneToken {
   return (token.type === 'DONE' || token.type === 'DONEPROC') && !hasMore(token);
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
 function onOff(value: boolean): string {
