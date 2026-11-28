@@ -17,6 +17,8 @@ import { FIXTURE, FIXTURE_QUERY, TABLE_ROWS } from './config.ts';
 export interface BenchFixture {
   /** The server's packets for the whole session, by message, the query's response replaced. */
   readonly responses: readonly Buffer[][];
+  /** What the recorded client sent first in each message: its first token byte. */
+  readonly requests: readonly number[];
   /** Which response is the query's. */
   readonly queryIndex: number;
   /** The query's million-row response as one byte stream (packets with headers). */
@@ -94,5 +96,6 @@ export function loadBenchFixture(rows: number = TABLE_ROWS): BenchFixture {
   ]);
   const packets = new PacketWriter(packetSize).encode(PacketType.RESPONSE, payload);
   const responses = s2c.map((m, i) => (i === queryIndex ? packets : m.packets.map((p) => p.bytes)));
-  return { responses, queryIndex, stream: Buffer.concat(packets), rows, packetSize };
+  const requests = c2s.map((m) => m.payload[0] ?? -1);
+  return { responses, requests, queryIndex, stream: Buffer.concat(packets), rows, packetSize };
 }

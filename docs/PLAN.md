@@ -594,8 +594,9 @@ Tasks:
       `socket` hook, then live, and jConnect live. The profile's hot spots
       were per-value `Map` lookups, datetime string building and numeric
       magnitudes built as bigints a byte at a time; fixed, the parser went
-      from 1.16 M to 1.75 M rows/s and the live read from 570 k to 845 k,
-      where jConnect reads 888 k)
+      from 1.05 M to 1.48 M rows/s and the live read (object rows) from
+      650 k to 720-790 k, where jConnect reads 860-970 k; the rest is in
+      the session layer, one event per row)
 
 Acceptance:
 - Integration: cancel `waitfor delay '00:01:00'` within 1 s and run another

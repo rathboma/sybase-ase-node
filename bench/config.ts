@@ -25,7 +25,9 @@ export function benchServer(env: NodeJS.ProcessEnv = process.env): BenchServer {
   };
 }
 
-export const TABLE = 'bench_rows';
+// Named for its contents: a change to them takes a new name, so a table
+// left from before is never timed in their place.
+export const TABLE = 'bench_rows_v2';
 export const TABLE_ROWS = 1_000_000;
 
 /** The query every case times: mixed int, varchar, datetime and numeric columns. */
@@ -56,12 +58,14 @@ export async function ensureBenchTable(conn: Connection): Promise<void> {
     `select top ${TABLE_ROWS} n = identity(9) into bench_seq
        from master..spt_values a, master..spt_values b`,
   );
-  // Labels of 5 to 31 characters, a millisecond part in every datetime.
+  // Labels of 5 to 31 characters; datetimes scattered over some 27 years,
+  // a different day from one row to the next, with milliseconds.
   await conn.query(
     `select id = convert(int, n),
        label = 'row-' + convert(varchar(10), n)
          + substring('abcdefghijklmnopqrstuvwxyz', 1, convert(int, n % 21)),
-       created = dateadd(ms, convert(int, (n * 7) % 1000), dateadd(mi, convert(int, n), '2001-01-01')),
+       created = dateadd(ms, convert(int, (n * 7) % 1000),
+         dateadd(mi, convert(int, (n * 104729) % 14000000), '2001-01-01')),
        amount = convert(numeric(12,2), (n * 7919 % 1000000000) / 100.0)
      into ${TABLE} from bench_seq`,
   );

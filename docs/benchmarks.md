@@ -12,8 +12,9 @@ node bench/run.ts --runs 10 --warmups 3 --packet-size 4096 --json out.json
 ## What is measured
 
 Every case reads the same million rows: `select id, label, created, amount
-from bench_rows`, an `int`, a `varchar` of 5 to 31 characters, a `datetime`
-with milliseconds and a `numeric(12,2)` (`bench/config.ts`, which also
+from bench_rows_v2`, an `int`, a `varchar` of 5 to 31 characters, a
+`datetime` with milliseconds on a different day from one row to the next,
+and a `numeric(12,2)` (`bench/config.ts`, which also
 creates the table, in about 6 s, the first time a live case runs).
 
 | case | what runs | what it isolates |
@@ -35,9 +36,18 @@ tables give the median. The JVM gets the same warm-up runs on one connection.
 
 Things to know when reading the numbers:
 
-- Both drivers get 2048-byte packets from the server by default; jConnect's
-  session charset is `iso_1` and ours `utf8` (the data is ASCII, so the
-  server converts nothing of note).
+- Both drivers get 2048-byte packets from the server by default (a capture
+  of jConnect's login shows it); jConnect's session is `iso_1` and
+  big-endian, ours `utf8` and little-endian (the data is ASCII, so the
+  server converts nothing of note). The parser case times little-endian
+  reads only.
+- The dates are scattered on purpose: the driver keeps the last date it
+  formatted, which a table of rows sharing their day hits every time. On
+  such data (an earlier version of the table, 1440 rows a day) the parser
+  read about 1.8 M rows/s.
+- The live cases vary by about ±10 % from one run to the next on this
+  machine; compare medians over several runs, or the parser case, which is
+  steadier.
 - Our rows are fully decoded JavaScript values: strings for `numeric` and
   `datetime` by default (D33). jConnect's `getObject()` builds an `Integer`,
   `String`, `Timestamp` and `BigDecimal` per row.
@@ -51,31 +61,33 @@ OpenJDK 21.0.13, ASE 16.0 SP03 in Docker on the same machine; 2026-11-28.
 
 | case | median ms | rows/s |
 |---|---:|---:|
-| parser | 570 | 1,754,000 |
-| replay object | 960 | 1,041,000 |
-| replay array | 825 | 1,212,000 |
-| live object | 1183 | 845,000 |
-| live array | 1116 | 896,000 |
-| **jconnect** | 1126 | **888,000** |
+| parser | 676 | 1,480,000 |
+| replay object | 1068 | 937,000 |
+| replay array | 932 | 1,073,000 |
+| live object | 1391 | 719,000 |
+| live array | 1228 | 814,000 |
+| **jconnect** | 1074 | **931,000** |
 
-At a packet size of 4096 (`--packet-size 4096`, asked for by both): live
-object 840,000 rows/s, live array 891,000, jConnect 899,000. A bigger packet
-changes little on loopback.
+Over three runs of the live cases: live object 719,000-789,000 rows/s, live
+array 814,000-862,000, jConnect 859,000-972,000 (at packet sizes 2048 and
+4096, `--packet-size 4096` asking both drivers; a bigger packet changes
+little on loopback).
 
-So end to end the driver reads about as fast as jConnect: within 5 % in
-object mode, level in array mode.
+So end to end the driver reads at roughly 80-90 % of jConnect's speed in
+object mode and 90-95 % in array mode. The parser alone outruns both, so
+what's left is in the session layer (below).
 
 ### Before and after the M6.4 fixes
 
-The same machine and settings, before the hot-spot fixes below:
+The same machine, data and settings, `origin/main` before the hot-spot fixes:
 
 | case | before (rows/s) | after (rows/s) |
 |---|---:|---:|
-| parser | 1,162,000 | 1,754,000 |
-| replay object | 721,000 | 1,041,000 |
-| replay array | 775,000 | 1,212,000 |
-| live object | 570,000 | 845,000 |
-| live array | 640,000 | 896,000 |
+| parser | 1,051,000 | 1,480,000 |
+| replay object | 718,000 | 937,000 |
+| replay array | 761,000 | 1,073,000 |
+| live object | 650,000 | 719,000-789,000 |
+| live array | 653,000 | 814,000-862,000 |
 
 What the profile (`node --cpu-prof bench/run.ts parser`) showed, and the fix:
 
@@ -86,7 +98,8 @@ What the profile (`node --cpu-prof bench/run.ts parser`) showed, and the fix:
   fills a preallocated array instead of `map()` with a closure.
 - **datetime strings** (about 30 %): two- and three-digit fields go through
   lookup tables instead of `padStart`, and the last date formatted is kept,
-  as a result's rows often share their day (`src/types/datetime.ts`).
+  as a result's rows often share their day (`src/types/datetime.ts`; it
+  doesn't help this benchmark's scattered dates, see above).
 - **numeric magnitudes**: built a byte at a time as a `bigint`. A magnitude
   of up to 6 bytes (precision 14 and under) is now read as one exact number
   (`ByteReader.uintBE`), and longer ones six bytes at a time.

@@ -36,7 +36,7 @@ import {
   createParseContext,
   TokenStreamParser,
 } from '../src/protocol/tokens/token-stream-parser.ts';
-import { benchServer, ensureBenchTable, QUERY, TABLE_ROWS } from './config.ts';
+import { benchServer, ensureBenchTable, FIXTURE, QUERY, TABLE_ROWS } from './config.ts';
 import { type BenchFixture, loadBenchFixture } from './fixture.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,6 +66,9 @@ const { values: flags, positionals } = parseArgs({
 });
 const RUNS = Number(flags.runs);
 const WARMUPS = Number(flags.warmups);
+if (!(Number.isInteger(RUNS) && RUNS > 0 && Number.isInteger(WARMUPS) && WARMUPS >= 0)) {
+  throw new Error('--runs takes a whole number above 0, --warmups one of 0 or more');
+}
 /** The packet size the live cases ask for, ours and jConnect's; the server's default otherwise. */
 const PACKET_SIZE = flags['packet-size'] === undefined ? undefined : Number(flags['packet-size']);
 const KINDS = ['parser', 'replay', 'live', 'jconnect'] as const;
@@ -119,6 +122,8 @@ function replaySocket(fixture: BenchFixture): Duplex {
   );
   const reader = new PacketReader();
   let messages = 0;
+  /** The first byte of the message being received. */
+  let first: number | undefined;
   const pending: Buffer[] = [];
   let stream: Duplex;
   const fill = (): void => {
@@ -131,10 +136,22 @@ function replaySocket(fixture: BenchFixture): Duplex {
     write(chunk: Buffer, _encoding, callback) {
       reader.push(chunk);
       for (let packet = reader.next(); packet !== undefined; packet = reader.next()) {
+        first ??= packet.payload[0] ?? -1;
         if (!packet.eom) continue;
+        const token = first;
+        first = undefined;
         const index = messages++;
+        // The login record has no token byte; the setup after it must be the recording's.
+        if (index > 0 && index < fixture.queryIndex && token !== fixture.requests[index]) {
+          callback(
+            new Error(
+              `the driver's setup differs from ${FIXTURE}'s: run npm run bench:record against a server`,
+            ),
+          );
+          return;
+        }
         // LOGOUT: the recorded answer, then the server hangs up.
-        const logout = packet.payload[0] === 0x71;
+        const logout = token === 0x71;
         const last = fixture.responses.length - 1;
         const response = logout ? last : index < fixture.queryIndex ? index : fixture.queryIndex;
         const bytes = responses[response] as Buffer;
