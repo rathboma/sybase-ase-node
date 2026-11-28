@@ -622,13 +622,23 @@ describe('login', () => {
     expect(server.stream.destroyed).toBe(true);
   });
 
-  it('fails with EPROTOCOL when the server sends less than a packet and closes (a TLS alert)', async () => {
-    // A TLS port answering a plaintext login: an alert record, then the end.
+  it('fails with EPROTOCOL when the server sends less than a packet and closes', async () => {
+    const server = new FakeServer(() => ({ packets: [Buffer.from([4, 1, 0])], close: true }));
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('EPROTOCOL');
+    expect(error.message).toMatch(/^stream ended at byte 0, 3 bytes into a packet header/);
+  });
+
+  it('fails with ETLS when that is a TLS alert: a TLS port answering a plaintext login', async () => {
     const alert = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46]);
     const server = new FakeServer(() => ({ packets: [alert], close: true }));
     const error = await rejection(openSession(config(server)));
-    expect(error.code).toBe('EPROTOCOL');
-    expect(error.message).toMatch(/^stream ended at byte 0, 7 bytes into a packet header/);
+    expect(error.code).toBe('ETLS');
+    expect(error.message).toMatch(/the port speaks TLS, so connect with the tls option/);
+    expect(error.cause).toMatchObject({
+      code: 'EPROTOCOL',
+      message: expect.stringMatching(/^stream ended at byte 0, 7 bytes into a packet header/),
+    });
   });
 
   it('fails with EPROTOCOL when a response does not end with a final DONE', async () => {

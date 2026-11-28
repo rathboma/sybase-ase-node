@@ -5,6 +5,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
+import type { ConnectionOptions } from 'node:tls';
 import type { Charset, CodecHook } from '../charset/index.ts';
 import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, type ServerMessage } from '../errors.ts';
@@ -92,6 +93,8 @@ export interface SessionConfig {
   readonly keepAliveDelayMs: number | undefined;
   readonly signal: AbortSignal | undefined;
   readonly socket: SocketFactory | undefined;
+  /** TLS over the stream, from its first byte, with these options; `undefined` for none. */
+  readonly tls: ConnectionOptions | undefined;
   /** Little-endian outside tests (D2); big-endian replays jConnect's captures. */
   readonly byteOrder: ByteOrder;
   readonly debug: DebugHook | undefined;
@@ -238,6 +241,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
       { host, port, signal: aborted },
       config.socket,
       config.keepAliveDelayMs,
+      config.tls,
     );
     const started = new Session(stream, config, charsets);
     session = started;

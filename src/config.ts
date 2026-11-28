@@ -1,8 +1,9 @@
 // The public connect options (docs/research/ecosystem.md §4.3), checked and
-// with their defaults applied. Options for later milestones (TLS, the
-// pool...) join as they land.
+// with their defaults applied. Options for later milestones (the pool...)
+// join as they land.
 
 import { hostname } from 'node:os';
+import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
@@ -150,6 +151,21 @@ export interface ConnectOptions {
    */
   readonly socket?: SocketFactory | undefined;
   /**
+   * TLS from the first byte, for a server's SSL port: ASE has no upgrade
+   * within the connection, so the port decides. `true` for Node's
+   * defaults, or options for `tls.connect` (`ca` for a private CA,
+   * `rejectUnauthorized: false` to skip validation, `cert` and `key` for a
+   * client certificate...). Runs over the `socket` hook's stream when there
+   * is one. The certificate is checked against `servername`, else `host`:
+   * ASE certificates carry the server name (`DB_TEST`) as their CN, so
+   * pass that as `servername` when the certificate doesn't also name the
+   * host. Servers that speak only TLS 1.0 (ASE 15.7, 16.0 SP02) need
+   * `minVersion: 'TLSv1'` and `ciphers: 'DEFAULT@SECLEVEL=0'`. A failed
+   * handshake rejects with `ETLS`, and so does a TLS port reached without
+   * this option. `host`, `port` and `socket` can't be set here.
+   */
+  readonly tls?: boolean | ConnectionOptions | undefined;
+  /**
    * Aborts the connect, which then rejects with `ECANCEL` (its `cause` the
    * signal's reason) and closes what it had opened. No effect once
    * connected: a request takes its own `signal`.
@@ -219,6 +235,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
+  const tls = resolveTls(options.tls);
   if (options.debug !== undefined && typeof options.debug !== 'function') {
     throw new TypeError('debug must be a function');
   }
@@ -258,6 +275,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     keepAliveDelayMs: keepAliveDelay(options.keepAlive ?? true),
     signal: options.signal === undefined ? undefined : checkSignal(options.signal),
     socket: options.socket,
+    tls,
     byteOrder: 'le',
     debug: options.debug,
   };
@@ -307,6 +325,23 @@ export function checkSignal(value: AbortSignal): AbortSignal {
     throw new TypeError('signal must be an AbortSignal');
   }
   return value;
+}
+
+/** The options for `tls.connect`, or `undefined` for no TLS. */
+function resolveTls(tls: boolean | ConnectionOptions | undefined): ConnectionOptions | undefined {
+  if (tls === undefined || tls === false) return undefined;
+  if (tls === true) return {};
+  if (typeof tls !== 'object' || tls === null) {
+    throw new TypeError('tls must be a boolean or options for tls.connect');
+  }
+  for (const key of ['host', 'port', 'path', 'socket'] as const) {
+    if (tls[key] !== undefined) {
+      throw new TypeError(
+        `tls.${key} can't be set: the connection's host, port and socket say where`,
+      );
+    }
+  }
+  return tls;
 }
 
 /** How long idle before keepalive probes start, or `undefined` for no keepalive. */

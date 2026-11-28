@@ -37,6 +37,7 @@ describe('resolveConfig', () => {
       keepAliveDelayMs: 30_000,
       signal: undefined,
       socket: undefined,
+      tls: undefined,
       byteOrder: 'le',
     });
     expect(resolveConfig({ ...BASE, socket }).socket).toBe(socket);
@@ -117,6 +118,7 @@ describe('resolveConfig', () => {
       rowMode: unset,
       types: { bigint: unset, decimal: unset, dateTime: unset, timeZone: unset },
       socket: unset,
+      tls: unset,
       signal: unset,
       debug: unset,
     });
@@ -129,6 +131,13 @@ describe('resolveConfig', () => {
     expect(resolveConfig({ ...BASE, keepAlive: false }).keepAliveDelayMs).toBeUndefined();
     const delayed = resolveConfig({ ...BASE, keepAlive: { initialDelayMs: 1000 } });
     expect(delayed.keepAliveDelayMs).toBe(1000);
+  });
+
+  it("tls: none by default or with false, Node's defaults with true, or the options given", () => {
+    expect(resolveConfig({ ...BASE, tls: false }).tls).toBeUndefined();
+    expect(resolveConfig({ ...BASE, tls: true }).tls).toEqual({});
+    const tls = { ca: 'PEM', servername: 'DB_TEST', minVersion: 'TLSv1' } as const;
+    expect(resolveConfig({ ...BASE, tls }).tls).toBe(tls);
   });
 
   it('treats an empty database or a blank init as none', () => {
@@ -157,6 +166,11 @@ describe('resolveConfig', () => {
       /keepAlive.initialDelayMs must be an integer from 1000 to 2147483647, not 999/,
     ],
     ['a signal that is none', { signal: {} as never }, /signal must be an AbortSignal/],
+    ['a tls that is neither', { tls: 'yes' as never }, /tls must be a boolean or options/],
+    ['a null tls', { tls: null as never }, /tls must be a boolean or options/],
+    ['tls.host', { tls: { host: 'other' } }, /tls.host can't be set/],
+    ['tls.port', { tls: { port: 5443 } }, /tls.port can't be set/],
+    ['tls.socket', { tls: { socket: {} as never } }, /tls.socket can't be set/],
     ['a text size over 2^31 - 1', { textSize: 2 ** 31 }, /textSize/],
     [
       'an unknown password encryption',
