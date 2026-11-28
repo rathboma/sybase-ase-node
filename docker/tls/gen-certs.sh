@@ -17,16 +17,18 @@
 #
 # The CA's key is thrown away: rerun the script to issue a new set. Every
 # certificate expires on 2037-12-31: ASE 15.7's SSL Plus refuses one that
-# expires in 2038 or later (ErrBadEncoding), the CA in <server>.txt too.
+# expires in 2038 or later (ErrBadEncoding), the CA in <server>.txt too
+# (2037-12-31 loads, 2038-01-09 doesn't).
 # Needs OpenSSL 1.1.1 or later, and GNU or BSD date.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 SERVER=DKSYBASE
 KEY_PASSWORD=ase_tls_test_pw # also in ase157-entrypoint.sh (sp_ssladmin addcert)
-# Days until 2037-12-31 (OpenSSL before 3.4 has no -not_after).
-expiry=$(date -u -d 2037-12-31 +%s 2>/dev/null || date -u -j -f %Y-%m-%d 2037-12-31 +%s)
-DAYS=$(((expiry - $(date -u +%s)) / 86400))
+# Whole days until 2038-01-01, so the certificates expire on 2037-12-31 at
+# the time of day they were made (OpenSSL before 3.4 has no -not_after).
+limit=$(date -u -d 2038-01-01 +%s 2>/dev/null || date -u -j -f %Y-%m-%dT%H:%M:%S 2038-01-01T00:00:00 +%s)
+DAYS=$(((limit - $(date -u +%s)) / 86400))
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

@@ -32,8 +32,10 @@ install -m 0644 "$CERTS/$SERVER.crt" "$ASE/certificates/$SERVER.crt"
 # without it (SSLFileNotFound), even with no client certificates in play.
 install -m 0644 "$CERTS/ca.crt" "$ASE/certificates/$SERVER.txt"
 sed -i 's/^\tenable ssl = .*/\tenable ssl = 1/' "$ASE/$SERVER.cfg"
+# After the plain `query` line: clients (isql, the healthcheck) try an
+# entry's lines in order, and would try the SSL port first.
 grep -q " $TLS_PORT ssl\$" "$SYBASE/interfaces" ||
-  sed -i "/^$SERVER\$/a\\	master tcp ether dksybase $TLS_PORT ssl" "$SYBASE/interfaces"
+  sed -i "/^\tquery tcp ether dksybase 5000\$/a\\	master tcp ether dksybase $TLS_PORT ssl" "$SYBASE/interfaces"
 
 sa_isql() { "$SYBASE/OCS-15_0/bin/isql" -Usa -Ppassword -S"$SERVER" -w 200 "$@"; }
 
@@ -59,12 +61,17 @@ configure_tls() {
     printf "sp_ssladmin addcert, '%s', '%s'\ngo\nsp_listener 'start', 'ssltcp:dksybase:%s'\ngo\n" \
       "$ASE/certificates/$SERVER.crt" "$KEY_PASSWORD" "$TLS_PORT" | sa_isql
   fi
-  if handshake_ok; then
-    touch /tmp/tls-ready
-    log "SSL listener ready on port $TLS_PORT"
-  else
-    log "SSL listener on port $TLS_PORT failed; see $ASE/install/$SERVER.log"
-  fi
+  for _ in $(seq 1 10); do
+    if handshake_ok; then
+      touch /tmp/tls-ready
+      log "SSL listener ready on port $TLS_PORT"
+      return
+    fi
+    sleep 1
+  done
+  # The image doesn't copy the server's log to the container's.
+  log "SSL listener on port $TLS_PORT failed. From $ASE/install/$SERVER.log:"
+  grep -i -E 'ssl|certificate|listener' "$ASE/install/$SERVER.log" | tail -20
 }
 
 # The image's entrypoint runs SYBASE.sh in a subshell, so its server would
