@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import { type ConnectionOptions, connect as tlsConnect } from 'node:tls';
 import { afterEach, expect, it } from 'vitest';
 import type { ConnectOptions } from '../../src/config.ts';
@@ -129,6 +129,38 @@ describeTls('tls option, live', () => {
       connect({ ...options(), host: 'tunnel.example', socket: tunnel }),
     );
     expect(error).toMatchObject({ code: 'ETLS', cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' } });
+  });
+
+  it('runs over a hook stream that is not a socket (an SSH channel, say), requests of many packets too', async () => {
+    const channel = async (): Promise<Duplex> => {
+      const socket = tcpConnect({ host, port: tlsPort });
+      await new Promise((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      socket.setNoDelay(true); // what an SSH client would do for its own socket
+      const stream = new Duplex({
+        write(chunk: Buffer, _encoding, done) {
+          socket.write(chunk, done);
+        },
+        read() {
+          socket.resume();
+        },
+        destroy(error, done) {
+          socket.destroy();
+          done(error);
+        },
+      });
+      socket.on('data', (data: Buffer) => {
+        if (!stream.push(data)) socket.pause();
+      });
+      socket.on('end', () => stream.push(null));
+      socket.on('error', (error) => stream.destroy(error));
+      return stream;
+    };
+    const conn = await connected({ ...options(), socket: channel });
+    const { sql, length } = longSql(50_000);
+    expect((await conn.query(sql)).rows).toEqual([{ n: length }]);
   });
 
   it('fails with ETLS against another CA', async () => {

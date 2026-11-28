@@ -3,7 +3,7 @@
 // asked for. ASE speaks TLS from the first byte, so it is one more layer of
 // the stream (docs/protocol/01 §8).
 
-import { connect as tcpConnect } from 'node:net';
+import { type Socket, connect as tcpConnect } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { ConnectionOptions } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
@@ -19,7 +19,8 @@ export interface SocketOptions {
 /**
  * Opens the stream the session runs over, in place of a TCP connection.
  * Resolve with a connected binary `Duplex` (`net.Socket`, an SSH channel...),
- * or reject; a rejection that isn't an `AseError` becomes `ECONNECT`.
+ * or reject; a rejection that isn't an `AseError` becomes `ECONNECT`. With
+ * the `tls` option, TLS runs over it.
  */
 export type SocketFactory = (options: SocketOptions) => Promise<Duplex>;
 
@@ -38,7 +39,12 @@ export async function openStream(
   tls?: ConnectionOptions,
 ): Promise<Duplex> {
   const stream = await openPlain(options, factory, keepAliveDelayMs);
-  return tls === undefined ? stream : await startTls(stream, tls, options);
+  if (tls === undefined) return stream;
+  // A packet per TLS record (01 §8.2) with Nagle on waits for the server's
+  // delayed ACK, some 40 ms a request. The driver's own socket has it off;
+  // so does a socket from the hook, when it is one.
+  if (factory !== undefined) (stream as Partial<Socket>).setNoDelay?.(true);
+  return await startTls(stream, tls, options);
 }
 
 async function openPlain(

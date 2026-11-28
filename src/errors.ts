@@ -8,7 +8,8 @@ import type { QueryResult } from './result.ts';
  * What went wrong, as a stable string to switch on:
  *
  * - `ECONNECT`: the TCP connection couldn't be opened.
- * - `ETLS`: the TLS handshake failed.
+ * - `ETLS`: TLS failed: the handshake, the `tls` options, or the connection
+ *   after it; or a TLS port answered a connection made without `tls`.
  * - `ELOGIN`: the server refused the login.
  * - `ETIMEOUT`: a connect, request or pool timeout ran out.
  * - `ECANCEL`: the request was cancelled.

@@ -1,6 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import { type ConnectOptions, resolveConfig } from '../../src/config.ts';
+import { AseError } from '../../src/errors.ts';
+
+const CA = readFileSync(new URL('../../docker/tls/ca.crt', import.meta.url));
 
 const BASE: ConnectOptions = { host: 'db', user: 'u' };
 
@@ -133,11 +137,24 @@ describe('resolveConfig', () => {
     expect(delayed.keepAliveDelayMs).toBe(1000);
   });
 
-  it("tls: none by default or with false, Node's defaults with true, or the options given", () => {
+  it('tls: none by default or with false; else the options and a secure context made from them', () => {
     expect(resolveConfig({ ...BASE, tls: false }).tls).toBeUndefined();
-    expect(resolveConfig({ ...BASE, tls: true }).tls).toEqual({});
-    const tls = { ca: 'PEM', servername: 'DB_TEST', minVersion: 'TLSv1' } as const;
-    expect(resolveConfig({ ...BASE, tls }).tls).toBe(tls);
+    const context = { secureContext: expect.objectContaining({ context: expect.anything() }) };
+    expect(resolveConfig({ ...BASE, tls: true }).tls).toEqual(context);
+    const tls = { ca: CA, servername: 'DB_TEST', minVersion: 'TLSv1' } as const;
+    expect(resolveConfig({ ...BASE, tls }).tls).toEqual({ ...tls, ...context });
+  });
+
+  it('tls options OpenSSL cannot use: ETLS, before anything is sent', () => {
+    const pem = readFileSync(new URL('../../docker/tls/DKSYBASE.crt', import.meta.url));
+    const config = (): unknown =>
+      resolveConfig({ ...BASE, tls: { cert: pem, key: pem, passphrase: 'wrong' } });
+    expect(config).toThrow(AseError);
+    expect(config).toThrow("the tls options can't be used: bad decrypt");
+    // One that can't be right is Node's TypeError, as the other options' are.
+    expect(() => resolveConfig({ ...BASE, tls: { minVersion: 'TLSv9' as never } })).toThrow(
+      TypeError,
+    );
   });
 
   it('treats an empty database or a blank init as none', () => {
@@ -168,9 +185,15 @@ describe('resolveConfig', () => {
     ['a signal that is none', { signal: {} as never }, /signal must be an AbortSignal/],
     ['a tls that is neither', { tls: 'yes' as never }, /tls must be a boolean or options/],
     ['a null tls', { tls: null as never }, /tls must be a boolean or options/],
-    ['tls.host', { tls: { host: 'other' } }, /tls.host can't be set/],
-    ['tls.port', { tls: { port: 5443 } }, /tls.port can't be set/],
-    ['tls.socket', { tls: { socket: {} as never } }, /tls.socket can't be set/],
+    ['tls as an array', { tls: [] as never }, /tls must be a boolean or options/],
+    ['tls.host', { tls: { host: 'other' } as never }, /tls.host can't be set/],
+    ['tls.port', { tls: { port: 5443 } as never }, /tls.port can't be set/],
+    ['tls.socket', { tls: { socket: {} } as never }, /tls.socket can't be set/],
+    [
+      'tls.secureContext',
+      { tls: { secureContext: {} } as never },
+      /tls.secureContext can't be set: the driver makes it/,
+    ],
     ['a text size over 2^31 - 1', { textSize: 2 ** 31 }, /textSize/],
     [
       'an unknown password encryption',

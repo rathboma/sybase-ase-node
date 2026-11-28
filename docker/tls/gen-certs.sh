@@ -14,6 +14,9 @@
 #                  key (ErrBadEncoding) and a certificate whose CN isn't the
 #                  server name (X509NamesNotEqualErr), see docs/protocol/01 §8.
 #                  The SANs let clients verify the host they dial.
+#   cn-only.crt    the same for a server DB_TEST, with no SANs, as ASE
+#                  certificates usually are: clients must check the name
+#                  (`servername`), not the host. For unit tests' TLS servers.
 #
 # The CA's key is thrown away: rerun the script to issue a new set. Every
 # certificate expires on 2037-12-31: ASE 15.7's SSL Plus refuses one that
@@ -43,21 +46,26 @@ new_ca() { # <file> <CN>
 new_ca ca.crt "sybase-ase-node test CA"
 new_ca wrong-ca.crt "sybase-ase-node unrelated test CA"
 
-openssl req -newkey rsa:2048 -sha256 -nodes -keyout "$work/server.key" \
-  -out "$work/server.csr" -subj "/CN=$SERVER" 2>/dev/null
-cat >"$work/server.ext" <<EOF
-basicConstraints=CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:localhost,DNS:dksybase,IP:127.0.0.1,IP:::1
-EOF
-openssl x509 -req -sha256 -days "$DAYS" -in "$work/server.csr" \
-  -CA ca.crt -CAkey "$work/ca.crt.key" -set_serial "0x$(openssl rand -hex 16)" \
-  -extfile "$work/server.ext" -out "$work/server.crt" 2>/dev/null
-# PBE-SHA1-3DES: the PKCS#8 encryption ASE 15.7's SSL Plus reads.
-openssl pkcs8 -topk8 -v1 PBE-SHA1-3DES -in "$work/server.key" \
-  -passout "pass:$KEY_PASSWORD" -out "$work/server.p8"
-cat "$work/server.crt" "$work/server.p8" >"$SERVER.crt"
+new_server() { # <file> <CN> [subjectAltName]
+  openssl req -newkey rsa:2048 -sha256 -nodes -keyout "$work/$1.key" \
+    -out "$work/$1.csr" -subj "/CN=$2" 2>/dev/null
+  {
+    echo "basicConstraints=CA:FALSE"
+    echo "keyUsage=critical,digitalSignature,keyEncipherment"
+    echo "extendedKeyUsage=serverAuth"
+    if [ -n "${3:-}" ]; then echo "subjectAltName=$3"; fi
+  } >"$work/$1.ext"
+  openssl x509 -req -sha256 -days "$DAYS" -in "$work/$1.csr" \
+    -CA ca.crt -CAkey "$work/ca.crt.key" -set_serial "0x$(openssl rand -hex 16)" \
+    -extfile "$work/$1.ext" -out "$work/$1.pem" 2>/dev/null
+  openssl verify -CAfile ca.crt "$work/$1.pem" >/dev/null
+  # PBE-SHA1-3DES: the PKCS#8 encryption ASE 15.7's SSL Plus reads.
+  openssl pkcs8 -topk8 -v1 PBE-SHA1-3DES -in "$work/$1.key" \
+    -passout "pass:$KEY_PASSWORD" -out "$work/$1.p8"
+  cat "$work/$1.pem" "$work/$1.p8" >"$1"
+}
 
-openssl verify -CAfile ca.crt "$work/server.crt" >/dev/null
-echo "wrote ca.crt, wrong-ca.crt, $SERVER.crt (valid until $(openssl x509 -in ca.crt -noout -enddate | cut -d= -f2))"
+new_server "$SERVER.crt" "$SERVER" "DNS:localhost,DNS:dksybase,IP:127.0.0.1,IP:::1"
+new_server cn-only.crt DB_TEST
+
+echo "wrote ca.crt, wrong-ca.crt, $SERVER.crt, cn-only.crt (valid until $(openssl x509 -in ca.crt -noout -enddate | cut -d= -f2))"

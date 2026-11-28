@@ -5,10 +5,15 @@
 
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { createServer as createTcpServer, type Server, connect as tcpConnect } from 'node:net';
-import type { Duplex } from 'node:stream';
+import {
+  createServer as createTcpServer,
+  type Server,
+  type Socket,
+  connect as tcpConnect,
+} from 'node:net';
+import { Duplex } from 'node:stream';
 import { createServer as createTlsServer, type TLSSocket, type TlsOptions } from 'node:tls';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connect } from '../../../src/connection.ts';
 import { AseError } from '../../../src/errors.ts';
 import { PacketType } from '../../../src/protocol/packet.ts';
@@ -26,21 +31,23 @@ const SERVER_PEM = certs('DKSYBASE.crt');
 const SERVER_KEY_PASSWORD = 'ase_tls_test_pw';
 const CA = certs('ca.crt');
 const WRONG_CA = certs('wrong-ca.crt');
+/** A server DB_TEST's certificate with no SANs, as ASE certificates usually are. */
+const CN_ONLY_PEM = certs('cn-only.crt');
 
 const servers: Server[] = [];
+/** Every connection the servers accepted: destroyed after each test, or close() would wait for them. */
+const accepted: Socket[] = [];
 
 afterEach(async () => {
+  for (const socket of accepted.splice(0)) socket.destroy();
   await Promise.all(
-    servers.splice(0).map((server) => {
-      // Connections left open would keep close() waiting.
-      (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
-      return new Promise((resolve) => server.close(resolve));
-    }),
+    servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))),
   );
 });
 
 async function listen(server: Server): Promise<number> {
   servers.push(server);
+  server.on('connection', (socket: Socket) => accepted.push(socket));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return (server.address() as { port: number }).port;
 }
@@ -51,14 +58,18 @@ interface TlsServer {
   readonly servernames: (string | false | null)[];
 }
 
-/** A TLS server with the test certificate; `onSecure` gets each connection once secure. */
+/**
+ * A TLS server with the test certificate (or `pem`'s); `onSecure` gets each
+ * connection once secure.
+ */
 async function tlsServer(
   onSecure: (socket: TLSSocket) => void = (socket) => socket.pipe(socket),
   options: TlsOptions = {},
+  pem: Buffer = SERVER_PEM,
 ): Promise<TlsServer> {
   const servernames: (string | false | null)[] = [];
   const server = createTlsServer(
-    { cert: SERVER_PEM, key: SERVER_PEM, passphrase: SERVER_KEY_PASSWORD, ...options },
+    { cert: pem, key: pem, passphrase: SERVER_KEY_PASSWORD, ...options },
     (socket) => {
       servernames.push(socket.servername);
       socket.on('error', () => undefined);
@@ -165,16 +176,34 @@ describe('openStream with tls', () => {
     stream.destroy();
   });
 
-  it("fails with ETLS when the certificate doesn't name the host, naming the server it does", async () => {
+  it("fails with ETLS when a certificate with no SANs doesn't name the host, naming the server it does", async () => {
+    const server = await tlsServer(undefined, {}, CN_ONLY_PEM);
+    const error = await rejection(
+      openStream(target(server.port), undefined, undefined, { ca: CA }),
+    );
+    expect(error.code).toBe('ETLS');
+    expect(error.message).toMatch(
+      /ASE certificates name the server, not its host: if DB_TEST is the server you meant, pass tls: \{ servername: 'DB_TEST' \}$/,
+    );
+    // Which works: with no DNS name in its SANs, Node checks the CN.
+    const stream = await openStream(target(server.port), undefined, undefined, {
+      ca: CA,
+      servername: 'DB_TEST',
+    });
+    expect((await roundTrip(stream, Buffer.from('named'))).toString()).toBe('named');
+    stream.destroy();
+  });
+
+  it('suggests no servername when the certificate has DNS names: Node never checks its CN then', async () => {
     const server = await tlsServer();
     const error = await rejection(
       openStream(target(server.port), undefined, undefined, { ca: CA, servername: 'db.example' }),
     );
     expect(error.code).toBe('ETLS');
-    expect(error.message).toMatch(/Host: db\.example\. is not in the cert's altnames/);
     expect(error.message).toMatch(
-      /ASE certificates name the server, not its host: if DKSYBASE is the server, pass tls: \{ servername: 'DKSYBASE' \}$/,
+      /Host: db\.example\. is not in the cert's altnames: DNS:localhost/,
     );
+    expect(error.message).not.toMatch(/servername/);
   });
 
   it('talks to a server that speaks only TLS 1.0 when told to, and says how when not', async () => {
@@ -239,6 +268,66 @@ describe('openStream with tls', () => {
     setTimeout(() => controller.abort(new Error('gave up')), 50);
     await expect(opening).rejects.toThrow('gave up');
     await serverSawClose;
+  });
+
+  it('fails with ETLS for options OpenSSL cannot use, closing the connection', async () => {
+    let closed: () => void = () => undefined;
+    const serverSawClose = new Promise<void>((resolve) => {
+      closed = resolve;
+    });
+    const port = await listen(createTcpServer((socket) => socket.on('close', closed)));
+    const tls = { cert: SERVER_PEM, key: SERVER_PEM, passphrase: 'wrong' };
+    const error = await rejection(openStream(target(port), undefined, undefined, tls));
+    expect(error.code).toBe('ETLS');
+    expect(error.message).toBe("the tls options can't be used: bad decrypt");
+    await serverSawClose;
+  });
+
+  it("turns Nagle off on the socket hook's socket: a packet per record would wait on delayed ACKs", async () => {
+    const server = await tlsServer();
+    const socket = tcpConnect({ host: '127.0.0.1', port: server.port });
+    await new Promise((resolve) => socket.once('connect', resolve));
+    const setNoDelay = vi.spyOn(socket, 'setNoDelay');
+    const stream = await openStream(
+      target(server.port, 'localhost'),
+      () => Promise.resolve(socket),
+      undefined,
+      {
+        ca: CA,
+      },
+    );
+    expect(setNoDelay).toHaveBeenCalledWith(true);
+    stream.destroy();
+  });
+
+  it('runs over a hook stream that is not a socket (an SSH channel, say)', async () => {
+    const server = await tlsServer();
+    const hook = async (): Promise<Duplex> => {
+      const socket = tcpConnect({ host: '127.0.0.1', port: server.port });
+      await new Promise((resolve) => socket.once('connect', resolve));
+      // Bytes in and out, and nothing else of a socket's.
+      const channel = new Duplex({
+        write(chunk: Buffer, _encoding, done) {
+          socket.write(chunk, done);
+        },
+        read() {
+          socket.resume();
+        },
+        destroy(error, done) {
+          socket.destroy();
+          done(error);
+        },
+      });
+      socket.on('data', (data: Buffer) => {
+        if (!channel.push(data)) socket.pause();
+      });
+      socket.on('end', () => channel.push(null));
+      return channel;
+    };
+    const stream = await openStream(target(server.port, 'localhost'), hook, undefined, { ca: CA });
+    const big = Buffer.alloc(200_000, 0x61);
+    expect(await roundTrip(stream, big)).toEqual(big);
+    stream.destroy();
   });
 });
 
@@ -398,6 +487,22 @@ describe('connect() with tls', () => {
     const query = fake?.received[2];
     expect(query?.packetLengths.length).toBeGreaterThan(1); // 512-byte packets: no packet size was negotiated
     expect(query?.payload.toString('latin1')).toContain(sql);
+  });
+
+  it('fails with ETLS when a TLS 1.3 server refuses the client certificate after the handshake', async () => {
+    // TLS 1.3 finishes the client's handshake before the server checks its
+    // certificate, so the refusal is an alert on the established connection.
+    const server = await tlsServer(() => undefined, {
+      requestCert: true,
+      rejectUnauthorized: true,
+      ca: CA,
+      minVersion: 'TLSv1.3',
+    });
+    const error = await rejection(
+      connect({ host: 'localhost', port: server.port, user: 'u', password: 'p', tls: { ca: CA } }),
+    );
+    expect(error.code).toBe('ETLS');
+    expect(error.message).toBe('TLS failed: tlsv13 alert certificate required');
   });
 
   it('fails with ETLS, not a TDS error, when a plaintext login gets a TLS alert', async () => {

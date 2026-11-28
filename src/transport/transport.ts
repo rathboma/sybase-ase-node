@@ -48,7 +48,7 @@ export class Transport {
   /** A whole packet has come: the peer speaks TDS, so an end part-way is a disconnect. */
   private spoken = false;
   /** The first two bytes received, to tell a TLS alert from TDS. */
-  private head: Buffer = Buffer.alloc(0);
+  private readonly head: number[] = [];
 
   /** `debug` hears every packet sent and received, before the handler sees a received one. */
   constructor(stream: Duplex, handler: TransportHandler, debug?: DebugHook) {
@@ -221,7 +221,7 @@ export class Transport {
 
   private readonly onData = (chunk: Buffer): void => {
     if (this.done) return;
-    if (this.head.length < 2) this.head = Buffer.concat([this.head, chunk]).subarray(0, 2);
+    for (let i = 0; this.head.length < 2 && i < chunk.length; i++) this.head.push(chunk[i] ?? 0);
     this.reader.push(chunk);
     this.pump();
   };
@@ -238,9 +238,13 @@ export class Transport {
   private readonly onClose = (): void => this.seeEnd('close');
 
   private readonly onError = (error: Error): void => {
+    // An AseError is the stream's own verdict (a TLS failure after the
+    // handshake is ETLS): as it is.
     this.finish(
-      this.tlsPortError(error) ??
-        new AseError('ESOCKET', `the connection failed: ${error.message}`, { cause: error }),
+      isAseError(error)
+        ? error
+        : (this.tlsPortError(error) ??
+            new AseError('ESOCKET', `the connection failed: ${error.message}`, { cause: error })),
     );
   };
 
