@@ -185,9 +185,14 @@ the test CA are committed in `docker/tls/`, with `wrong-ca.crt` for
 negative tests; `docker/tls/gen-certs.sh` regenerates them. They expire on
 2037-12-31: ASE 15.7 refused every 2038 expiry date tried.
 
-TLS 1.0 servers need more of Node than options, and the endpoint tests
-show it: no empty fragments, one TLS record per TDS packet, Nagle off
-(docs/protocol/01 §8.2).
+`test/integration/tls.test.ts` covers the `tls` option: login, requests
+and results of many packets, a cancel, a slow streamed result, TLS over the
+`socket` hook, and each failure as `ETLS`. `tls-endpoint.test.ts` hands
+Node's own TLS sockets to the driver through the `socket` hook, to pin
+what the option works around (docs/protocol/01 §8.2): TLS 1.0 only, empty
+fragments, packets sharing a TLS record. `test/unit/transport/tls.test.ts`
+runs the handshake and its failures against TLS servers in the test
+process, with the same certificates, a TLS 1.0-only one among them.
 
 Rules:
 

@@ -13,9 +13,9 @@ bridge and no ODBC/FreeTDS.
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
 > its output parameters and return status too, and `close()` logs out.
 > Any request can be cancelled or timed out, leaving the connection
-> usable. A `debug` hook and diagnostics_channel tracing show what goes
-> on. TLS, transactions and the pool come in later milestones. Nothing is
-> published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> usable. `tls` connects to a server's SSL port. A `debug` hook and
+> diagnostics_channel tracing show what goes on. Transactions and the pool
+> come in later milestones. Nothing is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -181,6 +181,31 @@ await connect({ host, user, password, charset: 'iso_1', codec: (cs) => (cs === '
 Without a codec for the charset, `connect()` rejects with `ECHARSET` before
 anything is sent. A query with text the session charset can't hold, as
 ASE converts it, rejects with `ECHARSET` too, before it is sent.
+
+## TLS
+
+ASE's SSL ports speak TLS from the first byte, so TLS is an option, set for
+the port you connect to. `tls: true` uses Node's defaults; otherwise pass
+options for `tls.connect`:
+
+```ts
+import { readFileSync } from 'node:fs';
+
+await connect({ host, port: 5443, user, password, tls: { ca: readFileSync('ca.pem') } });
+
+// ASE certificates carry the server name as their CN. When the
+// certificate doesn't also name the host you dial, check that name:
+await connect({ host: '10.0.0.5', port: 5443, user, password, tls: { ca, servername: 'DB_TEST' } });
+
+// ASE 15.7 and 16.0 SP02 speak only TLS 1.0, which Node refuses by default:
+await connect({ host, port: 5443, user, password,
+  tls: { ca, minVersion: 'TLSv1', ciphers: 'DEFAULT@SECLEVEL=0' } });
+```
+
+A failed handshake rejects with `ETLS`, saying what to try, and so does a
+TLS port reached without `tls`. TLS runs over the `socket` hook's stream
+when there is one (an SSH tunnel, say), and the password is still
+encrypted. The `debug` hook sees the TDS packets inside TLS.
 
 ## Debugging
 

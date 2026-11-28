@@ -691,7 +691,7 @@ The error tells the client unambiguously what went wrong, so a driver could offe
 
 **ASE SSL is TLS from the very first byte** of the TCP connection, on a listener configured for SSL. That listener is an interfaces/`sql.ini` entry with the `ssl` filter, and the server needs `enable ssl` and a certificate. After the TLS handshake, the ordinary TDS login bytes flow unchanged inside the TLS channel. Unlike MS-SQL, there is no TDS-level pre-login and no in-band upgrade. Evidence:
 
-- LIVE (2026-11-28): the driver's unchanged login and requests, run over a TLS socket handed to it through the `socket` hook, log in and query (`test/integration/tls-endpoint.test.ts`), given the record boundaries of §8.2.
+- LIVE (2026-11-28): the driver's unchanged login and requests log in and query over TLS, with the `tls` option (`test/integration/tls.test.ts`) and over Node's own TLS sockets handed to it through the `socket` hook (`tls-endpoint.test.ts`), given the record boundaries of §8.2.
 - `SAP_go-dblib/tds/conn.go:55-113`: `net.Dial`, then `tls.Client(...).Handshake()` immediately, before any TDS packet is written. The login happens later through the same `conn`.
 - `thda_tds/session.go:160-169`: `tls.DialWithDialer` for `ssl=on`, after which the code is identical.
 - `AdoNetCore/Internal/InternalConnectionFactory.cs:113-131`: wraps the `NetworkStream` in `SslStream.AuthenticateAsClient` before `CreateConnectionInternal`.
@@ -738,17 +738,21 @@ SAP's Open Client 15.7 `isql` in that image didn't manage an SSL connection, eve
 
 ### 8.4 Node implementation
 
+`src/transport/tls.ts` (the `tls` option):
+
 ```js
 const socket = tls.connect({
-  host, port, servername, ca, rejectUnauthorized,
-  secureOptions: SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS,  // §8.2: always
-  // TLS 1.0 servers (ASE 15.7, 16.0 SP02) also need:
-  // minVersion: 'TLSv1', ciphers: 'DEFAULT@SECLEVEL=0'
+  ...options,                                  // the caller's: ca, rejectUnauthorized, minVersion...
+  socket: stream,                              // TCP (Nagle off), or the socket hook's stream
+  host,                                        // checked against the certificate, unless servername is given
+  servername: options.servername ?? (isIP(host) ? undefined : host),   // no SNI for an address (RFC 6066)
+  secureOptions: (options.secureOptions ?? 0) | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS,  // §8.2
 })
-socket.setNoDelay(true)
 ```
 
-The TDS bytes are the same as over TCP, but the transport must write each packet as a TLS record of its own: one write per packet, each after the previous one's callback (§8.2). The attention packet then queues behind the request's packets, so it still can't land between two of them.
+Then, once secure, a stream that hands each write to the TLS socket only once the previous write's callback has run: the transport writes a packet at a time, so each packet goes out as its own record (§8.2). The attention packet queues behind the request's packets, so it still can't land between two of them. The TDS code above is unchanged. Nagle is off because the TCP socket under TLS is the driver's, opened with `setNoDelay`; a `socket` hook's stream is the caller's to configure.
+
+The driver doesn't allow TLS 1.0 by default: a handshake that fails on the version is `ETLS`, saying to pass `minVersion: 'TLSv1'` and `ciphers: 'DEFAULT@SECLEVEL=0'`. The other failures are `ETLS` too, with a hint where there is one: a CA to pass, the certificate's CN to use as `servername`, a port that didn't answer in TLS. A plaintext login that gets a TLS alert (§8.2) is `ETLS` as well, from the transport: `15 03` is never the start of a TDS packet.
 
 ---
 

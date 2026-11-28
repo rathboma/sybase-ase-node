@@ -340,13 +340,20 @@ are UTF-16 on the wire regardless of charset, in the session byte order
 ## Transport
 
 `src/transport/` opens the byte stream and moves packets over it. The stream
-is a `net.Socket`, a `tls.TLSSocket` from M7, or any `Duplex` the caller's
-`socket` hook returns (an SSH tunnel, say). ASE TLS is TLS from the first
-byte (no in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect` is used
-directly when `encrypt: true`. Each message goes out in one corked write;
+is a `net.Socket`, or any `Duplex` the caller's `socket` hook returns (an
+SSH tunnel, say), and with the `tls` option, TLS over either
+(`src/transport/tls.ts`, D44). ASE TLS is TLS from the first byte (no
+in-band upgrade like MS-SQL's PRELOGIN), so `tls.connect({ socket })` runs
+before the login, with OpenSSL's empty fragments off (ASE 15.7 misreads
+the login with them), and its socket is wrapped in a stream that hands
+each write to TLS only once the one before it has gone: one TLS record per
+packet, as ASE answers no request whose packets share a record (01 §8.2).
+The transport above it is the same either way. A handshake failure is
+`ETLS`, with a hint for the usual causes. Each message goes out in one corked write;
 incoming bytes go through `PacketReader`; the end of the stream is reported
 once, with its reason (`ESOCKET`; `EPROTOCOL` for bytes that aren't TDS,
-or an end before one whole packet came; `ECLOSED` for an end part-way
+or an end before one whole packet came, `ETLS` when those bytes were a TLS
+alert, from an SSL port; `ECLOSED` for an end part-way
 through a packet or a message after that, which is how ASE drops a killed
 session mid-response, 01 §9; or none for a plain close between messages).
 The connect timeout covers the socket, the login and the setup batch (D23).
@@ -374,7 +381,8 @@ import { connect, createPool, sql } from 'sybase-ase-node';
 const conn = await connect({
   host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
   database: 'ase_node_test', appName: 'my-app',
-  tls: false, passwordEncryption: 'auto',          // 'auto' | 'require' | 'disable'
+  tls: false,                    // true | tls.connect options, for an SSL port
+  passwordEncryption: 'auto',    // 'auto' | 'require' | 'disable'
 });
 
 // Buffered: all result sets, row counts, messages
