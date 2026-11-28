@@ -17,7 +17,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M3 | Language queries and core data types (public API v0) | ✅ done | #15 (#16-#19) |
 | M4 | Complete data types and character sets | ✅ done | #20 (#21-#24) |
 | M5 | Parameters and stored procedures | ✅ done | #25 (#26-#29) |
-| M6 | Streaming, cancellation, timeouts, robustness | 🟨 in progress | #30 (#31-#34) |
+| M6 | Streaming, cancellation, timeouts, robustness | ✅ done | #30 (#31-#34) |
 | M7 | TLS | ⬜ todo | #35 (#36-#37) |
 | M8 | Transactions, session state and Pool | ⬜ todo | #38 (#39-#40) |
 | M9 | Prepared statements (TDS_DYNAMIC) and batched execution | ⬜ todo | #41 (#42-#43) |
@@ -587,8 +587,16 @@ Tasks:
       the long mode. 144 000 parser cases and 30 000 session cases found
       no parser bug; the review showed the session fuzz let a hang pass
       as a hang-up, and the stray bytes it had met, now fixed; TESTING §1)
-- [ ] Benchmarks (`bench/`): rows/sec decoding a 1M-row result, compared
+- [x] Benchmarks (`bench/`): rows/sec decoding a 1M-row result, compared
       with jConnect on the same machine (record numbers in `docs/`)
+      (M6.4: `npm run bench`, results in `docs/benchmarks.md`. The parser
+      alone over a recorded response, the whole driver over it through the
+      `socket` hook, then live, and jConnect live. The profile's hot spots
+      were per-value `Map` lookups, datetime string building and numeric
+      magnitudes built as bigints a byte at a time; fixed, the parser went
+      from 1.05 M to 1.48 M rows/s and the live read (object rows) from
+      650 k to 720-790 k, where jConnect reads 860-970 k; the rest is in
+      the session layer, one event per row)
 
 Acceptance:
 - Integration: cancel `waitfor delay '00:01:00'` within 1 s and run another

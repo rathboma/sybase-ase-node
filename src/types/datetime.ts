@@ -182,12 +182,26 @@ export function parseTime(text: string): number | undefined {
   return match === null ? undefined : timeOfDay(...match.slice(1));
 }
 
-const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n));
+/** `00` to `99`, and `000` to `999`: a value's fields are formatted per row, so they're looked up. */
+const PAD2: readonly string[] = Array.from({ length: 100 }, (_, n) => String(n).padStart(2, '0'));
+const PAD3: readonly string[] = Array.from({ length: 1000 }, (_, n) => String(n).padStart(3, '0'));
+
+const pad2 = (n: number): string => PAD2[n] ?? String(n);
+
+/**
+ * The last date formatted, as the rows of a result often share their day.
+ * Plain module state, as the work is pure and synchronous.
+ */
+let lastDays = Number.NaN;
+let lastDate = '';
 
 /** `YYYY-MM-DD` of a count of days since 1970-01-01. */
 function formatDate(days: number): string {
+  if (days === lastDays) return lastDate;
   const [year, month, day] = civilDate(days);
-  return `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+  lastDate = `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+  lastDays = days;
+  return lastDate;
 }
 
 /** `HH:MM:SS`, then `.` and `digits` digits of the fraction, of microseconds since midnight. */
@@ -196,8 +210,8 @@ function formatTime(us: number, digits: Digits): string {
   const hms = `${pad2(Math.floor(seconds / 3600))}:${pad2(Math.floor(seconds / 60) % 60)}:${pad2(seconds % 60)}`;
   if (digits === 0) return hms;
   const fraction = us - seconds * US_PER_SECOND;
-  const shown = digits === 3 ? Math.floor(fraction / US_PER_MS) : fraction;
-  return `${hms}.${String(shown).padStart(digits, '0')}`;
+  if (digits === 3) return `${hms}.${PAD3[Math.floor(fraction / US_PER_MS)]}`;
+  return `${hms}.${String(fraction).padStart(digits, '0')}`;
 }
 
 /**

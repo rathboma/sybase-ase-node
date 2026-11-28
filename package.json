@@ -70,7 +70,9 @@
     "test:differential": "vitest run --project differential",
     "test:fuzz": "vitest run --project unit test/unit/fuzz",
     "test:watch": "vitest --project unit",
-    "check:package": "npm run build && publint && attw --pack ."
+    "check:package": "npm run build && publint && attw --pack .",
+    "bench": "node bench/run.ts",
+    "bench:record": "node bench/record-fixture.ts"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

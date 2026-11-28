@@ -97,7 +97,8 @@ channels. We don't. Every packet uses channel 0.)
   parameterised so the test suite can also decode jConnect's big-endian
   captures. Two things ignore the session order and have explicit
   big-endian methods: the packet header length (`u16be`) and the
-  NUMERIC/DECIMAL magnitude (`bigUintBE`, 02 §3.8).
+  NUMERIC/DECIMAL magnitude (`bigUintBE`, or `uintBE` for one of up to 6
+  bytes, which is an exact number and much cheaper, 02 §3.8).
 - `ByteWriter` is a growable buffer with the same endian-aware API, plus
   `setU16`/`setU32` to patch a length once the body after it is written.
 

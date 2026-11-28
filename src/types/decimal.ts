@@ -5,10 +5,15 @@
 
 import type { DecimalMode } from './type-options.ts';
 
-/** The decimal string of `magnitude × 10^-scale`, negative when `negative` and not zero. */
-export function scaledToString(negative: boolean, magnitude: bigint, scale: number): string {
-  const sign = negative && magnitude !== 0n ? '-' : '';
+/** The decimal string of `magnitude × 10^-scale` (a bigint, or a safe integer), negative when `negative` and not zero. */
+export function scaledToString(
+  negative: boolean,
+  magnitude: bigint | number,
+  scale: number,
+): string {
+  // A number magnitude is a safe integer, so it prints without an exponent.
   const digits = magnitude.toString();
+  const sign = negative && digits !== '0' ? '-' : '';
   if (scale === 0) return sign + digits;
   const padded = digits.padStart(scale + 1, '0');
   return `${sign}${padded.slice(0, -scale)}.${padded.slice(-scale)}`;
@@ -21,7 +26,7 @@ export function scaledToString(negative: boolean, magnitude: bigint, scale: numb
  */
 export function scaledValue(
   negative: boolean,
-  magnitude: bigint,
+  magnitude: bigint | number,
   scale: number,
   mode: DecimalMode,
 ): string | number {

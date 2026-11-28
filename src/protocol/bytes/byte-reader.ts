@@ -187,9 +187,25 @@ export class ByteReader {
    */
   bigUintBE(n: number): bigint {
     this.need(n);
+    // Six bytes at a time: each fits a number exactly.
     let value = 0n;
-    for (let i = 0; i < n; i++) value = (value << 8n) | BigInt(this.u8());
+    for (let left = n; left > 0; ) {
+      const k = Math.min(left, 6);
+      value = (value << BigInt(8 * k)) | BigInt(this.uintBE(k));
+      left -= k;
+    }
     return value;
+  }
+
+  /**
+   * `n` (0-6) bytes as an unsigned big-endian integer, whatever the session
+   * order: a NUMERIC magnitude small enough to be an exact number.
+   */
+  uintBE(n: number): number {
+    if (n === 0) return 0;
+    if (!(Number.isInteger(n) && n > 0 && n <= 6)) throw new RangeError(`invalid byte count: ${n}`);
+    const at = this.take(n);
+    return this.src.readUIntBE(at, n);
   }
 
   /** The next `n` bytes, copied. */

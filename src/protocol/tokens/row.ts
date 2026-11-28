@@ -6,6 +6,7 @@
 import { AseError } from '../../errors.ts';
 import { readValue, type Value } from '../../types/values.ts';
 import type { ByteReader } from '../bytes/byte-reader.ts';
+import type { ColumnFormat } from './rowfmt.ts';
 import type { ParseContext, TokenDecoder } from './token-stream-parser.ts';
 
 export interface RowToken {
@@ -20,7 +21,11 @@ function decoder(type: RowToken['type']): TokenDecoder<RowToken> {
     if (columns === undefined) {
       throw new AseError('EPROTOCOL', 'no ROWFMT or ROWFMT2 came before it to describe it');
     }
-    return { type, values: columns.map((column) => readValue(reader, column, ctx)) };
+    const values = new Array<Value>(columns.length);
+    for (let i = 0; i < columns.length; i++) {
+      values[i] = readValue(reader, columns[i] as ColumnFormat, ctx);
+    }
+    return { type, values };
   };
 }
 

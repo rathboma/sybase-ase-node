@@ -19,7 +19,11 @@ export function readNumeric(
 ): string | number {
   const sign = reader.u8();
   if (sign > 1) throw new AseError('EPROTOCOL', `a NUMERIC value can't have sign byte ${sign}`);
-  return scaledValue(sign === 1, reader.bigUintBE(length - 1), scale, mode);
+  // Up to 6 bytes (48 bits) the magnitude is an exact number, which is
+  // much cheaper to build than a bigint: numeric(14) and narrower.
+  const bytes = length - 1;
+  const magnitude = bytes <= 6 ? reader.uintBE(bytes) : reader.bigUintBE(bytes);
+  return scaledValue(sign === 1, magnitude, scale, mode);
 }
 
 /** ASE's largest precision for numeric and decimal (02 §3.8). */

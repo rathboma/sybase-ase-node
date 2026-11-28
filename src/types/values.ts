@@ -170,36 +170,57 @@ const TEXT_TIMESTAMP_LENGTH = 8;
  */
 export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseContext): Value {
   if ((format.status & COLUMN_STATUS) !== 0 && (reader.u8() & STATUS_NULL) !== 0) return null;
-  const { dataType } = format;
+  const read = READERS[format.dataType];
+  if (read === undefined) throw noFraming(format);
+  return read(reader, format, ctx);
+}
+
+/** Frames and decodes one value of a datatype, after any column-status byte. */
+type ValueReader = (reader: ByteReader, format: ValueFormat, ctx: ParseContext) => Value;
+
+/** The reader for a datatype's layout and decoder, or `undefined` when its framing is unknown. */
+function valueReader(dataType: number): ValueReader | undefined {
   const decode = DECODERS.get(dataType) ?? raw;
-  let length: number;
   switch (layoutOf(dataType)) {
     case 'fixed': {
       const fixed = FIXED_LENGTHS.get(dataType);
-      if (fixed === undefined) throw noFraming(format);
-      return decode(reader, fixed, format, ctx);
+      if (fixed === undefined) return undefined;
+      return (reader, format, ctx) => decode(reader, fixed, format, ctx);
     }
     case 'length1':
     case 'numeric':
     case 'bigdatetime':
-      length = reader.u8();
-      break;
+      return (reader, format, ctx) => {
+        const length = reader.u8();
+        return length === 0 ? null : decode(reader, length, format, ctx);
+      };
     case 'length4':
-      length = reader.u32();
-      break;
-    case 'textptr': {
-      const pointer = reader.u8();
-      if (pointer === 0) return null;
-      reader.skip(pointer + TEXT_TIMESTAMP_LENGTH);
-      return decode(reader, reader.u32(), format, ctx);
-    }
+      return (reader, format, ctx) => {
+        const length = reader.u32();
+        return length === 0 ? null : decode(reader, length, format, ctx);
+      };
+    case 'textptr':
+      return (reader, format, ctx) => {
+        const pointer = reader.u8();
+        if (pointer === 0) return null;
+        reader.skip(pointer + TEXT_TIMESTAMP_LENGTH);
+        return decode(reader, reader.u32(), format, ctx);
+      };
     case 'blob':
-      return readBlob(reader, format.blobType ?? 0, ctx);
+      return (reader, format, ctx) => readBlob(reader, format.blobType ?? 0, ctx);
     case undefined:
-      throw noFraming(format);
+      return undefined;
   }
-  return length === 0 ? null : decode(reader, length, format, ctx);
 }
+
+/**
+ * The reader of every datatype by code, worked out once: a value is read
+ * per row and column, so the lookups by layout and decoder aren't
+ * repeated for each (docs/benchmarks.md).
+ */
+const READERS: readonly (ValueReader | undefined)[] = Array.from({ length: 256 }, (_, code) =>
+  valueReader(code),
+);
 
 function noFraming(format: ValueFormat): AseError {
   return new AseError(
