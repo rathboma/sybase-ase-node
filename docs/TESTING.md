@@ -183,7 +183,11 @@ ASE_HOST=127.0.0.1 ASE_TLS_PORT=5443 npm run test:integration
 Its certificate (CN `DKSYBASE`, SANs `localhost`, `127.0.0.1`, `::1`) and
 the test CA are committed in `docker/tls/`, with `wrong-ca.crt` for
 negative tests; `docker/tls/gen-certs.sh` regenerates them. They expire on
-2037-12-31, the last date ASE 15.7 accepts.
+2037-12-31: ASE 15.7 refused every 2038 expiry date tried.
+
+TLS 1.0 servers need more of Node than options, and the endpoint tests
+show it: no empty fragments, one TLS record per TDS packet, Nagle off
+(docs/protocol/01 §8.2).
 
 Rules:
 
