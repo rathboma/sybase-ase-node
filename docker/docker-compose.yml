@@ -25,25 +25,32 @@ services:
       start_period: 10s
 
   # Optional second server: ASE 15.7 ESD#1 with a **utf8** server charset.
-  # Covers the older-version matrix and utf8-server behaviour. Start with:
+  # Covers the older-version matrix and utf8-server behaviour, and is the TLS
+  # test server: an SSL listener (TLS 1.0 only) on port 5443, with the
+  # certificate in docker/tls/ (validate against docker/tls/ca.crt). Start with:
   #   docker compose -f docker/docker-compose.yml --profile ase157 up -d --wait ase157
-  # Server name DKSYBASE (hostname must be "dksybase"), port 5015. Logins:
-  # sa/password, and ase_test/ase_test_pw1 (user in database ase_node_test).
+  # (profile `tls` starts it too). Server name DKSYBASE (hostname must be
+  # "dksybase"), port 5015, TLS port 5443. Logins: sa/password, and
+  # ase_test/ase_test_pw1 (user in database ase_node_test).
   ase157:
-    profiles: ["ase157"]
+    profiles: ["ase157", "tls"]
     image: ${ASE157_IMAGE:-datagrip/sybase:15.7}
     container_name: sybase-ase-node-ase157
     hostname: dksybase
+    entrypoint: ["/bin/bash", "/docker-init/tls/ase157-entrypoint.sh"]
     environment:
       SYBASE_USER: ase_test
       SYBASE_PASSWORD: ase_test_pw1
       SYBASE_DB: ase_node_test
     ports:
       - "${ASE157_PORT:-5015}:5000"
+      - "${ASE157_TLS_PORT:-5443}:5443"
+    volumes:
+      - ./:/docker-init:ro
     healthcheck:
       test:
         - CMD-SHELL
-        - . /opt/sybase/SYBASE.sh >/dev/null 2>&1; printf 'select db_name()\ngo\n' | isql -Uase_test -Pase_test_pw1 -SDKSYBASE -Dase_node_test | grep -q ase_node_test
+        - test -f /tmp/tls-ready || exit 1; . /opt/sybase/SYBASE.sh >/dev/null 2>&1; printf 'select db_name()\ngo\n' | isql -Uase_test -Pase_test_pw1 -SDKSYBASE -Dase_node_test | grep -q ase_node_test
       interval: 5s
       timeout: 5s
       retries: 60

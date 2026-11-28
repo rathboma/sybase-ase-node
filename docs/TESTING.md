@@ -169,6 +169,22 @@ Uses `ASE_HOST` (default `127.0.0.1`), `ASE_PORT` (5000), `ASE_USER`
 `test/integration/**/*.test.ts` and are skipped (not failed) when
 `ASE_HOST` is unset, so `npm test` stays server-free.
 
+TLS tests (`describeTls`) also need `ASE_TLS_PORT`: an SSL listener on
+`ASE_HOST` where the same login works, validated against `ASE_TLS_CA`
+(default `docker/tls/ca.crt`). The docker one is the ASE 15.7 server's,
+port 5443, which speaks TLS 1.0 only (docs/protocol/01 §8):
+
+```sh
+docker compose -f docker/docker-compose.yml --profile tls up -d --wait   # ~35 s
+openssl s_client -connect 127.0.0.1:5443 -tls1 -cipher 'ALL@SECLEVEL=0' -CAfile docker/tls/ca.crt </dev/null
+ASE_HOST=127.0.0.1 ASE_TLS_PORT=5443 npm run test:integration
+```
+
+Its certificate (CN `DKSYBASE`, SANs `localhost`, `127.0.0.1`, `::1`) and
+the test CA are committed in `docker/tls/`, with `wrong-ca.crt` for
+negative tests; `docker/tls/gen-certs.sh` regenerates them. They expire on
+2037-12-31, the last date ASE 15.7 accepts.
+
 Rules:
 
 - Tests create their own objects (temp tables `#t`, or uniquely named objects
@@ -241,7 +257,7 @@ to add with its reason. The runner's own logic has unit tests
 | ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
 | ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
 | ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR (CI) |
-| TLS-enabled ASE | derived image (M8) | every PR once built |
+| TLS: ASE 15.7's SSL listener (TLS 1.0) | the same container, port 5443 (profile `tls` starts it too; `docker/tls/`). Native SSL, not a proxy: the 16.0 SP03 image is Express Edition, whose license lacks SSL (docs/protocol/01 §8.1) | every PR (CI, in the 15.7 job) |
 | `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
 
 ## CI
@@ -252,7 +268,7 @@ to add with its reason. The runner's own logic has unit tests
 |---|---|---|
 | `check` | ubuntu, Node 22 / 24 / 26 | `npm ci`, `lint`, `typecheck`, `check:package` (builds), unit tests |
 | `unit` | macOS and Windows, Node 24 | unit tests |
-| `integration` | ubuntu: ASE 16.0 on Node 22 and 24, ASE 15.7 utf8 on Node 24 | starts the compose service, `npm run test:integration` |
+| `integration` | ubuntu: ASE 16.0 on Node 22 and 24, ASE 15.7 utf8 (and its TLS listener, `ASE_TLS_PORT=5443`) on Node 24 | starts the compose service, `npm run test:integration` |
 
 `.github/workflows/differential.yml` runs the differential tests against
 ASE 16.0 nightly and on demand (never on PRs): it extracts jConnect from
@@ -269,8 +285,8 @@ includes the ASE error log). To reproduce a job locally:
 export ASE_IMAGE=mirror.gcr.io/blieusong/ase-server:latest ASE157_IMAGE=mirror.gcr.io/datagrip/sybase:15.7
 docker compose -f docker/docker-compose.yml up -d --wait                       # ASE 16.0
 ASE_HOST=127.0.0.1 npm run test:integration
-docker compose -f docker/docker-compose.yml --profile ase157 up -d --wait ase157   # ASE 15.7
-ASE_HOST=127.0.0.1 ASE_PORT=5015 ASE_SA_PASSWORD=password npm run test:integration
+docker compose -f docker/docker-compose.yml --profile ase157 up -d --wait ase157   # ASE 15.7 + TLS
+ASE_HOST=127.0.0.1 ASE_PORT=5015 ASE_SA_PASSWORD=password ASE_TLS_PORT=5443 npm run test:integration
 ```
 
 Never publish or re-host the ASE images: they contain SAP binaries. Only

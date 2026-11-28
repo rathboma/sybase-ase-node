@@ -43,6 +43,11 @@ tools/ase.sh isql -Uase_test -Pase_test_pw1 -q "select db_name()"
   `localhost:5015` (`tools/dev-setup.sh --ase157`, or compose profile
   `ase157`). Logins `sa`/`password` and `ase_test`/`ase_test_pw1` (database
   `ase_node_test`).
+- **TLS:** the same 15.7 container also serves native SSL on `localhost:5443`
+  (TLS 1.0 only; compose profile `tls` starts it too). Validate against
+  `docker/tls/ca.crt`; TLS tests run when `ASE_TLS_PORT=5443`. The 16.0 SP03
+  image can't do SSL (Express Edition license). What ASE does over TLS, and
+  what Node needs for it: `docs/protocol/01` §8.
 - Docker Hub rate limits (429) are handled: `tools/ase.sh up` falls back to
   `mirror.gcr.io`. The daemon isn't running in a fresh cloud sandbox;
   `tools/ase.sh up` starts it.

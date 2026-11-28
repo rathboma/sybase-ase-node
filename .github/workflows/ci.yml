@@ -75,9 +75,11 @@ jobs:
             port: 5000
             sa_password: sybase
             node: 22
-          - server: ASE 15.7 utf8
+          # Also the TLS test server: its SSL listener on 5443 (docker/tls/).
+          - server: ASE 15.7 utf8 + TLS
             service: ase157
             port: 5015
+            tls_port: 5443
             sa_password: password
             node: 24
     env:
@@ -89,6 +91,7 @@ jobs:
       SERVICE: ${{ matrix.service }}
       ASE_HOST: 127.0.0.1
       ASE_PORT: ${{ matrix.port }}
+      ASE_TLS_PORT: ${{ matrix.tls_port }}
       ASE_SA_PASSWORD: ${{ matrix.sa_password }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
