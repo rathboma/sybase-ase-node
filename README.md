@@ -203,9 +203,13 @@ await connect({ host, port: 5443, user, password,
 ```
 
 A failed handshake rejects with `ETLS`, saying what to try, and so does a
-TLS port reached without `tls`. TLS runs over the `socket` hook's stream
-when there is one (an SSH tunnel, say), and the password is still
-encrypted. The `debug` hook sees the TDS packets inside TLS.
+TLS port reached without `tls`, and so do options OpenSSL can't use (a
+wrong key passphrase), before anything is sent. The driver makes the TLS
+context itself, adding an option ASE needs, so `tls.secureContext` isn't
+taken. TLS runs over the `socket` hook's stream when there is one (an SSH
+tunnel, say): a `net.Socket` gets Nagle turned off, and for another stream
+turn it off on the socket underneath. The password is still encrypted, and
+the `debug` hook sees the TDS packets inside TLS.
 
 ## Debugging
 

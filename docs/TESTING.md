@@ -182,7 +182,9 @@ ASE_HOST=127.0.0.1 ASE_TLS_PORT=5443 npm run test:integration
 
 Its certificate (CN `DKSYBASE`, SANs `localhost`, `127.0.0.1`, `::1`) and
 the test CA are committed in `docker/tls/`, with `wrong-ca.crt` for
-negative tests; `docker/tls/gen-certs.sh` regenerates them. They expire on
+negative tests and `cn-only.crt` (CN `DB_TEST`, no SANs, as ASE
+certificates usually are) for unit tests' TLS servers;
+`docker/tls/gen-certs.sh` regenerates them. They expire on
 2037-12-31: ASE 15.7 refused every 2038 expiry date tried.
 
 `test/integration/tls.test.ts` covers the `tls` option: login, requests
