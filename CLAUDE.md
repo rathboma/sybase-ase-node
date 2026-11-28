@@ -20,6 +20,7 @@ Close the issue from the PR (`Closes #N`).
 | `docs/PLAN.md` | milestones, tasks, acceptance criteria, status. **Update it as you go.** |
 | `docs/ARCHITECTURE.md` | layering, design decisions, public API sketch |
 | `docs/TESTING.md` | test layers, fixtures, server matrix, debugging tips |
+| `docs/benchmarks.md`, `bench/` | row-decoding benchmarks vs jConnect (`npm run bench`); re-run `parser` when touching the hot path |
 | `docs/protocol/*.md` | implementer-ready TDS 5.0 reference (packets/login, datatypes, tokens/commands) |
 | `docs/research/*.md` | due-diligence notes: what SAP's clients send, ecosystem/API/toolchain research |
 | `tools/` | dev server, capture and protocol-inspection tools (see "Tools" below) |

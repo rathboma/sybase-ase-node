@@ -13,6 +13,7 @@ import { ByteWriter } from '../../../src/protocol/bytes/byte-writer.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import { civilDate, ticksToMs } from '../../../src/types/datetime.ts';
+import { numericLength } from '../../../src/types/numeric.ts';
 import {
   DEFAULT_TYPE_MAPPING,
   resolveTypeMapping,
@@ -1131,6 +1132,22 @@ describe('datetime ticks', () => {
   });
 });
 
+describe('datetime strings', () => {
+  // The last date formatted is kept, as a result's rows often share their day.
+  it('are right whatever day the value before was on', () => {
+    const datetime = (days: number, ticks: number) =>
+      decode('le', t(DataType.DATETIME), (w) => w.i32(days).u32(ticks));
+    const date = (days: number) => decode('le', t(DataType.DATEN, 4), (w) => w.u8(4).i32(days));
+    expect(datetime(0, 0)).toBe('1900-01-01 00:00:00.000');
+    expect(datetime(0, 300)).toBe('1900-01-01 00:00:01.000');
+    expect(datetime(36_523, 25_919_999)).toBe('1999-12-31 23:59:59.996');
+    expect(datetime(0, 3)).toBe('1900-01-01 00:00:00.010');
+    expect(date(1)).toBe('1900-01-02');
+    expect(datetime(1, 0)).toBe('1900-01-02 00:00:00.000');
+    expect(datetime(36_523, 0)).toBe('1999-12-31 00:00:00.000');
+  });
+});
+
 describe('civilDate', () => {
   it('agrees with Date on every day it can hold', () => {
     fc.assert(
@@ -1220,6 +1237,53 @@ describe('bigdatetime and bigtime microseconds', () => {
   it('a microsecond before 1970 truncates down to the previous millisecond', () => {
     const date = decodeU64('le', DataType.BIGDATETIMEN, UNIX_EPOCH_US - 1n);
     expect(date.toISOString()).toBe('1969-12-31T23:59:59.999Z');
+  });
+});
+
+describe('numeric of every precision', () => {
+  // Magnitudes of up to 6 bytes (precision 14 and under) are read as
+  // numbers, longer ones as bigints: both must give the same exact strings.
+  it('decodes every magnitude and scale exactly', () => {
+    fc.assert(
+      fc.property(
+        fc
+          .integer({ min: 1, max: 38 })
+          .chain((precision) =>
+            fc.tuple(
+              fc.constant(precision),
+              fc.integer({ min: 0, max: precision }),
+              fc.boolean(),
+              fc.oneof(
+                fc.bigInt({ min: 0n, max: 10n ** BigInt(precision) - 1n }),
+                fc.constant(10n ** BigInt(precision) - 1n),
+              ),
+            ),
+          ),
+        ([precision, scale, negative, magnitude]) => {
+          const length = numericLength(precision);
+          const hex = magnitude.toString(16).padStart((length - 1) * 2, '0');
+          const data = Buffer.concat([
+            Buffer.from([length, negative ? 1 : 0]),
+            Buffer.from(hex, 'hex'),
+          ]);
+          const unit = 10n ** BigInt(scale);
+          const fraction = (magnitude % unit).toString().padStart(scale, '0');
+          const sign = negative && magnitude !== 0n ? '-' : '';
+          const whole = `${sign}${magnitude / unit}`;
+          const reader = new ByteReader('le');
+          reader.push(data);
+          const format = {
+            status: 0,
+            userType: 10,
+            ...numeric(DataType.NUMN, length, precision, scale),
+          };
+          expect(readValue(reader, format, createParseContext('le'))).toBe(
+            scale === 0 ? whole : `${whole}.${fraction}`,
+          );
+          expect(reader.available()).toBe(0);
+        },
+      ),
+    );
   });
 });
 

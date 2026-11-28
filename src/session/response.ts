@@ -171,7 +171,10 @@ export class ResponseReader {
   }
 
   private row({ visible, names }: Current, values: readonly Value[]): unknown {
-    if (this.rowMode === 'array') return visible.map((i) => values[i]);
+    if (this.rowMode === 'array') {
+      // The token's array is the row's own: no copy unless some columns are hidden.
+      return visible.length === values.length ? values : visible.map((i) => values[i]);
+    }
     const row: Row = {};
     for (let i = 0; i < visible.length; i++) {
       const name = names[i] as string;

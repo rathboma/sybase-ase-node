@@ -237,6 +237,14 @@ tools/ase.sh up            # ASE 16.0 on localhost:5000 (tools/dev-setup.sh on a
 ASE_HOST=127.0.0.1 npm run test:integration
 ```
 
+Benchmarks read a million rows through the parser alone, the whole driver
+and, with a server, live and through jConnect
+([`docs/benchmarks.md`](docs/benchmarks.md) has the results):
+
+```sh
+npm run bench
+```
+
 Differential tests compare the driver's values with SAP's jConnect over a
 corpus of queries (Java 17+; see [`docs/TESTING.md`](docs/TESTING.md) §4):
 

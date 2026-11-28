@@ -6,7 +6,16 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["src/**", "test/**", "!test/fixtures", "*.ts", "*.json", "!package-lock.json"]
+    "includes": [
+      "src/**",
+      "test/**",
+      "bench/**",
+      "!test/fixtures",
+      "!bench/fixtures",
+      "*.ts",
+      "*.json",
+      "!package-lock.json"
+    ]
   },
   "formatter": {
     "enabled": true,

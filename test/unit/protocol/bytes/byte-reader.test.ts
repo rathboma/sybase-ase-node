@@ -161,6 +161,45 @@ describe.each(ORDERS)('ByteReader (%s)', (order) => {
       expect(got).toStrictEqual([[[0, 1234567890n]], [[1, 1n]], [[0, 10n ** 38n - 1n]]]);
     });
 
+    it('uintBE reads 1 to 6 bytes big-endian whatever the session order', () => {
+      const input = Buffer.from(
+        'ff' + '0102' + '010203' + '01020304' + 'ffffffffff' + 'ffffffffffff',
+        'hex',
+      );
+      const got = records(
+        order,
+        input,
+        (r) => r.uintBE(1),
+        (r) => r.uintBE(2),
+        (r) => r.uintBE(3),
+        (r) => r.uintBE(4),
+        (r) => r.uintBE(5),
+        (r) => r.uintBE(6),
+      );
+      expect(got).toStrictEqual([[0xff, 0x0102, 0x010203, 0x01020304, 2 ** 40 - 1, 2 ** 48 - 1]]);
+    });
+
+    it('uintBE(0) is 0, more than 6 bytes is refused, and uintBE is all-or-nothing', () => {
+      const reader = readerWith(order, 'ff', 'ff');
+      expect(reader.uintBE(0)).toBe(0);
+      expect(() => reader.uintBE(7)).toThrow(RangeError);
+      expectNeedMore(() => reader.uintBE(3));
+      expect(reader.available()).toBe(2);
+      expect(reader.uintBE(2)).toBe(0xffff);
+    });
+
+    it('bigUintBE agrees with a byte-at-a-time model for every length up to 17', () => {
+      fc.assert(
+        fc.property(fc.uint8Array({ minLength: 0, maxLength: 17 }), (bytes) => {
+          const reader = readerWith(order, [...bytes]);
+          let model = 0n;
+          for (const byte of bytes) model = (model << 8n) | BigInt(byte);
+          expect(reader.bigUintBE(bytes.length)).toBe(model);
+          expect(reader.available()).toBe(0);
+        }),
+      );
+    });
+
     it('bigUintBE(0) is 0n and bigUintBE is all-or-nothing', () => {
       const reader = readerWith(order, 'ffff');
       expect(reader.bigUintBE(0)).toBe(0n);
