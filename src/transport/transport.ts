@@ -244,9 +244,25 @@ export class Transport {
       isAseError(error)
         ? error
         : (this.tlsPortError(error) ??
-            new AseError('ESOCKET', `the connection failed: ${error.message}`, { cause: error })),
+            new AseError(
+              'ESOCKET',
+              `the connection failed: ${error.message}${this.resetHint(error)}`,
+              {
+                cause: error,
+              },
+            )),
     );
   };
+
+  /**
+   * For a reset before the server sent a byte: a TLS port resets a
+   * plaintext login, and Windows drops the alert that came first when the
+   * reset arrives (01 §8.2), so this may be one. Empty otherwise.
+   */
+  private resetHint(error: Error & { code?: string }): string {
+    if (this.spoken || this.head.length > 0 || error.code !== 'ECONNRESET') return '';
+    return '. A TLS port resets a plaintext login: if this is one, connect with the tls option';
+  }
 
   /**
    * `ETLS` if what came before any packet was a TLS alert (`15 03`, never

@@ -159,9 +159,14 @@ describe('openStream with tls', () => {
       openStream(target(server.port), undefined, undefined, { ca: WRONG_CA }),
     );
     expect(error.code).toBe('ETLS');
-    expect(error.message).toBe(
-      `the TLS handshake with 127.0.0.1:${server.port} failed: unable to verify the first certificate. ` +
-        "Pass the CA certificate that signed the server's as tls.ca",
+    // Node's own words in between (Node 24 adds a word on --use-system-ca).
+    expect(error.message).toMatch(
+      new RegExp(
+        `^the TLS handshake with 127\\.0\\.0\\.1:${server.port} failed: unable to verify the first certificate`,
+      ),
+    );
+    expect(error.message).toMatch(
+      /\. Pass the CA certificate that signed the server's as tls\.ca$/,
     );
     expect(error.cause).toMatchObject({ code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' });
   });
@@ -519,10 +524,28 @@ describe('connect() with tls', () => {
         }),
       );
       const error = await rejection(connect({ host: '127.0.0.1', port, user: 'u', password: 'p' }));
+      if (ending === 'reset' && error.code === 'ESOCKET') {
+        // Windows drops the unread alert when the reset arrives: a reset
+        // before any byte, which may be a TLS port (next test).
+        expect(process.platform).toBe('win32');
+        expect(error.message).toMatch(/if this is one, connect with the tls option$/);
+        continue;
+      }
       expect(error.code).toBe('ETLS');
       expect(error.message).toBe(
         'the server answered with a TLS alert: the port speaks TLS, so connect with the tls option',
       );
     }
+  });
+
+  it('says a TLS port may be why, when a plaintext login is reset before any answer', async () => {
+    const port = await listen(
+      createTcpServer((socket) => socket.once('data', () => socket.resetAndDestroy())),
+    );
+    const error = await rejection(connect({ host: '127.0.0.1', port, user: 'u', password: 'p' }));
+    expect(error.code).toBe('ESOCKET');
+    expect(error.message).toMatch(
+      /^the connection failed: (read|write) ECONNRESET\. A TLS port resets a plaintext login: if this is one, connect with the tls option$/,
+    );
   });
 });
