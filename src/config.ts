@@ -1,14 +1,16 @@
 // The public connect options (docs/research/ecosystem.md §4.3), checked and
-// with their defaults applied. Options for later milestones (TLS, the
-// pool...) join as they land.
+// with their defaults applied. Options for later milestones (the pool...)
+// join as they land.
 
 import { hostname } from 'node:os';
+import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { ErrorMode, RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import type { SocketFactory } from './transport/socket.ts';
+import { secureContextFor } from './transport/tls.ts';
 import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
 
 /** `set` options for the session, sent in the setup batch after login (D22). */
@@ -146,9 +148,31 @@ export interface ConnectOptions {
   /**
    * Opens the stream to the server instead of a TCP connection to
    * `host:port`, for an SSH tunnel say. It gets `host`, `port` and an
-   * `AbortSignal` that fires if the connect times out or is aborted.
+   * `AbortSignal` that fires if the connect times out or is aborted. With
+   * `tls`, TLS runs over this stream, and a `net.Socket` gets Nagle turned
+   * off; for another stream, turn it off on the socket underneath, or each
+   * request of several packets waits some 40 ms (docs/protocol/01 §8.2).
    */
   readonly socket?: SocketFactory | undefined;
+  /**
+   * TLS from the first byte, for a server's SSL port: ASE has no upgrade
+   * within the connection, so the port decides. `true` for Node's
+   * defaults, or options for `tls.connect` (`ca` for a private CA,
+   * `rejectUnauthorized: false` to skip validation, `cert` and `key` for a
+   * client certificate...). Runs over the `socket` hook's stream when there
+   * is one. The certificate is checked against `servername`, else `host`:
+   * ASE certificates carry the server name (`DB_TEST`) as their CN, so
+   * pass that as `servername` when the certificate doesn't also name the
+   * host. Servers that speak only TLS 1.0 (ASE 15.7, 16.0 SP02) need
+   * `minVersion: 'TLSv1'` and `ciphers: 'DEFAULT@SECLEVEL=0'`. A failed
+   * handshake rejects with `ETLS`, and so does a TLS port reached without
+   * this option; options OpenSSL can't use (a wrong key passphrase) reject
+   * with `ETLS` before anything is sent. The connection's `host`, `port` and
+   * `socket` say where, so `host`, `port`, `path` and `socket` can't be set
+   * here; nor can `secureContext`: the driver makes the context from these
+   * options, adding one ASE needs (docs/protocol/01 §8.2).
+   */
+  readonly tls?: boolean | TlsOptions | undefined;
   /**
    * Aborts the connect, which then rejects with `ECANCEL` (its `cause` the
    * signal's reason) and closes what it had opened. No effect once
@@ -172,6 +196,12 @@ export interface ConnectOptions {
    */
   readonly debug?: DebugHook | undefined;
 }
+
+/** Options for `tls.connect`, less those the connection decides. */
+export type TlsOptions = Omit<
+  ConnectionOptions,
+  'host' | 'port' | 'path' | 'socket' | 'secureContext'
+>;
 
 export const DEFAULT_PORT = 5000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
@@ -219,6 +249,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (options.socket !== undefined && typeof options.socket !== 'function') {
     throw new TypeError('socket must be a function returning a promise of a stream');
   }
+  const tls = resolveTls(options.tls);
   if (options.debug !== undefined && typeof options.debug !== 'function') {
     throw new TypeError('debug must be a function');
   }
@@ -258,6 +289,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     keepAliveDelayMs: keepAliveDelay(options.keepAlive ?? true),
     signal: options.signal === undefined ? undefined : checkSignal(options.signal),
     socket: options.socket,
+    tls,
     byteOrder: 'le',
     debug: options.debug,
   };
@@ -307,6 +339,33 @@ export function checkSignal(value: AbortSignal): AbortSignal {
     throw new TypeError('signal must be an AbortSignal');
   }
   return value;
+}
+
+/** The options for `tls.connect`, or `undefined` for no TLS. */
+/**
+ * The options for `tls.connect`, with the secure context made from them
+ * (`secureContextFor`), or `undefined` for no TLS.
+ */
+function resolveTls(tls: boolean | TlsOptions | undefined): ConnectionOptions | undefined {
+  if (tls === undefined || tls === false) return undefined;
+  const options: ConnectionOptions = tls === true ? {} : tls;
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new TypeError('tls must be a boolean or options for tls.connect');
+  }
+  for (const key of ['host', 'port', 'path', 'socket'] as const) {
+    if (options[key] !== undefined) {
+      throw new TypeError(
+        `tls.${key} can't be set: the connection's host, port and socket say where`,
+      );
+    }
+  }
+  if (options.secureContext !== undefined) {
+    throw new TypeError(
+      "tls.secureContext can't be set: the driver makes it from the other options, adding " +
+        'one ASE needs; pass those (ca, cert, key...) instead',
+    );
+  }
+  return { ...options, secureContext: secureContextFor(options) };
 }
 
 /** How long idle before keepalive probes start, or `undefined` for no keepalive. */

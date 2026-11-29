@@ -5,7 +5,7 @@
 #   - downloads jTDS into .cache/jars (small)
 #   - optionally: --tshark     installs tshark (apt) for independent TDS decoding
 #                 --jconnect   extracts SAP jConnect from datagrip/sybase:16.0 (3.3 GB pull)
-#                 --ase157     also starts the ASE 15.7 utf8 server (compose profile)
+#                 --ase157     also starts the ASE 15.7 utf8 server and its TLS listener (compose profile)
 #   - runs `npm ci` when package.json exists
 #
 #   tools/dev-setup.sh [--tshark] [--jconnect] [--ase157]
@@ -31,7 +31,7 @@ ensure_docker
 if [ "$want_ase157" = 1 ]; then
   img=$(pull_image "${ASE157_IMAGE:-datagrip/sybase:15.7}")
   ASE157_IMAGE="$img" docker compose -f "$COMPOSE_FILE" --profile ase157 up -d --wait ase157
-  log "ASE 15.7 ready on port ${ASE157_PORT:-5015} (sa/password, ase_test/ase_test_pw1)"
+  log "ASE 15.7 ready on port ${ASE157_PORT:-5015} (sa/password, ase_test/ase_test_pw1), TLS on ${ASE157_TLS_PORT:-5443} (CA docker/tls/ca.crt)"
 fi
 
 log "jTDS: $(jtds_jar)"

@@ -22,7 +22,7 @@ Status: most statements below were **checked against a live ASE 16.0 SP03 PL02**
 
 ## 0. TL;DR for the implementer
 
-1. Open a TCP connection. If TLS is configured, the TLS handshake starts with the **first byte** (§8). There is no pre-login packet like MS-SQL's.
+1. Open a TCP connection. If TLS is configured, the TLS handshake starts with the **first byte** (§8). There is no pre-login packet like MS-SQL's. Over TLS, turn off OpenSSL's empty fragments and write each TDS packet as a TLS record of its own: older servers speak only TLS 1.0 and misread or stall otherwise (§8.2).
 2. Send the 568-byte login record followed by a `TDS_CAPABILITY` token (§4, §5). Send them as **packet type 0x02 (LOGIN)**, split into **512-byte** packets, with EOM set on the last one.
 3. Read one response message, which is every packet up to and including the one with EOM.
    - **Plaintext login:** `ENVCHANGE`/`EED` tokens, then `LOGINACK(5 = success)`, then `CAPABILITY`, then `DONE(FINAL)`.
@@ -691,25 +691,75 @@ The error tells the client unambiguously what went wrong, so a driver could offe
 
 **ASE SSL is TLS from the very first byte** of the TCP connection, on a listener configured for SSL. That listener is an interfaces/`sql.ini` entry with the `ssl` filter, and the server needs `enable ssl` and a certificate. After the TLS handshake, the ordinary TDS login bytes flow unchanged inside the TLS channel. Unlike MS-SQL, there is no TDS-level pre-login and no in-band upgrade. Evidence:
 
+- LIVE (2026-11-28): the driver's unchanged login and requests log in and query over TLS, with the `tls` option (`test/integration/tls.test.ts`) and over Node's own TLS sockets handed to it through the `socket` hook (`tls-endpoint.test.ts`), given the record boundaries of §8.2.
 - `SAP_go-dblib/tds/conn.go:55-113`: `net.Dial`, then `tls.Client(...).Handshake()` immediately, before any TDS packet is written. The login happens later through the same `conn`.
 - `thda_tds/session.go:160-169`: `tls.DialWithDialer` for `ssl=on`, after which the code is identical.
 - `AdoNetCore/Internal/InternalConnectionFactory.cs:113-131`: wraps the `NetworkStream` in `SslStream.AuthenticateAsClient` before `CreateConnectionInternal`.
 - FreeTDS, for facts: the comment at `FreeTDS/src/tds/login.c:687-690` says "SAP ASE 15.0+ SSL mode encrypts entire connection (like stunnel)", and starts TLS before sending the login.
 
-**Not verified live:** the test server has `enable ssl = 0`. That is a static parameter, so enabling it needs a certificate and a restart, which this task did not do. **VERIFY LIVE** with an SSL-enabled ASE:
+Because SSL ports are separate, TLS must be an explicit connection option; it cannot be negotiated.
 
-- That a plain TCP port rejects a TLS ClientHello, and vice versa.
-- Which TLS versions and ciphers ASE 16 SP03 negotiates.
-- Whether the certificate CN is the server name rather than the host name. go-dblib has a `TLSHostname` override that strips a `CN=` prefix (`SAP_go-dblib/tds/conn.go:65-70`), which suggests CN = server name is common. So the driver needs `servername` and `checkServerIdentity` overrides and a CA option.
-- Whether `net password encryption reqd` still insists on RSA password encryption over TLS. Keep encrypting the password regardless; it is cheap.
+### 8.1 Which servers were tested
 
-**Node implementation:**
+SSL needs the `ASE_ASM` license option. Checked on 2026-11-28:
+
+| Server | Image | SSL |
+|---|---|---|
+| ASE 16.0 SP03 PL02, Express Edition | `blieusong/ase-server` (the primary test server) | **refused**: its license has `ASE_CORE` only, and the server logs "No license! Cannot enable SSL feature." when the `ssl` listener starts |
+| ASE 15.7 ESD#1, Developer Edition | `datagrip/sybase:15.7` | works: **the TLS test server** (compose profile `tls`, port 5443, `docker/tls/`) |
+| ASE 16.0 SP02 PL02, Developer Edition | `datagrip/sybase:16.0` (3.3 GB) | works, and behaves like 15.7 below as far as checked: TLS 1.0 only, `AES256-SHA` |
+
+Everything below was observed on ASE 15.7 unless it says otherwise.
+
+### 8.2 What the server does
+
+- **TLS 1.0 only.** ASE 15.7 (SSL Plus 5.2.2) and 16.0 SP02 PL02 negotiate TLS 1.0 and fail a handshake that offers only TLS 1.1, 1.2 or 1.3. Of the suites a current OpenSSL offers, ASE 15.7 accepts `AES256-SHA` (preferred) and `AES128-SHA`, RSA key exchange; Python 2.7's OpenSSL 1.0.1 got `EDH-RSA-DES-CBC3-SHA`. 16.0 SP02 picked `AES256-SHA` too. `sp_ssladmin` on 16.0 SP02 has `setcipher` but no protocol setting. Later service packs reportedly add TLS 1.2 (**VERIFY LIVE**: no image with a newer licensed server was available). Node's OpenSSL 3 refuses TLS below 1.2 at its default security level (`ERR_SSL_UNSUPPORTED_PROTOCOL`), so these servers need `minVersion: 'TLSv1'` and `ciphers: 'DEFAULT@SECLEVEL=0'`.
+- **OpenSSL's empty fragments break the login.** Over TLS 1.0 with a CBC cipher, OpenSSL sends an empty application-data record before each record (its BEAST countermeasure). ASE then usually misreads the login: it answers with an empty response, the header-only packet `00 01 00 08 00 00 00 00` with no tokens, and logs error 1621 "Type 'f' not allowed before login". Not every time: how the records fall into the server's reads decides (199 of 200 logins one after another failed; 3 of 5 once, under load). With `secureOptions: SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS` the same login always works. The driver must set that option. It changes nothing on TLS 1.1 and later, where OpenSSL inserts no empty records, and the attack it counters needs an attacker who can inject chosen plaintext, which a database connection doesn't give.
+- **One TDS packet per TLS record.** A request whose packets share a TLS record gets no answer: ASE handles the first packet, then waits on the socket while the rest sits in its TLS buffer, until more bytes arrive (an attention, say). The driver's transport writes a message's packets corked, and Node's TLS socket turns corked or queued writes into one record, so every request longer than one packet (2048 bytes, as 15.7 negotiates) timed out, while requests of one packet worked, as did the two-packet login. Removing the cork isn't enough, as Node still merges writes queued behind one in progress. Writing each packet as its own record, the next only after the previous write's callback, worked for requests from 3 KB to 100 KB. jConnect's JSSE never lets a record span two packets either. A packet may span records: with `max network packet size` raised to 32768 and 32 KiB packets, which OpenSSL sends as two 16 KiB records each, requests up to 100 KB and their results worked. Whether a TLS 1.2 server does the same is unknown.
+- **Nagle on the TLS socket.** `tls.connect`'s socket keeps Nagle's algorithm on (the driver's own TCP socket turns it off). With a record per packet, each request of several packets then waited about 40 ms for the server's delayed ACK: 44 ms for a 10 KB request against 1.5 ms in plaintext, over a socket from the `socket` hook. `setNoDelay(true)` on the socket brings it to 1-4 ms.
+- **The certificate's CN must be the server name.** ASE refuses to load a certificate whose subject CN isn't `@@servername` (`X509NamesNotEqualErr`; `sp_ssladmin addcert` warns with Msg 12827), so the listener doesn't start. A server's certificate therefore names `DB_TEST`, not necessarily the host clients dial. Node checks a host name against the certificate's DNS SANs (the CN only when there's no DNS SAN), and an IP address against its IP SANs only, never the CN. So unless the certificate also carries a SAN for the host, hostname verification fails. The driver needs a way to verify against the server name instead (`servername` or a `checkServerIdentity` override). go-dblib's `TLSHostname` override, which strips a `CN=` prefix (`SAP_go-dblib/tds/conn.go:65-70`), is there for the same reason. The test certificate has SANs for `localhost`, `127.0.0.1`, `::1` and `dksybase`.
+- **Plaintext to the SSL port fails fast.** ASE answers the driver's plaintext login on port 5443 with the 7-byte TLS alert `15 03 01 00 02 02 00` and closes. With the login's bytes still unread, its kernel may send a reset rather than a FIN: through Docker's published port the driver sees the alert, then the end of the stream (`EPROTOCOL`, "stream ended … 7 bytes into a packet header", 30 of 30); connecting to the container's address, usually the reset (`ESOCKET`, `ECONNRESET`, 27 of 30). Either way within milliseconds. A response that starts `15 03` is a TLS alert, a sign the port speaks TLS. On Linux and macOS the alert is read before the reset is reported; Windows drops unread bytes when a reset arrives, so there the client may see only the reset (CI, unit test against a server in the test process).
+- **TLS to a plain port fails fast, usually.** ASE reads the TLS record header as a TDS header: type `0x16`, and as the length bytes 2-3, the version's minor byte (`0x01`) and the high byte of the record length, so a length of 256 or more. Node's default ClientHello is longer than that. The server gets a whole "packet" of type 0x16, logs error 1621 "Type '16' not allowed before login", answers with the 8-byte header-only packet and closes; the client fails with `ERR_SSL_WRONG_VERSION_NUMBER` within milliseconds. Same on ASE 16.0 SP03. A shorter ClientHello (`openssl s_client -tls1`) leaves the server waiting for the rest of the "packet", and the handshake hangs until the client gives up: the connect timeout covers it.
+- **`net password encryption reqd = 1` still applies over TLS.** A plaintext password is refused with EED 1640; `passwordEncryption: 'auto'` logs in. Keep encrypting the password.
+
+### 8.3 Setting up a server (test infrastructure)
+
+What it took to give ASE 15.7 an SSL listener (`docker/tls/ase157-entrypoint.sh` does all of it; `docker/tls/gen-certs.sh` makes the certificates):
+
+- `enable ssl = 1` (a static option, so a restart, or set it in the `.cfg` file before boot).
+- `$SYBASE/$SYBASE_ASE/certificates/<server>.crt`: the certificate followed by its private key as **encrypted** PKCS#8 (`-v1 PBE-SHA1-3DES` works). An unencrypted key fails with `ErrBadEncoding`.
+- `<server>.txt` in the same directory: the trusted CA certificates. The listener doesn't start without it (`SSLFileNotFound`), even with no client certificates in use.
+- `sp_ssladmin addcert, '<path>', '<key password>'`, once `enable ssl` is running: registers the key's password (kept in master). Only one certificate at a time: adding a second path fails with "internal sysattributes error".
+- No certificate (CA included) may expire in 2038 or later: SSL Plus refuses it with `ErrBadEncoding`. 2037-12-31 loads; 2038-01-09 doesn't.
+- An interfaces entry `master tcp ether <host> 5443 ssl`, or `sp_listener 'start', 'ssltcp:<host>:5443'`.
+- The dataserver needs `SYBASE_ASE` in its environment to find the certificates directory. Without it the listener fails with "Could not initialize SSL master context", naming no file.
+
+SAP's Open Client 15.7 `isql` in that image didn't manage an SSL connection, even to `openssl s_server` ("Net-Lib protocol driver call to connect two endpoints failed"), so the checks above used `openssl s_client`, Python's `ssl` and the driver.
+
+### 8.4 Node implementation
+
+`src/transport/tls.ts` (the `tls` option):
 
 ```js
-tls.connect({ host, port, servername, ca, rejectUnauthorized })
+// Once, when the options are checked: Node reads secureOptions only when it
+// makes the context itself, so the driver makes it, and takes no caller's.
+const secureContext = tls.createSecureContext({
+  ...options,                                  // the caller's: ca, cert, key, minVersion, ciphers...
+  secureOptions: (options.secureOptions ?? 0) | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS,  // §8.2
+})
+// Each connection:
+const socket = tls.connect({
+  ...options,                                  // rejectUnauthorized, checkServerIdentity...
+  socket: stream,                              // TCP (Nagle off), or the socket hook's (Nagle off if a net.Socket)
+  host,                                        // checked against the certificate, unless servername is given
+  servername: options.servername ?? (isIP(host) ? undefined : host),   // no SNI for an address (RFC 6066)
+  secureContext,
+})
 ```
 
-Then run the identical TDS code on the TLS socket. Because SSL ports are separate, TLS must be an explicit connection option; it cannot be negotiated.
+Then, once secure, a stream that hands each write to the TLS socket only once the previous write's callback has run: the transport writes a packet at a time, so each packet goes out as its own record (§8.2). The attention packet queues behind the request's packets, so it still can't land between two of them. The TDS code above is unchanged.
+
+The driver doesn't allow TLS 1.0 by default: a handshake that fails on the version is `ETLS`, saying to pass `minVersion: 'TLSv1'` and `ciphers: 'DEFAULT@SECLEVEL=0'`. The other failures are `ETLS` too, with a hint where there is one: a CA to pass, a port that didn't answer in TLS, and for a certificate with no DNS name among its SANs, checked against the caller's own CA, its CN to pass as `servername` (Node falls back to the CN only then; under public CAs the CN is the peer's to choose). Options OpenSSL can't use are `ETLS` when they are checked, before anything is sent. A TLS error after the handshake is `ETLS` as well: a TLS 1.3 server refuses a client certificate then, with an alert. And a plaintext login that gets a TLS alert (§8.2) is `ETLS`, from the transport: `15 03` is never the start of a TDS packet. A reset before the server sent a byte stays `ESOCKET`, as other things cause one, but says a TLS port may be why: on Windows the alert is lost with the reset.
 
 ---
 
@@ -815,7 +865,7 @@ The spec's notes on cursors after a cancel (spec p.22-23: re-query cursor state 
 | Packet-size bounds | 256-9999 (p.246) | comment says 256-65535 | ≥ 256 | n/a | 512-65535 | n/a | **512 to `max network packet size`**, rounded down to a multiple of 512 |
 
 Other items still marked **VERIFY LIVE**:
-- TLS details (§8).
+- TLS 1.2 on ASE 16.0 SP03 and later service packs (§8.2).
 - Non-ASCII login strings and passwords (§6.3, §7.2).
 - Whether `ldmpld = 0` blocks BCP (§4.1).
 - What LARGEIDENT (83) changes when absent (§5.4).

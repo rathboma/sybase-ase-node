@@ -1,6 +1,6 @@
 export { type IconvLite, iconvLiteCodecs } from './charset/iconv-lite.ts';
 export type { CharsetCodec, CodecHook } from './charset/index.ts';
-export type { ConnectOptions, SessionOptions } from './config.ts';
+export type { ConnectOptions, SessionOptions, TlsOptions } from './config.ts';
 export {
   type Connection,
   type ConnectionEvents,

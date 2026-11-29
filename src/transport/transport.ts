@@ -23,7 +23,8 @@ export interface TransportHandler {
    * `ECLOSED` when the server closed it part-way through a packet or a
    * message, as ASE does to a session killed while it sends; `EPROTOCOL`
    * for bytes that aren't TDS, and for an end before one whole packet
-   * came), and is `undefined` when the server simply closed it between
+   * came; `ETLS` when those bytes were a TLS alert, from an SSL port), and
+   * is `undefined` when the server simply closed it between
    * messages. Called at most once, and never after `destroy()`.
    */
   closed(error: AseError | undefined): void;
@@ -46,6 +47,8 @@ export class Transport {
   private ended: StreamEnd | undefined;
   /** A whole packet has come: the peer speaks TDS, so an end part-way is a disconnect. */
   private spoken = false;
+  /** The first two bytes received, to tell a TLS alert from TDS. */
+  private readonly head: number[] = [];
 
   /** `debug` hears every packet sent and received, before the handler sees a received one. */
   constructor(stream: Duplex, handler: TransportHandler, debug?: DebugHook) {
@@ -204,7 +207,7 @@ export class Transport {
       // is, 01 §9), not bytes that aren't TDS, which mostly fail as they
       // arrive. Unless not one whole packet came: a peer that sends a few
       // bytes and closes (a TLS port's alert) isn't speaking TDS.
-      error = thrown as AseError;
+      error = this.tlsPortError(thrown as AseError) ?? (thrown as AseError);
       if (this.spoken) {
         error = new AseError(
           'ECLOSED',
@@ -218,6 +221,7 @@ export class Transport {
 
   private readonly onData = (chunk: Buffer): void => {
     if (this.done) return;
+    for (let i = 0; this.head.length < 2 && i < chunk.length; i++) this.head.push(chunk[i] ?? 0);
     this.reader.push(chunk);
     this.pump();
   };
@@ -234,10 +238,46 @@ export class Transport {
   private readonly onClose = (): void => this.seeEnd('close');
 
   private readonly onError = (error: Error): void => {
+    // An AseError is the stream's own verdict (a TLS failure after the
+    // handshake is ETLS): as it is.
     this.finish(
-      new AseError('ESOCKET', `the connection failed: ${error.message}`, { cause: error }),
+      isAseError(error)
+        ? error
+        : (this.tlsPortError(error) ??
+            new AseError(
+              'ESOCKET',
+              `the connection failed: ${error.message}${this.resetHint(error)}`,
+              {
+                cause: error,
+              },
+            )),
     );
   };
+
+  /**
+   * For a reset before the server sent a byte: a TLS port resets a
+   * plaintext login, and Windows drops the alert that came first when the
+   * reset arrives (01 §8.2), so this may be one. Empty otherwise.
+   */
+  private resetHint(error: Error & { code?: string }): string {
+    if (this.spoken || this.head.length > 0 || error.code !== 'ECONNRESET') return '';
+    return '. A TLS port resets a plaintext login: if this is one, connect with the tls option';
+  }
+
+  /**
+   * `ETLS` if what came before any packet was a TLS alert (`15 03`, never
+   * the start of a TDS packet): a TDS login sent to an SSL port gets one,
+   * then the connection closes, or is reset as the login went unread (01
+   * §8.2). `undefined` otherwise.
+   */
+  private tlsPortError(cause: Error): AseError | undefined {
+    if (this.spoken || this.head[0] !== 0x15 || this.head[1] !== 0x03) return undefined;
+    return new AseError(
+      'ETLS',
+      'the server answered with a TLS alert: the port speaks TLS, so connect with the tls option',
+      { cause },
+    );
+  }
 }
 
 function describe(error: unknown): string {

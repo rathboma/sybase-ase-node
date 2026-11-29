@@ -1,11 +1,13 @@
 // Opening the byte stream to the server: a TCP connection, or whatever the
-// caller's `socket` hook returns (an SSH tunnel, say). TLS joins in M7: ASE
-// speaks it from the first byte, so it is one more way to open the stream
-// (docs/protocol/01 §8).
+// caller's `socket` hook returns (an SSH tunnel, say), then TLS over it when
+// asked for. ASE speaks TLS from the first byte, so it is one more layer of
+// the stream (docs/protocol/01 §8).
 
-import { connect as tcpConnect } from 'node:net';
+import { type Socket, connect as tcpConnect } from 'node:net';
 import type { Duplex } from 'node:stream';
+import type { ConnectionOptions } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
+import { startTls } from './tls.ts';
 
 export interface SocketOptions {
   readonly host: string;
@@ -17,7 +19,8 @@ export interface SocketOptions {
 /**
  * Opens the stream the session runs over, in place of a TCP connection.
  * Resolve with a connected binary `Duplex` (`net.Socket`, an SSH channel...),
- * or reject; a rejection that isn't an `AseError` becomes `ECONNECT`.
+ * or reject; a rejection that isn't an `AseError` becomes `ECONNECT`. With
+ * the `tls` option, TLS runs over it.
  */
 export type SocketFactory = (options: SocketOptions) => Promise<Duplex>;
 
@@ -25,13 +28,29 @@ export type SocketFactory = (options: SocketOptions) => Promise<Duplex>;
  * Opens the stream: with `factory` if given, else a TCP connection with
  * Nagle off (requests are whole messages written at once) and, when
  * `keepAliveDelayMs` is given, TCP keepalive probes after that long idle.
- * Rejects with `ECONNECT`, or with `signal.reason` once the signal aborts;
- * a stream that opens after that is destroyed.
+ * Then, with `tls`, a TLS handshake over it (`startTls`). Rejects with
+ * `ECONNECT`, `ETLS`, or `signal.reason` once the signal aborts; a stream
+ * that opens after that is destroyed.
  */
 export async function openStream(
   options: SocketOptions,
   factory?: SocketFactory,
   keepAliveDelayMs?: number,
+  tls?: ConnectionOptions,
+): Promise<Duplex> {
+  const stream = await openPlain(options, factory, keepAliveDelayMs);
+  if (tls === undefined) return stream;
+  // A packet per TLS record (01 §8.2) with Nagle on waits for the server's
+  // delayed ACK, some 40 ms a request. The driver's own socket has it off;
+  // so does a socket from the hook, when it is one.
+  if (factory !== undefined) (stream as Partial<Socket>).setNoDelay?.(true);
+  return await startTls(stream, tls, options);
+}
+
+async function openPlain(
+  options: SocketOptions,
+  factory: SocketFactory | undefined,
+  keepAliveDelayMs: number | undefined,
 ): Promise<Duplex> {
   const { host, port, signal } = options;
   signal.throwIfAborted();
