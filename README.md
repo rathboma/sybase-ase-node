@@ -150,11 +150,12 @@ const orderId = await conn.transaction(async (tx) => {
 }, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
 ```
 
-Make the transaction's requests through `tx`. When the server rolls a
-transaction back by itself (a deadlock, an error that aborts the batch),
-ASE runs what follows outside any transaction, each statement committing
-on its own. `tx` refuses those requests with `ETRANSACTION` instead, and
-`transaction()` rejects rather than pretend it committed. It also refuses
+Make the transaction's requests through `tx`, and await them; return to
+commit and throw to roll back (`tx.commit()` is refused). When the server
+rolls a transaction back by itself (a deadlock, an error that aborts the
+batch), ASE runs what follows outside any transaction, each statement
+committing on its own. `tx` refuses those requests with `ETRANSACTION`
+instead, and `transaction()` rejects rather than pretend it committed. It also refuses
 to start while another `transaction()` runs on the connection, or while a
 transaction is already open (in chained mode, after a statement that
 opened one): it won't commit work it didn't begin.

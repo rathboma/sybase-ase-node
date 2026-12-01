@@ -352,8 +352,13 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   start while another runs on the connection, or (decided at its turn,
   `Session.executeAtTurn()`) while a transaction is open. Every statement
   `transaction()` sends goes through `live()` again, so one still running
-  when its pooled connection is released sends nothing more; its own
-  statements have no timeout. A transaction's own isolation level is set
+  when its pooled connection is released sends nothing more. The
+  connection's own request methods go through `forRequest()`, which on a
+  transaction's connection also refuses requests while a nested
+  `transaction()` runs (they would land after its savepoint) and refuses
+  `commit()`, `beginTransaction()` and a whole `rollback()`: the nested
+  call's own statements use `live()`. A commit cut short with the
+  transaction gone is `ETRANSACTION`, outcome unknown. A transaction's own isolation level is set
   in the same request as its `begin tran`, and the session's
   (`session.isolationLevel`, sent in the setup batch) is put back with the
   `commit tran` (`if @@trancount = 0 set transaction isolation level N`,
