@@ -35,6 +35,7 @@ import {
   type ServerInfo,
   type Session,
   type SqlRequest,
+  type WaitOptions,
 } from './session/session.ts';
 import {
   beginTransaction,
@@ -45,6 +46,8 @@ import {
   rollbackTransaction,
   runTransaction,
   saveTransaction,
+  type TransactionHost,
+  type TransactionScope,
 } from './session/transaction.ts';
 import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
@@ -93,6 +96,8 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 
 export class Connection extends EventEmitter<ConnectionEvents> {
   private readonly session: Session;
+  /** A top-level `transaction()` runs on this connection. */
+  private readonly transactionLock = { running: false };
 
   /**
    * Use {@link connect}. `listen`: hear the session's close and messages
@@ -114,6 +119,21 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   protected live(): Session {
     return this.session;
+  }
+
+  /** The `transaction()` this connection was given for, if it was. */
+  protected transactionScope(): TransactionScope | undefined {
+    return undefined;
+  }
+
+  /** What every request made through this connection checks at its turn, if anything. */
+  protected turnCheck(): (() => void) | undefined {
+    return undefined;
+  }
+
+  /** `options.signal` and `options.timeoutMs`, checked, and this connection's turn check. */
+  private wait(options: PingOptions | undefined): WaitOptions {
+    return { ...waitOptions(options), check: this.turnCheck() };
   }
 
   get state(): ConnectionState {
@@ -365,7 +385,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
     const highWaterMark =
       options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
-    return { rowMode, types, errors, highWaterMark, ...waitOptions(options) };
+    return { rowMode, types, errors, highWaterMark, ...this.wait(options) };
   }
 
   /**
@@ -523,7 +543,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   ping(options?: PingOptions): Promise<void> {
     try {
-      return this.live().ping(waitOptions(options));
+      return this.live().ping(this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -535,14 +555,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * kept by {@link commit}, and other sessions don't see what they
    * change until then. With `options.isolationLevel` (0 to 3), the
    * transaction runs at that level (`set transaction isolation level`
-   * first, in the same request), and `commit()` or `rollback()` puts the
-   * session's back (`session.isolationLevel`, default 1).
+   * first, in the same request), and the `commit()` or `rollback()` that
+   * ends it puts the session's back (`session.isolationLevel`, default 1).
    *
    * As in ASE, a transaction begun while one is open nests in it:
    * `@@trancount` goes up, a `commit()` only brings it down again until
    * the outermost one commits, and a `rollback()` undoes everything. For
    * work that should be undone alone, use a savepoint ({@link savepoint}),
-   * or {@link transaction}, which nests with one.
+   * or {@link transaction}, whose connection nests with one.
    *
    * Rejects as {@link query} does: `options.signal` and
    * `options.timeoutMs` bound it, and so does the connection's
@@ -552,7 +572,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     try {
       const session = this.live();
       const isolationLevel = isolationOf(options);
-      return beginTransaction(session, isolationLevel, waitOptions(options));
+      return beginTransaction(session, isolationLevel, this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -561,14 +581,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   /**
    * Commits the open transaction (`commit tran`), once the requests
    * before it have finished, and puts the session's isolation level back
-   * if the transaction had one of its own. In a nested transaction it
-   * commits nothing yet: it ends the innermost one. With no transaction
+   * if the transaction had one of its own and is over. In a nested
+   * transaction it commits nothing yet: it ends the innermost one. With no transaction
    * open it does nothing (ASE doesn't complain). Rejects as
    * {@link beginTransaction} does.
    */
   commit(options?: PingOptions): Promise<void> {
     try {
-      return commitTransaction(this.live(), waitOptions(options));
+      return commitTransaction(this.live(), this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -588,7 +608,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       const session = this.live();
       const savepoint =
         options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
-      return rollbackTransaction(session, savepoint, waitOptions(options));
+      return rollbackTransaction(session, savepoint, this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -604,17 +624,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   savepoint(name: string, options?: PingOptions): Promise<void> {
     try {
-      return saveTransaction(this.live(), checkSavepoint(name), waitOptions(options));
+      return saveTransaction(this.live(), checkSavepoint(name), this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
   }
 
   /**
-   * Runs `fn` in a transaction: begins one, calls `fn` with this
-   * connection, and commits once the promise it returns resolves, or
-   * rolls back if it rejects, rejecting with what it rejected with.
-   * Resolves with what `fn` resolved with.
+   * Runs `fn` in a transaction: begins one, calls `fn` with a connection
+   * for it, and commits once the promise `fn` returns resolves, or rolls
+   * back if it rejects, rejecting with what it rejected with. Resolves
+   * with what `fn` resolved with.
    *
    * ```ts
    * const id = await conn.transaction(async (tx) => {
@@ -624,35 +644,48 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * });
    * ```
    *
-   * `options.isolationLevel` is as for {@link beginTransaction}. Make
-   * every request of the transaction inside `fn`, through the connection
-   * it gets, and await them: what else runs on the connection meanwhile
-   * runs in the transaction too (a pool's `transaction()` gives `fn` a
-   * connection of its own).
+   * Make the transaction's requests through `tx`, and await them. `tx`
+   * is this connection's session, but its requests are refused with
+   * `ETRANSACTION`, unsent, once the transaction is no longer open when
+   * their turn comes (the server rolled it back: a deadlock, an error that
+   * aborts the batch, a cancel during DML), and once `fn` has settled; so
+   * nothing meant for the transaction runs outside it, committed by
+   * itself. What runs on the connection itself meanwhile runs in the
+   * transaction too (a pool's `transaction()` gives `fn` a connection of
+   * its own). `options.isolationLevel` is as for {@link beginTransaction}.
    *
-   * When a transaction is already open as it begins (an outer
-   * `transaction()`, a {@link beginTransaction}, or in chained mode one a
-   * statement began), it nests with a savepoint: if `fn` rejects, only
-   * its work is rolled back, and otherwise it is left for the open
-   * transaction to commit. Such a nested one can't have an isolation
-   * level of its own (`ETRANSACTION`).
+   * `tx.transaction()` nests, with a savepoint: if its function rejects,
+   * only its work is rolled back; otherwise it is left for the outer one
+   * to commit. A nested one can't have an isolation level of its own, and
+   * runs one at a time (`ETRANSACTION`). So does a `transaction()` on the
+   * connection itself: it rejects with `ETRANSACTION` while another runs
+   * on it, and when a transaction is already open as its turn comes (begun
+   * with {@link beginTransaction} or SQL, or in chained mode by a
+   * statement): commit or roll that back first.
    *
-   * Rejects with `ETRANSACTION` when the transaction didn't last as long
-   * as `fn`: the server rolled it back while `fn` ran (a deadlock, an
-   * error that aborts the batch, a cancel during DML) and `fn` resolved
-   * all the same, or `fn` committed or rolled it back itself, so this
-   * commits nothing; or `fn` began a transaction of its own (`begin
-   * tran`) and left it open, which the commit then ends instead, so
-   * everything is rolled back. If the rollback fails, the connection is
+   * Rejects with `ETRANSACTION` when the transaction didn't last until
+   * `fn` resolved (the server rolled it back, or `fn` ended it): nothing
+   * of it was committed; or when `fn` began a transaction of its own
+   * (`begin tran`) and left it open, which the commit then ends instead,
+   * so everything is rolled back. If the rollback fails, the connection is
    * closed (the server rolls back what was open when a session ends) and
    * the promise rejects with `fn`'s error all the same. A failed begin or
    * commit rejects as {@link query} does (a failed commit is rolled back).
+   * The transaction's own statements have no timeout: a commit cut short
+   * would leave its outcome unknown.
    */
-  transaction<T>(fn: (connection: this) => Promise<T>, options?: TransactionOptions): Promise<T> {
+  transaction<T>(fn: (tx: Connection) => Promise<T>, options?: TransactionOptions): Promise<T> {
     try {
-      const session = this.live();
       if (typeof fn !== 'function') throw new TypeError('fn must be a function');
-      return runTransaction(session, this, fn, isolationOf(options));
+      const isolationLevel = isolationOf(options);
+      const live = (): Session => this.live();
+      const host: TransactionHost<Connection> = {
+        live,
+        scope: this.transactionScope(),
+        lock: this.transactionLock,
+        open: (scope) => new TransactionConnection(this.session, live, scope),
+      };
+      return runTransaction(host, fn, isolationLevel);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -695,6 +728,47 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   /** `close()`, for `await using`. */
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
+  }
+}
+
+/**
+ * The connection `transaction(fn)` gives `fn`: the same session, but its
+ * requests are refused (`ETRANSACTION`, unsent) once the transaction is
+ * over (`fn` has settled) or the server no longer has it open, checked
+ * at each request's turn; and its own `transaction()` nests. Through it,
+ * nothing meant for the transaction runs outside it unawares.
+ */
+class TransactionConnection extends Connection {
+  private readonly scope: TransactionScope;
+  private readonly outer: () => Session;
+
+  constructor(session: Session, outer: () => Session, scope: TransactionScope) {
+    super(session, false);
+    this.outer = outer;
+    this.scope = scope;
+  }
+
+  override get state(): ConnectionState {
+    try {
+      this.live();
+    } catch {
+      return 'closed';
+    }
+    return super.state;
+  }
+
+  protected override live(): Session {
+    this.scope.checkActive();
+    return this.outer();
+  }
+
+  protected override transactionScope(): TransactionScope {
+    return this.scope;
+  }
+
+  protected override turnCheck(): () => void {
+    const session = this.outer();
+    return () => this.scope.checkTurn(session);
   }
 }
 

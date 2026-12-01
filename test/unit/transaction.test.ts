@@ -64,7 +64,7 @@ describe('beginTransaction(), commit(), rollback()', () => {
     await conn.commit();
     expect(sent(server)).toEqual([
       'set transaction isolation level 3\nbegin tran',
-      'commit tran\nset transaction isolation level 1',
+      'commit tran\nif @@trancount = 0 set transaction isolation level 1',
       'set transaction isolation level 0\nbegin tran',
       'rollback tran\nset transaction isolation level 1',
       'set transaction isolation level 1\nbegin tran',
@@ -123,7 +123,9 @@ describe('transaction(fn)', () => {
   it('commits what fn did, and resolves with what fn resolved with', async () => {
     const { conn, server } = await setup();
     const value = await conn.transaction(async (tx) => {
-      expect(tx).toBe(conn);
+      expect(tx).not.toBe(conn);
+      expect(tx.inTransaction).toBe(true);
+      expect(tx.spid).toBe(conn.spid);
       await tx.query('insert t values (1)');
       return 42;
     });
@@ -167,20 +169,47 @@ describe('transaction(fn)', () => {
     await conn.close();
   });
 
-  it('fails with ETRANSACTION when the server rolled the transaction back and fn resolved', async () => {
+  it('refuses requests once the server rolled the transaction back, unsent', async () => {
     const { conn, server } = await setup();
+    let refused: unknown;
     const error = await rejection(
       conn.transaction(async (tx) => {
         await tx.query('deadlock').catch(() => undefined);
-        await tx.query('insert t values (2)');
+        refused = await tx.query('insert t values (2)').catch((e: unknown) => e);
         return 'done';
       }),
     );
+    expect(refused).toMatchObject({ code: 'ETRANSACTION' });
+    expect((refused as Error).message).toContain('no longer open');
     expect(error).toBeInstanceOf(AseError);
     expect(error).toMatchObject({ code: 'ETRANSACTION' });
-    expect(error.message).toContain('nothing was committed');
-    // The commit is sent all the same, harmless with nothing open, and changes nothing.
-    expect(sent(server).at(-1)).toBe('commit tran');
+    expect(error.message).toContain('nothing of it was committed');
+    // The insert never went; the commit is sent all the same, harmless with nothing open.
+    expect(sent(server)).toEqual(['begin tran', 'deadlock', 'commit tran']);
+    await conn.close();
+  });
+
+  it('refuses requests through its connection once it is over', async () => {
+    const { conn, server } = await setup();
+    let kept: Connection | undefined;
+    await conn.transaction(async (tx) => {
+      kept = tx;
+    });
+    expect(kept?.state).toBe('closed');
+    await expect(kept?.query('select 1')).rejects.toMatchObject({ code: 'ETRANSACTION' });
+    expect(sent(server)).toEqual(['begin tran', 'commit tran']);
+    await conn.close();
+  });
+
+  it('runs requests fn left queued before the commit, inside the transaction', async () => {
+    const { conn, server } = await setup();
+    let late: Promise<unknown> = Promise.resolve();
+    await conn.transaction(async (tx) => {
+      await tx.query('select 1');
+      late = tx.query('insert t values (10)');
+    });
+    await late;
+    expect(sent(server)).toEqual(['begin tran', 'select 1', 'insert t values (10)', 'commit tran']);
     await conn.close();
   });
 
@@ -256,33 +285,76 @@ describe('transaction(fn)', () => {
     await conn.close();
   });
 
-  it('nests in a transaction begun with beginTransaction(), leaving it open', async () => {
-    const { conn, state } = await setup();
+  it('refuses to begin when a transaction is already open, as its turn comes', async () => {
+    const { conn, server, state } = await setup();
     await conn.beginTransaction();
-    await conn.transaction((tx) => tx.query('insert t values (1)'));
-    expect(state.trancount).toBe(1);
-    expect(conn.inTransaction).toBe(true);
-    await conn.rollback();
-    await conn.close();
-  });
-
-  it('refuses an isolation level for a nested transaction, sending nothing', async () => {
-    const { conn, server } = await setup();
-    await conn.beginTransaction();
-    const error = await rejection(conn.transaction(async () => 1, { isolationLevel: 3 }));
+    const error = await rejection(conn.transaction(async () => 1));
     expect(error).toMatchObject({ code: 'ETRANSACTION' });
-    expect(sent(server)).toEqual(['begin tran']);
+    expect(error.message).toContain('already open');
+    await conn.rollback();
+    // Decided when its turn comes, not at the call.
+    const begun = conn.query('begin tran');
+    const late = rejection(conn.transaction(async () => 1));
+    await begun;
+    expect(await late).toMatchObject({ code: 'ETRANSACTION' });
+    expect(state.trancount).toBe(1);
+    expect(sent(server)).toEqual(['begin tran', 'rollback tran', 'begin tran']);
     await conn.close();
   });
 
-  it('decides whether it is nested when its turn comes, not at the call', async () => {
+  it('refuses a second transaction() while one runs on the connection', async () => {
     const { conn, server } = await setup();
-    const begun = conn.query('begin tran');
-    const inner = conn.transaction((tx) => tx.query('insert t values (1)'));
-    await begun;
-    await inner;
-    expect(sent(server).slice(0, 2)).toEqual(['begin tran', 'save tran sybase_ase_node_sp_1']);
-    expect(conn.inTransaction).toBe(true);
+    const first = conn.transaction(async (tx) => {
+      await tx.query('insert t values (1)');
+    });
+    const error = await rejection(conn.transaction(async () => 2));
+    expect(error).toMatchObject({ code: 'ETRANSACTION' });
+    expect(error.message).toContain('another transaction() is running');
+    await first;
+    // Once it is over, the next one runs.
+    expect(await conn.transaction(async () => 3)).toBe(3);
+    expect(sent(server)).toEqual([
+      'begin tran',
+      'insert t values (1)',
+      'commit tran',
+      'begin tran',
+      'commit tran',
+    ]);
+    await conn.close();
+  });
+
+  it('refuses an isolation level for a nested transaction, and a second nested one at once', async () => {
+    const { conn, server } = await setup();
+    await conn.transaction(async (tx) => {
+      const error = await rejection(tx.transaction(async () => 1, { isolationLevel: 3 }));
+      expect(error).toMatchObject({ code: 'ETRANSACTION' });
+      const one = tx.transaction(async (inner) => {
+        await inner.query('insert t values (1)');
+      });
+      const two = await rejection(tx.transaction(async () => 2));
+      expect(two.message).toContain('another nested transaction() is running');
+      await one;
+    });
+    expect(sent(server)).toEqual([
+      'begin tran',
+      'save tran sybase_ase_node_sp_1',
+      'insert t values (1)',
+      'commit tran',
+    ]);
+    await conn.close();
+  });
+
+  it('keeps the outer isolation level through a begin/commit pair inside it', async () => {
+    const { conn, state } = await setup();
+    await conn.transaction(
+      async (tx) => {
+        await tx.beginTransaction();
+        await tx.commit();
+        expect(state.isolation).toBe(3);
+      },
+      { isolationLevel: 3 },
+    );
+    expect(state.isolation).toBe(1);
     await conn.close();
   });
 
@@ -307,8 +379,9 @@ describe('transaction(fn)', () => {
       conn.transaction(async (outer) => {
         await outer.transaction(async (inner) => {
           // The outer transaction is rolled back, and another begun: the savepoint is gone.
+          // (Through the connection itself: the transaction's refuses requests once it is gone.)
           await inner.query('rollback tran');
-          await inner.query('begin tran');
+          await conn.query('begin tran');
           throw thrown;
         });
       }),
@@ -368,7 +441,7 @@ describe('transaction(fn)', () => {
     const error = await rejection(
       conn.transaction(async (tx) => {
         server.send([], true);
-        await new Promise((resolve) => tx.once('close', resolve));
+        await new Promise((resolve) => conn.once('close', resolve));
         await tx.query('insert t values (1)');
       }),
     );

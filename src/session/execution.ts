@@ -103,6 +103,7 @@ export class ExecutionStream<R> implements Execution<R> {
   private unwatch: (() => void) | undefined;
   /** The iterator has ended (done, thrown or returned): it has nothing more to give. */
   private finished = false;
+  private readonly over = Promise.withResolvers<void>();
 
   constructor(options: ExecutionOptions<R>, control: ExecutionControl) {
     this.options = options;
@@ -145,6 +146,15 @@ export class ExecutionStream<R> implements Execution<R> {
     return this.reader.messages;
   }
 
+  /**
+   * Resolves once the connection is done with the request: its response
+   * read, or the request failed or was cancelled; whatever of it the
+   * reader hasn't taken yet waits here. Never rejects.
+   */
+  get settled(): Promise<void> {
+    return this.over.promise;
+  }
+
   [Symbol.asyncDispose](): Promise<void> {
     return this.cancel();
   }
@@ -180,6 +190,7 @@ export class ExecutionStream<R> implements Execution<R> {
       return;
     }
     this.state = 'ended';
+    this.over.resolve();
     if (this.collecting !== undefined) this.settleCollect();
     else this.wake();
   }
@@ -189,6 +200,7 @@ export class ExecutionStream<R> implements Execution<R> {
     if (this.state !== 'running') return;
     this.state = 'failed';
     this.failure = error;
+    this.over.resolve();
     this.release();
     this.collecting?.reject(error);
     this.wake();

@@ -58,8 +58,11 @@ function runBatch(
   const tokens: Buffer[] = [];
   const statements = sql.split('\n').filter((line) => line.trim() !== '');
   if (statements.length === 0) statements.push('');
-  for (const [i, statement] of statements.entries()) {
-    state.log.push(statement);
+  for (const [i, line] of statements.entries()) {
+    state.log.push(line);
+    // `if @@trancount = 0 <statement>`, as the helpers send it.
+    const guarded = /^if @@trancount = 0 (.+)$/.exec(line);
+    const statement = guarded === null ? line : state.trancount === 0 ? (guarded[1] as string) : '';
     const last = i === statements.length - 1;
     const more = last ? 0 : DoneStatus.MORE;
     const done = (status = 0, tranState?: number): Buffer =>

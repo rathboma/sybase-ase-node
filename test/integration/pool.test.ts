@@ -101,6 +101,28 @@ describeIntegration('createPool()', () => {
     await p.end();
   });
 
+  it("a transaction() still running when its connection is released can't commit the next holder's work", async () => {
+    const { pool: p } = pool({ max: 1 });
+    const a = await p.acquire();
+    const stale = a
+      .transaction(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      })
+      .catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await a.release();
+    const b = await p.acquire();
+    await b.beginTransaction();
+    await b.query(`insert ${TABLE} values (42)`);
+    expect(await stale).toMatchObject({ code: 'ECLOSED' });
+    expect(b.inTransaction).toBe(true);
+    await b.rollback();
+    const { rows } = await b.query(`select count(*) as n from ${TABLE}`);
+    expect(rows).toEqual([{ n: 0 }]);
+    await b.release();
+    await p.end();
+  });
+
   it('times out an acquire when every connection is in use', async () => {
     const { pool: p } = pool({ max: 1, acquireTimeoutMs: 200 });
     const held = await p.acquire();

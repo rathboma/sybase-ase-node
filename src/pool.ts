@@ -25,11 +25,12 @@ import type {
   TransactionOptions,
 } from './result.ts';
 import { abortError, onAbort } from './session/abort.ts';
+import { ExecutionStream } from './session/execution.ts';
 import type { ProcedureParams } from './session/procedure.ts';
 import { openSession, type Session, type SessionConfig } from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
-import type { Statement } from './sql/statement.ts';
+import { isStatement, type Statement } from './sql/statement.ts';
 
 /**
  * What a pool does to a connection given back (`release()`) before it
@@ -93,7 +94,7 @@ interface PoolConfig {
 
 /** A snapshot of the pool. */
 export interface PoolStats {
-  /** Connections open or being opened. */
+  /** Connections open, being opened or being closed: what counts against `max`. */
   readonly total: number;
   /** Open and waiting to be handed out. */
   readonly idle: number;
@@ -234,7 +235,7 @@ export class Pool implements AsyncDisposable {
 
   /** How many connections are open, idle and busy, and how many requests wait. */
   get stats(): PoolStats {
-    const total = this.members.size + this.opening;
+    const total = this.members.size + this.opening + this.closing.size;
     const idle = this.idle.length;
     return { total, idle, busy: this.members.size - idle, pending: this.waiters.length };
   }
@@ -323,7 +324,7 @@ export class Pool implements AsyncDisposable {
    * back. `options.signal` stops waiting for a connection.
    */
   transaction<T>(
-    fn: (connection: PooledConnection) => Promise<T>,
+    fn: (tx: Connection) => Promise<T>,
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
     if (typeof fn !== 'function') return Promise.reject(new TypeError('fn must be a function'));
@@ -362,6 +363,9 @@ export class Pool implements AsyncDisposable {
     params?: Params,
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
+    if (typeof sql !== 'string' && !isStatement(sql)) {
+      return Promise.reject(new TypeError(SQL_TYPE_ERROR));
+    }
     return this.withConnection(
       (connection) => connection.query<R>(sql as string, params, options),
       acquireOptions(options),
@@ -387,6 +391,11 @@ export class Pool implements AsyncDisposable {
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
+    if (typeof procedure !== 'string' || procedure === '') {
+      return Promise.reject(
+        new TypeError('procedure must be the name of a procedure, a non-empty string'),
+      );
+    }
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
       acquireOptions(options),
@@ -395,11 +404,13 @@ export class Pool implements AsyncDisposable {
 
   /**
    * `connection.execute()` on a connection taken for it, which is given
-   * back once the connection is done with the request: read to its end,
+   * back once the connection is done with the request: its whole response
+   * read (into the execution, if the reader is behind), or the request
    * failed or cancelled. The request is queued at the call; reading it
    * starts once a connection is free, and fails with what failed to get
-   * one (`EPOOL_TIMEOUT`...). As on a connection, read it or cancel it:
-   * one left unread keeps its connection from the pool.
+   * one (`EPOOL_TIMEOUT`...). As on a connection, read it or cancel it: a
+   * result too big to wait in the execution (past `highWaterMark`) keeps
+   * its connection until it is read.
    */
   execute<R = unknown[]>(
     sql: string,
@@ -414,6 +425,9 @@ export class Pool implements AsyncDisposable {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
+    if (typeof sql !== 'string' && !isStatement(sql)) {
+      return ExecutionStream.failed<R>(new TypeError(SQL_TYPE_ERROR));
+    }
     return new PooledExecution<R>(
       (signal) => this.acquire({ signal }),
       (connection) => connection.execute<R>(sql as string, params, options),
@@ -461,7 +475,7 @@ export class Pool implements AsyncDisposable {
     }
     while (
       this.waiters.length > this.validating + this.opening &&
-      this.members.size + this.opening < this.config.max
+      this.members.size + this.opening + this.closing.size < this.config.max
     ) {
       this.create();
     }
@@ -513,23 +527,29 @@ export class Pool implements AsyncDisposable {
   /** Opens a connection; it goes to the longest waiting caller, or idle. */
   private create(): void {
     this.opening += 1;
-    this.open({ ...this.config.session, signal: this.aborter.signal }).then(
-      (session) => {
-        this.opening -= 1;
-        this.offer(this.adopt(session));
-        this.dispense();
-        this.checkEmpty();
-      },
-      (error: unknown) => {
-        this.opening -= 1;
-        // The longest waiting caller nothing else is coming for hears why.
-        if (!this.ended && this.waiters.length > this.validating + this.opening) {
-          this.waiters[0]?.reject(error);
-        }
-        this.dispense();
-        this.checkEmpty();
-      },
-    );
+    const failed = (error: unknown): void => {
+      this.opening -= 1;
+      // The longest waiting caller nothing else is coming for hears why.
+      if (!this.ended && this.waiters.length > this.validating + this.opening) {
+        this.waiters[0]?.reject(error);
+      }
+      this.dispense();
+      this.checkEmpty();
+    };
+    this.open({ ...this.config.session, signal: this.aborter.signal }).then((session) => {
+      if (session.state === 'closed') {
+        // Closed before the pool could hear of it.
+        failed(new AseError('ECLOSED', 'the connection closed as soon as it opened'));
+        return;
+      }
+      this.opening -= 1;
+      const member = this.adopt(session);
+      // `session.init` may have begun one (a table read in chained mode): handed out with none.
+      if (session.inTransaction) void this.reset(member, true);
+      else this.offer(member);
+      this.dispense();
+      this.checkEmpty();
+    }, failed);
   }
 
   /** Takes a new session in. */
@@ -569,11 +589,24 @@ export class Pool implements AsyncDisposable {
   }
 
   /** What `release()` does: puts the session back as the pool found it, then offers it. */
-  private async release(member: Member, holder: PooledConnection): Promise<void> {
+  private release(member: Member, holder: PooledConnection): Promise<void> {
     if (member.holder === holder) member.holder = undefined;
+    return this.reset(member);
+  }
+
+  /**
+   * Puts a member's session back as the pool hands it out ({@link
+   * ReleaseMode}), then offers it. A `fresh` one, which `session.init`
+   * left in a transaction, is only rolled back, whatever `onRelease`.
+   */
+  private async reset(member: Member, fresh = false): Promise<void> {
     if (member.status === 'closed') return;
     const { session } = member;
-    const { onRelease } = this.config;
+    if (isClosed(session)) {
+      this.closed(member, undefined);
+      return;
+    }
+    const onRelease = fresh ? 'rollback' : this.config.onRelease;
     try {
       if (onRelease !== 'none') {
         await resetSession(session, member.database);
@@ -586,7 +619,7 @@ export class Pool implements AsyncDisposable {
           }
           await session.drain();
         }
-        if (session.state !== 'closed' && session.inTransaction) {
+        if (!isClosed(session) && session.inTransaction) {
           throw new AseError('ETRANSACTION', 'a transaction was still open after the reset');
         }
       }
@@ -598,7 +631,10 @@ export class Pool implements AsyncDisposable {
       );
       return;
     }
-    if (session.state === 'closed') return;
+    if (isClosed(session)) {
+      this.closed(member, undefined);
+      return;
+    }
     this.offer(member);
   }
 
@@ -611,13 +647,18 @@ export class Pool implements AsyncDisposable {
     this.checkEmpty();
   }
 
-  /** Closes a member gracefully (LOGOUT), forgetting it now. */
+  /**
+   * Closes a member gracefully (LOGOUT), forgetting it now; it counts
+   * against `max` until it has closed, so the server never sees more.
+   */
   private retire(member: Member): void {
     this.forget(member);
     const closing = member.session.close();
     this.closing.add(closing);
     void closing.then(() => {
       this.closing.delete(closing);
+      this.fillToMin();
+      this.dispense();
       this.checkEmpty();
     });
   }
@@ -636,7 +677,14 @@ export class Pool implements AsyncDisposable {
 
   /** Opens connections until `min` are open or opening. */
   private fillToMin(): void {
-    while (!this.ended && this.members.size + this.opening < this.config.min) this.create();
+    const { min, max } = this.config;
+    while (
+      !this.ended &&
+      this.members.size + this.opening < min &&
+      this.members.size + this.opening + this.closing.size < max
+    ) {
+      this.create();
+    }
   }
 
   private expired(member: Member): boolean {
@@ -698,6 +746,8 @@ export class Pool implements AsyncDisposable {
 export class PooledConnection extends Connection {
   private readonly giveBack: () => Promise<void>;
   private released: Promise<void> | undefined;
+  /** What the session said as it was given back: the next holder's isn't this one's to see. */
+  private left: { readonly inTransaction: boolean; readonly database: string } | undefined;
 
   /** Pools make these. */
   constructor(session: Session, giveBack: () => Promise<void>) {
@@ -709,6 +759,16 @@ export class PooledConnection extends Connection {
     return this.released === undefined ? super.state : 'closed';
   }
 
+  /** As {@link Connection.inTransaction}; once released, as it was then. */
+  override get inTransaction(): boolean {
+    return this.left?.inTransaction ?? super.inTransaction;
+  }
+
+  /** As {@link Connection.database}; once released, as it was then. */
+  override get database(): string {
+    return this.left?.database ?? super.database;
+  }
+
   /**
    * Gives the connection back to the pool, which resets it ({@link
    * ReleaseMode}) once the requests made on it have finished, and hands
@@ -718,7 +778,10 @@ export class PooledConnection extends Connection {
    * reset; never rejects. Calling it again does nothing more.
    */
   release(): Promise<void> {
-    this.released ??= this.giveBack();
+    if (this.released === undefined) {
+      this.left = { inTransaction: super.inTransaction, database: super.database };
+      this.released = this.giveBack();
+    }
     return this.released;
   }
 
@@ -768,8 +831,12 @@ class PooledExecution<R> implements Execution<R> {
         throw this.cancelled;
       }
       this.connection = connection;
-      this.inner = run(connection);
-      return this.inner;
+      const inner = run(connection);
+      this.inner = inner;
+      // Back as soon as the connection is done with the request, read or
+      // not: what the reader hasn't taken yet waits in the execution.
+      if (inner instanceof ExecutionStream) void inner.settled.then(() => this.giveBack());
+      return inner;
     });
     this.started.catch(noop);
   }
@@ -888,6 +955,13 @@ function acquireOptions(options: RequestOptions | undefined): AcquireOptions | u
   const signal = options?.signal;
   return signal === undefined ? undefined : { signal };
 }
+
+/** Read anew each time: a session can close across an await. */
+function isClosed(session: Session): boolean {
+  return session.state === 'closed';
+}
+
+const SQL_TYPE_ERROR = 'sql must be a string, or a Statement from the sql tag';
 
 function endedError(): AseError {
   return new AseError('ECLOSED', 'the pool has been ended');

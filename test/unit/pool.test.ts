@@ -7,8 +7,28 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { AseError } from '../../src/errors.ts';
 import { createPool, type Pool, type PooledConnection, type PoolOptions } from '../../src/pool.ts';
+import { DoneStatus } from '../../src/protocol/tokens/done.ts';
+import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
+import { TokenCode } from '../../src/protocol/tokens/index.ts';
+import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
 import { optionInfo, rejection, sent } from '../helpers/connections.ts';
-import type { FakeServer } from '../helpers/fake-server.ts';
+import {
+  type FakeServer,
+  FakeServer as FakeServerClass,
+  serverMessage,
+} from '../helpers/fake-server.ts';
+import { doneBytes, envChangeBytes, loginAckBytes } from '../helpers/tokens.ts';
+
+/** A successful login's response. */
+function loginPackets(): Buffer[] {
+  return serverMessage([
+    envChangeBytes('le', EnvChangeType.DATABASE, 'master', 'master'),
+    envChangeBytes('le', EnvChangeType.PACKET_SIZE, '2048'),
+    loginAckBytes('le', LoginStatus.SUCCEED),
+    doneBytes('le', DoneStatus.FINAL, 17),
+  ]);
+}
+
 import { type TransactionalState, transactional } from '../helpers/fake-transactions.ts';
 
 interface Made {
@@ -379,8 +399,138 @@ describe('acquire() and release()', () => {
     const b = await pool.acquire();
     await sleep(50);
     await b.release();
+    // It counts against max until its logout is over.
+    expect(pool.stats).toMatchObject({ total: 1, idle: 0, busy: 0 });
+    await sleep(10);
     expect(pool.stats.total).toBe(0);
     expect(made).toHaveLength(2);
+    await pool.end();
+  });
+});
+
+describe('what the review found (M8)', () => {
+  it("a transaction() still running when its connection is released can't touch the next holder's", async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const a = await pool.acquire();
+    const stale = a
+      .transaction(async () => {
+        await sleep(40);
+        return 'a';
+      })
+      .catch((e: unknown) => e);
+    await sleep(10);
+    await a.release();
+    const b = await pool.acquire();
+    await b.beginTransaction();
+    await b.query('insert t values (42)');
+    expect(await stale).toMatchObject({ code: 'ECLOSED' });
+    // A's commit never went out: B's transaction is still B's.
+    expect(made[0]?.state.trancount).toBe(1);
+    expect(b.inTransaction).toBe(true);
+    expect(sent(made[0]?.server as FakeServer)).toEqual([
+      'begin tran',
+      'rollback tran',
+      'begin tran',
+      'insert t values (42)',
+    ]);
+    await b.rollback();
+    await b.release();
+    await pool.end();
+  });
+
+  it('a released handle shows what it had, not what the next holder does', async () => {
+    const { pool } = fakePool({ max: 1 });
+    const a = await pool.acquire();
+    await a.release();
+    const b = await pool.acquire();
+    await b.beginTransaction();
+    expect(b.inTransaction).toBe(true);
+    expect(a.inTransaction).toBe(false);
+    expect(a.database).toBe('master');
+    await b.release();
+    await pool.end();
+  });
+
+  it('pool.execute() gives its connection back once the response is in, read or not', async () => {
+    const { pool } = fakePool({ max: 1 });
+    const unread = pool.execute('select 1');
+    await sleep(20);
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    await pool.query('select 2');
+    // What it returned is still there to read.
+    expect((await unread.collect()).rowCounts).toEqual([]);
+    await pool.end();
+  });
+
+  it('a connection that closes before the pool takes it in is never handed out', async () => {
+    let first = true;
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      max: 1,
+      socket: () => {
+        const closeAfterSetup = first;
+        first = false;
+        const server = new FakeServerClass((message, index) => {
+          if (index === 0) return { packets: loginPackets() };
+          if (index === 1)
+            return { packets: serverMessage([doneBytes('le')]), close: closeAfterSetup };
+          if (message.payload[0] === TokenCode.LOGOUT) {
+            return { packets: serverMessage([doneBytes('le')]), close: true };
+          }
+          return { packets: serverMessage([doneBytes('le')]) };
+        });
+        return server.socket();
+      },
+    });
+    const conn = await pool.acquire().catch((e: unknown) => e);
+    if (conn instanceof Error) {
+      // Heard of the close as it opened: that waiter hears it, and the slot is free.
+      expect(conn).toMatchObject({ code: 'ECLOSED' });
+    } else {
+      // Or it closed just after being handed out: it is forgotten at once.
+      await sleep(10);
+      await (conn as PooledConnection).release();
+    }
+    expect(pool.stats.total).toBe(0);
+    const next = await pool.acquire();
+    expect(next.state).toBe('ready');
+    await next.release();
+    await pool.end();
+  });
+
+  it('a new connection that session.init left in a transaction is rolled back before it is handed out', async () => {
+    const { pool, made } = fakePool({ session: { init: 'begin tran' } });
+    const conn = await pool.acquire();
+    expect(conn.inTransaction).toBe(false);
+    expect(made[0]?.state.trancount).toBe(0);
+    expect(sent(made[0]?.server as FakeServer)).toEqual(['begin tran', 'rollback tran']);
+    await conn.release();
+    await pool.end();
+  });
+
+  it('refuses requests it can tell are wrong before taking a connection', async () => {
+    const { pool, made } = fakePool();
+    await expect(pool.query(123 as never)).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.callProcedure('')).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.execute({} as never).collect()).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.transaction('x' as never)).rejects.toBeInstanceOf(TypeError);
+    expect(made).toHaveLength(0);
+    await pool.end();
+  });
+
+  it('a connection being closed still counts against max', async () => {
+    const { pool, made } = fakePool({ max: 1, maxLifetimeMs: 20, idleTimeoutMs: 0 });
+    const a = await pool.acquire();
+    await sleep(30);
+    const waiting = pool.acquire();
+    await a.release();
+    // Retired (too old): no new connection opens until its logout is over.
+    expect(made).toHaveLength(1);
+    const b = await waiting;
+    expect(made).toHaveLength(2);
+    expect(made[0]?.server.stream.destroyed || made[0]?.server.clientEnded).toBe(true);
+    await b.release();
     await pool.end();
   });
 });

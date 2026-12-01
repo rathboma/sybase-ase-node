@@ -200,13 +200,12 @@ describeIntegration('transactions', () => {
       .transaction(async (tx) => {
         await tx.query(`insert ${TABLE} values (1, 'a')`);
         await tx.query("select convert(int, 'abc')").catch(() => undefined);
-        // Runs without a transaction, committed by itself.
-        await tx.query(`insert ${TABLE} values (2, 'b')`);
       })
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AseError);
     expect((error as AseError).code).toBe('ETRANSACTION');
-    expect(await ids(conn)).toEqual([2]);
+    expect((error as AseError).message).toContain('nothing of it was committed');
+    expect(await ids(conn)).toEqual([]);
   });
 
   it('a nested transaction(fn) is a savepoint: its error undoes only its own work', async () => {
@@ -240,19 +239,50 @@ describeIntegration('transactions', () => {
     expect(await ids(reader)).toEqual([2]);
   });
 
-  it('chained mode: transaction(fn) commits when none is open, and nests in an open one', async () => {
+  it('chained mode: transaction(fn) commits when none is open, and refuses when one is', async () => {
     const conn = await connection({ session: { chained: true } });
     const reader = await connection();
     await conn.rollback();
     await conn.transaction((tx) => tx.query(`insert ${TABLE} values (1, 'a')`));
     expect(conn.inTransaction).toBe(false);
     expect(await ids(reader)).toEqual([1]);
-    // A statement began a transaction: transaction() nests in it, and commits nothing.
+    // A statement began a transaction: transaction() won't commit work it didn't begin.
     await conn.query(`insert ${TABLE} values (2, 'b')`);
-    await conn.transaction((tx) => tx.query(`insert ${TABLE} values (3, 'c')`));
+    const error = await conn
+      .transaction((tx) => tx.query(`insert ${TABLE} values (3, 'c')`))
+      .catch((e: unknown) => e);
+    expect((error as AseError).code).toBe('ETRANSACTION');
     expect(conn.inTransaction).toBe(true);
     await conn.rollback();
     expect(await ids(reader)).toEqual([1]);
+  });
+
+  it('requests through the transaction are refused once the server rolled it back', async () => {
+    const conn = await connection();
+    let refused: unknown;
+    const error = await conn
+      .transaction(async (tx) => {
+        await tx.query(`insert ${TABLE} values (1, 'a')`);
+        await tx.query("select convert(int, 'abc')").catch(() => undefined);
+        refused = await tx.query(`insert ${TABLE} values (2, 'b')`).catch((e: unknown) => e);
+      })
+      .catch((e: unknown) => e);
+    expect((refused as AseError).code).toBe('ETRANSACTION');
+    expect((error as AseError).code).toBe('ETRANSACTION');
+    expect(await ids(conn)).toEqual([]);
+  });
+
+  it('a begin/commit pair inside a transaction keeps its isolation level', async () => {
+    const conn = await connection();
+    await conn.transaction(
+      async (tx) => {
+        await tx.beginTransaction();
+        await tx.commit();
+        expect(await scalar(tx, 'select @@isolation')).toBe(3);
+      },
+      { isolationLevel: 3 },
+    );
+    expect(await scalar(conn, 'select @@isolation')).toBe(1);
   });
 });
 

@@ -140,10 +140,16 @@ export interface ResultOptions {
   readonly signal?: AbortSignal | undefined;
   /** Time allowed from the send to the end of the response; 0 for none. Default: the config's. */
   readonly timeoutMs?: number | undefined;
+  /**
+   * Called when the request's turn comes, before anything is sent: what
+   * it throws fails the request, unsent (a request of a transaction the
+   * server has rolled back, D45).
+   */
+  readonly check?: (() => void) | undefined;
 }
 
 /** How to bound a request that returns nothing. */
-export type WaitOptions = Pick<ResultOptions, 'signal' | 'timeoutMs'>;
+export type WaitOptions = Pick<ResultOptions, 'signal' | 'timeoutMs' | 'check'>;
 
 /** A SQL request: its text and parameters, and how to read its results. */
 export interface SqlRequest extends ResultOptions {
@@ -707,7 +713,15 @@ export class Session {
       highWaterMark = DEFAULT_HIGH_WATER_MARK,
       signal,
       timeoutMs = this.config.requestTimeoutMs,
+      check,
     } = options;
+    const encodeChecked =
+      check === undefined
+        ? encode
+        : () => {
+            check();
+            return encode();
+          };
     const turn: Turn = {
       started: false,
       cancelled: undefined,
@@ -741,7 +755,7 @@ export class Session {
       turn.started = true;
       this.current = turn;
       try {
-        await this.perform(encode, sql, async (payload) => {
+        await this.perform(encodeChecked, sql, async (payload) => {
           // Cancelled since its turn began, by the debug hook on hearing of it: not sent after all.
           if (turn.cancelled !== undefined) throw turn.cancelled;
           const onToken = (token: Token): void => execution.push(token);
