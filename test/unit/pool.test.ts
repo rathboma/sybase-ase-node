@@ -1,0 +1,549 @@
+// The pool's state machine (M8.2) over scripted servers, one per connection,
+// that keep a session's transaction state (test/helpers/fake-transactions.ts):
+// opening up to max, first come first served, the reset on release, the
+// timeouts, validation, connections that close, and end().
+
+import { setTimeout as sleep } from 'node:timers/promises';
+import { describe, expect, it } from 'vitest';
+import { AseError } from '../../src/errors.ts';
+import { createPool, type Pool, type PooledConnection, type PoolOptions } from '../../src/pool.ts';
+import { optionInfo, rejection, sent } from '../helpers/connections.ts';
+import type { FakeServer } from '../helpers/fake-server.ts';
+import { type TransactionalState, transactional } from '../helpers/fake-transactions.ts';
+
+interface Made {
+  readonly server: FakeServer;
+  readonly state: TransactionalState;
+}
+
+/** A pool whose every connection is a new scripted server, kept in `made`. */
+function fakePool(
+  options: Partial<PoolOptions> = {},
+  make: () => Made = () => transactional(),
+): { pool: Pool; made: Made[] } {
+  const made: Made[] = [];
+  const pool = createPool({
+    host: 'fake',
+    user: 'u',
+    socket: () => {
+      const one = make();
+      made.push(one);
+      return one.server.socket();
+    },
+    ...options,
+  });
+  return { pool, made };
+}
+
+/** Which of `made` a connection talks to: the one that got its query. */
+async function whichServer(conn: PooledConnection, made: readonly Made[]): Promise<number> {
+  const marker = `select ${Math.random()}`;
+  await conn.query(marker);
+  return made.findIndex(({ server }) => sent(server).includes(marker));
+}
+
+describe('createPool()', () => {
+  it.each<[string, Partial<PoolOptions>, RegExp]>([
+    ['a max of 0', { max: 0 }, /max must be an integer from 1/],
+    ['a min over max', { max: 2, min: 3 }, /min must be an integer from 0 to 2, not 3/],
+    ['a negative acquire timeout', { acquireTimeoutMs: -1 }, /acquireTimeoutMs/],
+    [
+      'an unknown validation',
+      { validate: 'always' as never },
+      /validate must be one of never, onAcquire/,
+    ],
+    ['an unknown release mode', { onRelease: 'reset' as never }, /onRelease must be/],
+    ['a signal', { signal: AbortSignal.abort() } as never, /signal is not a pool option/],
+    ['a bad connect option', { port: 0 }, /port must be/],
+  ])('refuses %s', (_, options, message) => {
+    expect(() => createPool({ host: 'fake', user: 'u', ...options })).toThrow(message);
+  });
+
+  it('opens nothing until asked, unless min says so', async () => {
+    const lazy = fakePool();
+    expect(lazy.pool.stats).toEqual({ total: 0, idle: 0, busy: 0, pending: 0 });
+    const eager = fakePool({ min: 2 });
+    expect(eager.pool.stats.total).toBe(2);
+    await sleep(20);
+    expect(eager.pool.stats).toEqual({ total: 2, idle: 2, busy: 0, pending: 0 });
+    await Promise.all([lazy.pool.end(), eager.pool.end()]);
+  });
+});
+
+describe('acquire() and release()', () => {
+  it('opens connections up to max, then serves waiters first come first served', async () => {
+    const { pool, made } = fakePool({ max: 2 });
+    const a = await pool.acquire();
+    const b = await pool.acquire();
+    expect(pool.stats).toEqual({ total: 2, idle: 0, busy: 2, pending: 0 });
+    const order: string[] = [];
+    const c = pool.acquire().then((conn) => {
+      order.push('c');
+      return conn;
+    });
+    const d = pool.acquire().then((conn) => {
+      order.push('d');
+      return conn;
+    });
+    await sleep(10);
+    expect(pool.stats.pending).toBe(2);
+    expect(made).toHaveLength(2);
+    const aServer = await whichServer(a, made);
+    await a.release();
+    const third = await c;
+    expect(await whichServer(third, made)).toBe(aServer);
+    await b.release();
+    await (await d).release();
+    await third.release();
+    expect(order).toEqual(['c', 'd']);
+    expect(made).toHaveLength(2);
+    expect(pool.stats).toEqual({ total: 2, idle: 2, busy: 0, pending: 0 });
+    await pool.end();
+  });
+
+  it('hands out the connection given back last', async () => {
+    const { pool, made } = fakePool();
+    const a = await pool.acquire();
+    const b = await pool.acquire();
+    const bServer = await whichServer(b, made);
+    await a.release();
+    await b.release();
+    const next = await pool.acquire();
+    expect(await whichServer(next, made)).toBe(bServer);
+    await next.release();
+    await pool.end();
+  });
+
+  it('a released connection can no longer be used, and releasing again does nothing', async () => {
+    const { pool, made } = fakePool();
+    const conn = await pool.acquire();
+    expect(conn.state).toBe('ready');
+    const released = conn.release();
+    expect(conn.release()).toBe(released);
+    await released;
+    expect(conn.state).toBe('closed');
+    const error = await rejection(conn.query('select 1'));
+    expect(error).toMatchObject({ code: 'ECLOSED' });
+    expect(error.message).toContain('released');
+    await expect(conn.ping()).rejects.toMatchObject({ code: 'ECLOSED' });
+    await expect(conn.beginTransaction()).rejects.toMatchObject({ code: 'ECLOSED' });
+    await expect(conn.cancel()).resolves.toBeUndefined();
+    // Closing or destroying it doesn't touch the connection, which is the pool's again.
+    await conn.close();
+    conn.destroy();
+    expect(pool.stats).toEqual({ total: 1, idle: 1, busy: 0, pending: 0 });
+    const again = await pool.acquire();
+    expect(again).not.toBe(conn);
+    expect(await whichServer(again, made)).toBe(0);
+    await again.release();
+    await pool.end();
+  });
+
+  it('await using gives the connection back', async () => {
+    const { pool } = fakePool();
+    {
+      await using conn = await pool.acquire();
+      await conn.query('select 1');
+      expect(pool.stats.busy).toBe(1);
+    }
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    await pool.end();
+  });
+
+  it('rolls back a transaction left open before handing the connection out again', async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const conn = await pool.acquire();
+    await conn.beginTransaction();
+    await conn.query('insert t values (1)');
+    const next = pool.acquire();
+    await conn.release();
+    const state = made[0]?.state as TransactionalState;
+    expect(state.trancount).toBe(0);
+    const reused = await next;
+    expect(reused.inTransaction).toBe(false);
+    expect(sent(made[0]?.server as FakeServer)).toEqual([
+      'begin tran',
+      'insert t values (1)',
+      'rollback tran',
+    ]);
+    await reused.release();
+    await pool.end();
+  });
+
+  it('puts the isolation level back after a transaction that set its own and never ended', async () => {
+    const { pool, made } = fakePool();
+    const conn = await pool.acquire();
+    await conn.beginTransaction({ isolationLevel: 3 });
+    await conn.query('deadlock').catch(noop);
+    expect(conn.inTransaction).toBe(false);
+    await conn.release();
+    expect(made[0]?.state.isolation).toBe(1);
+    expect(sent(made[0]?.server as FakeServer).at(-1)).toBe(
+      'rollback tran\nset transaction isolation level 1',
+    );
+    await pool.end();
+  });
+
+  it('goes back to its database after a use, and sends nothing when nothing changed', async () => {
+    const { pool, made } = fakePool();
+    const conn = await pool.acquire();
+    await conn.query('select 1');
+    await conn.release();
+    expect(sent(made[0]?.server as FakeServer)).toEqual(['select 1']);
+    const again = await pool.acquire();
+    await again.query('use [other db]');
+    expect(again.database).toBe('other db');
+    await again.release();
+    expect(sent(made[0]?.server as FakeServer).at(-1)).toBe('use [master]');
+    expect(made[0]?.state.database).toBe('master');
+    await pool.end();
+  });
+
+  it("onRelease: 'none' leaves the session as it is", async () => {
+    const { pool, made } = fakePool({ onRelease: 'none' });
+    const conn = await pool.acquire();
+    await conn.beginTransaction();
+    await conn.release();
+    expect(made[0]?.state.trancount).toBe(1);
+    expect(sent(made[0]?.server as FakeServer)).toEqual(['begin tran']);
+    await pool.end();
+  });
+
+  it('onRelease as a function runs after the rollback, with a connection usable only meanwhile', async () => {
+    let kept: PooledConnection | undefined;
+    const { pool, made } = fakePool({
+      onRelease: async (conn) => {
+        kept = conn;
+        expect(conn.inTransaction).toBe(false);
+        await conn.query('drop table #scratch');
+      },
+    });
+    const conn = await pool.acquire();
+    await conn.beginTransaction();
+    await conn.release();
+    expect(sent(made[0]?.server as FakeServer)).toEqual([
+      'begin tran',
+      'rollback tran',
+      'drop table #scratch',
+    ]);
+    await expect(kept?.query('select 1')).rejects.toMatchObject({ code: 'ECLOSED' });
+    expect(pool.stats.idle).toBe(1);
+    await pool.end();
+  });
+
+  it('closes a connection it could not reset, and opens another when needed', async () => {
+    const { pool, made } = fakePool({
+      onRelease: async () => {
+        throw new Error('reset failed');
+      },
+    });
+    const conn = await pool.acquire();
+    await conn.release();
+    expect(pool.stats.total).toBe(0);
+    expect(made[0]?.server.stream.destroyed).toBe(true);
+    const next = await pool.acquire();
+    expect(made).toHaveLength(2);
+    await next.release();
+    await pool.end();
+  });
+
+  it('rejects with EPOOL_TIMEOUT when no connection comes free in time', async () => {
+    const { pool } = fakePool({ max: 1, acquireTimeoutMs: 30 });
+    const held = await pool.acquire();
+    const error = await rejection(pool.acquire());
+    expect(error).toBeInstanceOf(AseError);
+    expect(error).toMatchObject({ code: 'EPOOL_TIMEOUT' });
+    expect(error.message).toContain('within 30 ms (1 of at most 1 in use');
+    expect(pool.stats.pending).toBe(0);
+    await held.release();
+    await pool.end();
+  });
+
+  it('stops waiting when the signal aborts, at once if it already has', async () => {
+    const { pool } = fakePool({ max: 1 });
+    const held = await pool.acquire();
+    const controller = new AbortController();
+    const waiting = pool.acquire({ signal: controller.signal });
+    controller.abort('enough');
+    const error = await rejection(waiting);
+    expect(error).toMatchObject({ code: 'ECANCEL', cause: 'enough' });
+    await expect(pool.acquire({ signal: AbortSignal.abort() })).rejects.toMatchObject({
+      code: 'ECANCEL',
+    });
+    expect(pool.stats.pending).toBe(0);
+    await held.release();
+    // The connection given back went idle: nobody waits for it.
+    expect(pool.stats.idle).toBe(1);
+    await pool.end();
+  });
+
+  it('a failure to open a connection rejects the longest waiting caller with it', async () => {
+    let attempts = 0;
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      socket: () => {
+        attempts += 1;
+        return Promise.reject(new Error('refused'));
+      },
+    });
+    const [a, b] = await Promise.all([rejection(pool.acquire()), rejection(pool.acquire())]);
+    expect(a).toMatchObject({ code: 'ECONNECT' });
+    expect(b).toMatchObject({ code: 'ECONNECT' });
+    expect(attempts).toBe(2);
+    expect(pool.stats).toEqual({ total: 0, idle: 0, busy: 0, pending: 0 });
+    await pool.end();
+  });
+
+  it('forgets a connection that closes while idle, and opens another', async () => {
+    const { pool, made } = fakePool();
+    const conn = await pool.acquire();
+    await conn.release();
+    made[0]?.server.send([], true);
+    await sleep(10);
+    expect(pool.stats.total).toBe(0);
+    const next = await pool.acquire();
+    expect(made).toHaveLength(2);
+    expect(await whichServer(next, made)).toBe(1);
+    await next.release();
+    await pool.end();
+  });
+
+  it('tells the holder of a connection that closes, and frees its place for a waiter', async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const conn = await pool.acquire();
+    const closed = new Promise((resolve) => conn.once('close', resolve));
+    const waiting = pool.acquire();
+    made[0]?.server.send([], true);
+    expect(await closed).toMatchObject({ code: 'ECLOSED' });
+    const next = await waiting;
+    expect(await whichServer(next, made)).toBe(1);
+    await conn.release();
+    await next.release();
+    expect(pool.stats.total).toBe(1);
+    await pool.end();
+  });
+
+  it('a pooled connection closed by its holder is forgotten', async () => {
+    const { pool } = fakePool();
+    const conn = await pool.acquire();
+    await conn.close();
+    expect(pool.stats.total).toBe(0);
+    await conn.release();
+    await pool.end();
+  });
+
+  it("validate: 'onAcquire' pings an idle connection first, and passes over one that fails", async () => {
+    let pings = 0;
+    const { pool, made } = fakePool({ validate: 'onAcquire' }, () =>
+      transactional(undefined, {
+        login: {
+          ping: (option) => {
+            pings += 1;
+            // The second gets an empty message: a protocol error, which closes the connection.
+            return pings === 2 ? [[]] : [optionInfo(option)];
+          },
+        },
+      }),
+    );
+    const first = await pool.acquire();
+    // A fresh connection isn't pinged.
+    expect(pings).toBe(0);
+    await first.release();
+    const second = await pool.acquire();
+    expect(pings).toBe(1);
+    await second.release();
+    const third = await pool.acquire();
+    expect(made).toHaveLength(2);
+    expect(await whichServer(third, made)).toBe(1);
+    await third.release();
+    await pool.end();
+  });
+
+  it('closes idle connections beyond min after idleTimeoutMs', async () => {
+    const { pool } = fakePool({ min: 1, idleTimeoutMs: 30 });
+    const [a, b, c] = await Promise.all([pool.acquire(), pool.acquire(), pool.acquire()]);
+    await Promise.all([a.release(), b.release(), c.release()]);
+    expect(pool.stats.idle).toBe(3);
+    await sleep(80);
+    expect(pool.stats).toEqual({ total: 1, idle: 1, busy: 0, pending: 0 });
+    await pool.end();
+  });
+
+  it('closes connections older than maxLifetimeMs, when idle and when given back', async () => {
+    const { pool, made } = fakePool({ maxLifetimeMs: 40, idleTimeoutMs: 0 });
+    const a = await pool.acquire();
+    await a.release();
+    await sleep(70);
+    expect(pool.stats.total).toBe(0);
+    const b = await pool.acquire();
+    await sleep(50);
+    await b.release();
+    expect(pool.stats.total).toBe(0);
+    expect(made).toHaveLength(2);
+    await pool.end();
+  });
+});
+
+describe('the pool runs requests', () => {
+  it('query() on a connection of its own, given back once the result is in', async () => {
+    const { pool, made } = fakePool({ max: 3 });
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => pool.query(`select ${i}`)),
+    );
+    expect(results).toHaveLength(20);
+    expect(made.length).toBeLessThanOrEqual(3);
+    expect(pool.stats).toMatchObject({ busy: 0, pending: 0 });
+    await pool.end();
+  });
+
+  it('query() rejects as the connection does, and gives the connection back', async () => {
+    const { pool } = fakePool();
+    await expect(pool.query('fail')).rejects.toMatchObject({ code: 'ESERVER', number: 2601 });
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    await pool.end();
+  });
+
+  it('withConnection() gives the connection back whatever fn does', async () => {
+    const { pool } = fakePool();
+    const thrown = new Error('fn');
+    expect(
+      await rejection(
+        pool.withConnection(async (conn) => {
+          await conn.query('select 1');
+          throw thrown;
+        }),
+      ),
+    ).toBe(thrown);
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    expect(await pool.withConnection(async () => 7)).toBe(7);
+    await pool.end();
+  });
+
+  it('transaction() commits on a connection of its own, and rolls back on error', async () => {
+    const { pool, made } = fakePool();
+    expect(
+      await pool.transaction(async (tx) => (await tx.query('insert t values (1)')).rowCounts),
+    ).toEqual([]);
+    await rejection(
+      pool.transaction(async (tx) => {
+        await tx.query('insert t values (2)');
+        throw new Error('no');
+      }),
+    );
+    expect(sent(made[0]?.server as FakeServer)).toEqual([
+      'begin tran',
+      'insert t values (1)',
+      'commit tran',
+      'begin tran',
+      'insert t values (2)',
+      'rollback tran',
+    ]);
+    await pool.end();
+  });
+
+  it('execute() streams on a connection of its own, given back at the end', async () => {
+    const { pool } = fakePool({ max: 1 });
+    const events = [];
+    for await (const event of pool.execute('select 1')) events.push(event.kind);
+    expect(events).toEqual(['done']);
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    const collected = await pool.execute('select 2').collect();
+    expect(collected.rowCounts).toEqual([]);
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    await pool.end();
+  });
+
+  it('execute() cancelled while waiting for a connection never runs', async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const held = await pool.acquire();
+    const execution = pool.execute('select 99');
+    const reading = execution.collect();
+    await execution.cancel();
+    expect(await rejection(reading)).toMatchObject({ code: 'ECANCEL' });
+    await held.release();
+    expect(sent(made[0]?.server as FakeServer)).not.toContain('select 99');
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0, pending: 0 });
+    await pool.end();
+  });
+
+  it('execute() left early gives the connection back once the cancel is over', async () => {
+    const { pool } = fakePool({ max: 1 });
+    for await (const _ of pool.execute('select 1')) break;
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    // Read twice: a TypeError.
+    const execution = pool.execute('select 2');
+    await execution.collect();
+    expect(() => execution.rows()).toThrow(TypeError);
+    await pool.end();
+  });
+
+  it('execute() fails its reading with what failed to get a connection', async () => {
+    const { pool } = fakePool({ max: 1, acquireTimeoutMs: 20 });
+    const held = await pool.acquire();
+    const iterator = pool.execute('select 1')[Symbol.asyncIterator]();
+    expect(await rejection(iterator.next())).toMatchObject({ code: 'EPOOL_TIMEOUT' });
+    expect(await iterator.next()).toEqual({ done: true, value: undefined });
+    await held.release();
+    await pool.end();
+  });
+});
+
+describe('end()', () => {
+  it('rejects waiters, closes idle connections, and waits for those handed out', async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const held = await pool.acquire();
+    const waiting = rejection(pool.acquire());
+    let ended = false;
+    const ending = pool.end().then(() => {
+      ended = true;
+    });
+    expect(await waiting).toMatchObject({ code: 'ECLOSED' });
+    await expect(pool.acquire()).rejects.toMatchObject({ code: 'ECLOSED' });
+    await expect(pool.query('select 1')).rejects.toMatchObject({ code: 'ECLOSED' });
+    expect(pool.end()).toBe(pool.end());
+    await sleep(10);
+    expect(ended).toBe(false);
+    // In-flight work finishes.
+    await held.query('select 1');
+    await held.release();
+    await ending;
+    expect(pool.stats).toEqual({ total: 0, idle: 0, busy: 0, pending: 0 });
+    expect(sent(made[0]?.server as FakeServer).at(-1)).toBe('LOGOUT');
+  });
+
+  it('closes a connection that opens after it', async () => {
+    let open: () => void = noop;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const made: Made[] = [];
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      min: 1,
+      socket: async () => {
+        await gate;
+        const one = transactional();
+        made.push(one);
+        return one.server.socket();
+      },
+    });
+    const ending = pool.end();
+    open();
+    await ending;
+    expect(pool.stats.total).toBe(0);
+  });
+
+  it('await using ends it', async () => {
+    let stats: unknown;
+    {
+      await using pooled = fakePool().pool;
+      await pooled.query('select 1');
+      stats = pooled;
+    }
+    expect((stats as Pool).stats.total).toBe(0);
+  });
+});
+
+function noop(): void {}

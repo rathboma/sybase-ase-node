@@ -354,6 +354,49 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   decision that needs the server's state (the end of a nested
   `transaction()`, the pool's reset).
 
+## Pool
+
+`src/pool.ts` (M8.2, D46). `createPool(options)` checks the connect
+options once and opens sessions with `openSession()` as requests need
+them, up to `max`; `min` are opened up front and after a close. Idle
+sessions wait in a LIFO list (the most recently used first, so the rest
+age out under `idleTimeoutMs`); callers wait in a FIFO queue, each with
+its `acquireTimeoutMs` timer (`EPOOL_TIMEOUT`) and `signal` (`ECANCEL`).
+A new session is opened only for a waiter nothing else is coming for
+(waiters > sessions opening + being validated), and goes to the longest
+waiting caller, not necessarily the one it was opened for; a failed open
+rejects that caller with the connect error, so a down server fails fast.
+
+`acquire()` hands out a `PooledConnection`: a `Connection` subclass over
+the pool's session, made for that hand-out. Connection methods reach the
+session through `live()`, which a released `PooledConnection` makes throw
+`ECLOSED`, so a stale reference can't run a request on a session that
+someone else now holds; its `state` reads `closed`, `cancel()`, `close()`
+and `destroy()` do nothing. The pool, not the handle, listens to the
+session's close and messages, and passes them to whoever holds it.
+
+`release()` drains the holder's requests, then resets the session
+(`onRelease: 'rollback'`, D46): one request when anything needs undoing,
+`rollback tran` (with the isolation level put back) when a transaction is
+open, `use [<database>]` when the database isn't the one it had after
+setup, none otherwise; a function `onRelease` runs after that with a
+handle valid only meanwhile. A session that fails its reset, or is still
+in a transaction after it, is destroyed instead of reused (the server
+rolls back on disconnect). So are sessions that close by themselves
+(the server dropped them, `EPROTOCOL`, `ECANCEL_TIMEOUT`): the session's
+`onClose` forgets them at once, idle or held. `validate: 'onAcquire'`
+pings an idle session (OPTIONCMD, no SQL) before handing it out, giving
+up after 5 s. `end()` rejects the waiters, aborts the connects under way,
+logs the idle sessions out, and the held ones once they come back;
+it resolves when the last one is closed.
+
+`pool.query()`, `callProcedure()` and `withConnection()` are acquire,
+run, release; `pool.execute()` returns a `PooledExecution` that acquires
+when created, becomes the connection's execution, and gives the
+connection back once that execution is over (read to its end, failed, or
+cancelled and acknowledged). A cancel while it waits for a connection
+aborts the acquire, and nothing is sent.
+
 ## Transport
 
 `src/transport/` opens the byte stream and moves packets over it. The stream
@@ -426,6 +469,12 @@ await conn.ping();     // a round trip that runs no SQL
 await conn.transaction(async (tx) => { await tx.query('...'); }, { isolationLevel: 3 });
 await conn.beginTransaction(); await conn.savepoint('a'); await conn.rollback({ savepoint: 'a' }); await conn.commit();
 await conn.close();   // LOGOUT
+
+// Pool: same request methods, plus acquire/withConnection/transaction
+const pool = createPool({ host, user, password, max: 10 });
+await pool.query('select 1');
+await using held = await pool.acquire();   // released at the end of the scope
+await pool.end();
 ```
 
 Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,

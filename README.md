@@ -13,10 +13,10 @@ bridge and no ODBC/FreeTDS.
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
 > its output parameters and return status too, and `close()` logs out.
 > Any request can be cancelled or timed out, leaving the connection
-> usable. `conn.transaction(fn)` runs a transaction. `tls` connects to a
-> server's SSL port. A `debug` hook and diagnostics_channel tracing show
-> what goes on. The pool and prepared statements come in later
-> milestones. Nothing is published yet. See
+> usable. `conn.transaction(fn)` runs a transaction, and `createPool()`
+> shares connections. `tls` connects to a server's SSL port. A `debug`
+> hook and diagnostics_channel tracing show what goes on. Prepared
+> statements come in a later milestone. Nothing is published yet. See
 > [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
@@ -163,6 +163,35 @@ carries on, `transaction()` rejects with `ETRANSACTION` rather than
 pretend it committed. `session: { chained: true }` turns on chained mode,
 the JDBC "autocommit off": statements open a transaction by themselves,
 and `commit()` or `rollback()` ends it.
+
+## Pool
+
+`createPool()` takes the connect options plus its own, and opens
+connections as requests need them, up to `max`. `pool.query()`,
+`pool.execute()` and `pool.callProcedure()` take a connection for one
+request; `acquire()` or `withConnection()` keeps one for longer (a GUI's
+editor tab, an export), and `pool.transaction()` for a transaction.
+
+```ts
+import { createPool } from 'sybase-ase-node';
+
+const pool = createPool({ host, user, password, database, max: 10, idleTimeoutMs: 30_000 });
+const { rows } = await pool.query('select * from users where id = ?', [42]);
+
+await using conn = await pool.acquire();      // given back at the end of the scope
+for await (const row of conn.execute('select * from big_table').rows()) write(row);
+
+await pool.end();                             // waits for the work in flight, closes everything
+```
+
+A connection given back is reset before it is handed out again: a
+transaction left open is rolled back and a `use` undone (`onRelease`;
+pass a function to reset more). TDS 5.0 has no way to reset a whole
+session, so temp tables and `set` options a request changed stay with the
+connection. Callers wait in order, for at most `acquireTimeoutMs` (30 s,
+then `EPOOL_TIMEOUT`). Idle connections beyond `min` close after
+`idleTimeoutMs`; `maxLifetimeMs` retires old ones; `validate: 'onAcquire'`
+pings an idle connection before handing it out.
 
 ## Values
 

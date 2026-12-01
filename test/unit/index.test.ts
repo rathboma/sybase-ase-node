@@ -6,13 +6,14 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports connect(), the error classes, the query channel name, IsolationLevel, iconvLiteCodecs and sql', () => {
+  it('exports connect(), createPool(), the error classes, the query channel name, IsolationLevel, iconvLiteCodecs and sql', () => {
     expect(Object.keys(entry).sort()).toEqual([
       'AseError',
       'IsolationLevel',
       'QUERY_CHANNEL',
       'ServerError',
       'connect',
+      'createPool',
       'iconvLiteCodecs',
       'isAseError',
       'sql',
@@ -20,6 +21,7 @@ describe('package entry point', () => {
     ]);
     expect(entry.QUERY_CHANNEL).toBe('sybase-ase-node:query');
     expect(entry.connect).toBeTypeOf('function');
+    expect(entry.createPool).toBeTypeOf('function');
     expect(entry.IsolationLevel).toEqual({
       READ_UNCOMMITTED: 0,
       READ_COMMITTED: 1,

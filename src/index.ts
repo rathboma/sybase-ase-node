@@ -25,6 +25,16 @@ export {
   ServerError,
   type ServerMessage,
 } from './errors.ts';
+export {
+  type AcquireOptions,
+  createPool,
+  type Pool,
+  type PooledConnection,
+  type PoolOptions,
+  type PoolStats,
+  type ReleaseMode,
+  type ValidateMode,
+} from './pool.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type {
   BeginTransactionOptions,
