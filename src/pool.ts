@@ -12,7 +12,7 @@ import {
   checkTimeout,
   resolveConfig,
 } from './config.ts';
-import { Connection, type ConnectionState } from './connection.ts';
+import { Connection, type ConnectionState, isolationOf, resultOptionsOf } from './connection.ts';
 import { AseError, type ServerMessage } from './errors.ts';
 import type {
   Execution,
@@ -218,6 +218,8 @@ export class Pool implements AsyncDisposable {
   private opening = 0;
   /** Idle members being pinged before being handed out. */
   private validating = 0;
+  /** New connections being rolled back before their first hand-out (`session.init` began a transaction). */
+  private preparing = 0;
   /** Graceful closes under way, which `end()` waits for. */
   private readonly closing = new Set<Promise<void>>();
   /** Aborts the connects under way once the pool is ended. */
@@ -327,7 +329,12 @@ export class Pool implements AsyncDisposable {
     fn: (tx: Connection) => Promise<T>,
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
-    if (typeof fn !== 'function') return Promise.reject(new TypeError('fn must be a function'));
+    try {
+      if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+      isolationOf(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const acquire = options?.signal === undefined ? undefined : { signal: options.signal };
     const transaction =
       options?.isolationLevel === undefined
@@ -363,8 +370,10 @@ export class Pool implements AsyncDisposable {
     params?: Params,
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
-    if (typeof sql !== 'string' && !isStatement(sql)) {
-      return Promise.reject(new TypeError(SQL_TYPE_ERROR));
+    try {
+      this.checkRequest(sql, options);
+    } catch (error) {
+      return Promise.reject(error);
     }
     return this.withConnection(
       (connection) => connection.query<R>(sql as string, params, options),
@@ -391,10 +400,13 @@ export class Pool implements AsyncDisposable {
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
-    if (typeof procedure !== 'string' || procedure === '') {
-      return Promise.reject(
-        new TypeError('procedure must be the name of a procedure, a non-empty string'),
-      );
+    try {
+      if (typeof procedure !== 'string' || procedure === '') {
+        throw new TypeError('procedure must be the name of a procedure, a non-empty string');
+      }
+      resultOptionsOf(options, this.config.session.types);
+    } catch (error) {
+      return Promise.reject(error);
     }
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
@@ -425,8 +437,10 @@ export class Pool implements AsyncDisposable {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
-    if (typeof sql !== 'string' && !isStatement(sql)) {
-      return ExecutionStream.failed<R>(new TypeError(SQL_TYPE_ERROR));
+    try {
+      this.checkRequest(sql, options);
+    } catch (error) {
+      return ExecutionStream.failed<R>(error);
     }
     return new PooledExecution<R>(
       (signal) => this.acquire({ signal }),
@@ -474,7 +488,7 @@ export class Pool implements AsyncDisposable {
       else this.handOver(member);
     }
     while (
-      this.waiters.length > this.validating + this.opening &&
+      this.waiters.length > this.validating + this.opening + this.preparing &&
       this.members.size + this.opening + this.closing.size < this.config.max
     ) {
       this.create();
@@ -488,8 +502,8 @@ export class Pool implements AsyncDisposable {
       this.offer(member);
       return;
     }
-    const holder: PooledConnection = new PooledConnection(member.session, () =>
-      this.release(member, holder),
+    const holder: PooledConnection = new PooledConnection(member.session, (freeze) =>
+      this.release(member, holder, freeze),
     );
     member.holder = holder;
     member.status = 'busy';
@@ -530,7 +544,7 @@ export class Pool implements AsyncDisposable {
     const failed = (error: unknown): void => {
       this.opening -= 1;
       // The longest waiting caller nothing else is coming for hears why.
-      if (!this.ended && this.waiters.length > this.validating + this.opening) {
+      if (!this.ended && this.waiters.length > this.validating + this.opening + this.preparing) {
         this.waiters[0]?.reject(error);
       }
       this.dispense();
@@ -545,8 +559,15 @@ export class Pool implements AsyncDisposable {
       this.opening -= 1;
       const member = this.adopt(session);
       // `session.init` may have begun one (a table read in chained mode): handed out with none.
-      if (session.inTransaction) void this.reset(member, true);
-      else this.offer(member);
+      if (session.inTransaction) {
+        this.preparing += 1;
+        void this.reset(member, true).finally(() => {
+          this.preparing -= 1;
+          this.dispense();
+        });
+      } else {
+        this.offer(member);
+      }
       this.dispense();
       this.checkEmpty();
     }, failed);
@@ -589,8 +610,15 @@ export class Pool implements AsyncDisposable {
   }
 
   /** What `release()` does: puts the session back as the pool found it, then offers it. */
-  private release(member: Member, holder: PooledConnection): Promise<void> {
+  private async release(
+    member: Member,
+    holder: PooledConnection,
+    freeze: () => void,
+  ): Promise<void> {
     if (member.holder === holder) member.holder = undefined;
+    // The holder's requests are its own: they finish first, and its handle shows their outcome.
+    await member.session.drain();
+    freeze();
     return this.reset(member);
   }
 
@@ -611,7 +639,10 @@ export class Pool implements AsyncDisposable {
       if (onRelease !== 'none') {
         await resetSession(session, member.database);
         if (typeof onRelease === 'function') {
-          const resetter: PooledConnection = new PooledConnection(session, () => Promise.resolve());
+          const resetter: PooledConnection = new PooledConnection(session, (freeze) => {
+            freeze();
+            return Promise.resolve();
+          });
           try {
             await onRelease(resetter);
           } finally {
@@ -725,6 +756,12 @@ export class Pool implements AsyncDisposable {
     }
   }
 
+  /** Throws what a request with these arguments would fail with before it is sent, so no connection is taken for it. */
+  private checkRequest(sql: unknown, options: RequestOptions | undefined): void {
+    if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+    resultOptionsOf(options, this.config.session.types);
+  }
+
   private timeoutError(): AseError {
     const { acquireTimeoutMs, max } = this.config;
     const { busy, pending } = this.stats;
@@ -744,13 +781,14 @@ export class Pool implements AsyncDisposable {
  * `await using` releases it.
  */
 export class PooledConnection extends Connection {
-  private readonly giveBack: () => Promise<void>;
+  private readonly giveBack: (freeze: () => void) => Promise<void>;
   private released: Promise<void> | undefined;
   /** What the session said as it was given back: the next holder's isn't this one's to see. */
   private left: { readonly inTransaction: boolean; readonly database: string } | undefined;
 
   /** Pools make these. */
-  constructor(session: Session, giveBack: () => Promise<void>) {
+  /** `giveBack` calls `freeze` once the holder's requests are over: from then on the handle shows the session as it was. */
+  constructor(session: Session, giveBack: (freeze: () => void) => Promise<void>) {
     super(session, false);
     this.giveBack = giveBack;
   }
@@ -779,8 +817,9 @@ export class PooledConnection extends Connection {
    */
   release(): Promise<void> {
     if (this.released === undefined) {
-      this.left = { inTransaction: super.inTransaction, database: super.database };
-      this.released = this.giveBack();
+      this.released = this.giveBack(() => {
+        this.left ??= { inTransaction: super.inTransaction, database: super.database };
+      });
     }
     return this.released;
   }

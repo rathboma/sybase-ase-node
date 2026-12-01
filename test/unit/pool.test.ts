@@ -519,6 +519,44 @@ describe('what the review found (M8)', () => {
     await pool.end();
   });
 
+  it('opens no extra connection while a new one is rolled back before its first hand-out', async () => {
+    const { pool, made } = fakePool({ session: { init: 'begin tran' } });
+    const held = [];
+    for (let i = 1; i <= 3; i++) {
+      held.push(await pool.acquire());
+      expect(made).toHaveLength(i);
+    }
+    await Promise.all(held.map((c) => c.release()));
+    await pool.end();
+  });
+
+  it("checks a request's options before taking a connection for it", async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    await expect(pool.query('select 1', [], { rowMode: 'map' as never })).rejects.toBeInstanceOf(
+      RangeError,
+    );
+    await expect(
+      pool.transaction(async () => 1, { isolationLevel: 9 as never }),
+    ).rejects.toBeInstanceOf(RangeError);
+    await expect(
+      pool.callProcedure('p', [], { types: { bigint: 'x' as never } }),
+    ).rejects.toBeInstanceOf(RangeError);
+    expect(made).toHaveLength(0);
+    await pool.end();
+  });
+
+  it('a released handle shows the outcome of the requests it left running', async () => {
+    const { pool } = fakePool();
+    const conn = await pool.acquire();
+    const begun = conn.query('begin tran');
+    const released = conn.release();
+    await begun;
+    await released;
+    // The begin ran before the reset rolled it back: the handle saw it.
+    expect(conn.inTransaction).toBe(true);
+    await pool.end();
+  });
+
   it('a connection being closed still counts against max', async () => {
     const { pool, made } = fakePool({ max: 1, maxLifetimeMs: 20, idleTimeoutMs: 0 });
     const a = await pool.acquire();

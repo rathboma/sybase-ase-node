@@ -204,7 +204,7 @@ describeIntegration('transactions', () => {
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AseError);
     expect((error as AseError).code).toBe('ETRANSACTION');
-    expect((error as AseError).message).toContain('nothing of it was committed');
+    expect((error as AseError).message).toContain('transaction() committed nothing');
     expect(await ids(conn)).toEqual([]);
   });
 
@@ -276,8 +276,10 @@ describeIntegration('transactions', () => {
     const conn = await connection();
     await conn.transaction(
       async (tx) => {
-        await tx.beginTransaction();
-        await tx.commit();
+        // On the connection itself: the transaction's refuses them (transaction() ends it).
+        await expect(tx.commit()).rejects.toMatchObject({ code: 'ETRANSACTION' });
+        await conn.beginTransaction();
+        await conn.commit();
         expect(await scalar(tx, 'select @@isolation')).toBe(3);
       },
       { isolationLevel: 3 },

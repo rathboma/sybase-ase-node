@@ -31,12 +31,14 @@ export function transactional(
   state: TransactionalState = newState(),
   options: {
     readonly extra?: (statement: string) => Buffer[] | undefined;
+    /** A batch to leave unanswered, as a `waitfor` (or a dead link) would. */
+    readonly silent?: (sql: string) => boolean;
     /** How the server answers the rest: attentions, probes, pings. */
     readonly login?: ScriptedLogin;
   } = {},
 ): { server: FakeServer; state: TransactionalState } {
   const server = scripted((sql) => {
-    if (sql === 'hang') return null;
+    if (sql === 'hang' || options.silent?.(sql) === true) return null;
     return runBatch(state, sql, options.extra);
   }, options.login);
   return { server, state };

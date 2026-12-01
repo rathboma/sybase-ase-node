@@ -8,7 +8,8 @@ import type { Connection } from '../../src/connection.ts';
 import { AseError, ServerError } from '../../src/errors.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import { IsolationLevel } from '../../src/session/transaction.ts';
-import { open, rejection, sent } from '../helpers/connections.ts';
+import { open, openWith, rejection, sent } from '../helpers/connections.ts';
+import type { FakeServer } from '../helpers/fake-server.ts';
 import { transactional } from '../helpers/fake-transactions.ts';
 import { doneBytes, eedBytes } from '../helpers/tokens.ts';
 
@@ -183,7 +184,7 @@ describe('transaction(fn)', () => {
     expect((refused as Error).message).toContain('no longer open');
     expect(error).toBeInstanceOf(AseError);
     expect(error).toMatchObject({ code: 'ETRANSACTION' });
-    expect(error.message).toContain('nothing of it was committed');
+    expect(error.message).toContain('transaction() committed nothing');
     // The insert never went; the commit is sent all the same, harmless with nothing open.
     expect(sent(server)).toEqual(['begin tran', 'deadlock', 'commit tran']);
     await conn.close();
@@ -347,9 +348,10 @@ describe('transaction(fn)', () => {
   it('keeps the outer isolation level through a begin/commit pair inside it', async () => {
     const { conn, state } = await setup();
     await conn.transaction(
-      async (tx) => {
-        await tx.beginTransaction();
-        await tx.commit();
+      async () => {
+        // On the connection itself: the transaction's refuses them.
+        await conn.beginTransaction();
+        await conn.commit();
         expect(state.isolation).toBe(3);
       },
       { isolationLevel: 3 },
@@ -390,6 +392,106 @@ describe('transaction(fn)', () => {
     expect(state.trancount).toBe(0);
     expect(sent(server)).toContain('rollback tran sybase_ase_node_sp_1');
     await conn.close();
+  });
+
+  it("refuses to end the transaction through fn's connection: transaction() ends it", async () => {
+    const { conn, server } = await setup();
+    await conn.transaction(async (tx) => {
+      await expect(tx.commit()).rejects.toMatchObject({ code: 'ETRANSACTION' });
+      await expect(tx.rollback()).rejects.toMatchObject({ code: 'ETRANSACTION' });
+      await expect(tx.beginTransaction()).rejects.toMatchObject({ code: 'ETRANSACTION' });
+      // A savepoint is fine.
+      await tx.savepoint('a');
+      await tx.rollback({ savepoint: 'a' });
+    });
+    expect(sent(server)).toEqual([
+      'begin tran',
+      'save tran [a]',
+      'rollback tran [a]',
+      'commit tran',
+    ]);
+    await conn.close();
+  });
+
+  it('refuses requests through the outer connection while a nested transaction() runs', async () => {
+    const { conn, server } = await setup();
+    await conn.transaction(async (tx) => {
+      const [inner, outer] = await Promise.allSettled([
+        tx.transaction(async (nested) => {
+          await nested.query('insert t values (2)');
+          throw new Error('inner');
+        }),
+        tx.query('insert t values (1)'),
+      ]);
+      expect(inner.status).toBe('rejected');
+      expect(outer).toMatchObject({ status: 'rejected', reason: { code: 'ETRANSACTION' } });
+      await tx.query('insert t values (3)');
+    });
+    expect(sent(server)).toEqual([
+      'begin tran',
+      'save tran sybase_ase_node_sp_1',
+      'insert t values (2)',
+      'rollback tran sybase_ase_node_sp_1',
+      'insert t values (3)',
+      'commit tran',
+    ]);
+    await conn.close();
+  });
+
+  it('rolls back, and rejects, when fn returns while a nested transaction() still runs', async () => {
+    const { conn, server, state } = await setup();
+    let inner: Promise<unknown> = Promise.resolve();
+    const error = await rejection(
+      conn.transaction(async (tx) => {
+        inner = tx
+          .transaction(async (nested) => {
+            await nested.query('insert t values (1)');
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            await nested.query('insert t values (2)');
+          })
+          .catch((e: unknown) => e);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }),
+    );
+    expect(error).toMatchObject({ code: 'ETRANSACTION' });
+    expect(error.message).toContain('nested in it was still running');
+    expect(await inner).toMatchObject({ code: 'ETRANSACTION' });
+    expect(state.trancount).toBe(0);
+    expect(sent(server)).not.toContain('commit tran');
+    expect(sent(server)).not.toContain('insert t values (2)');
+    await conn.close();
+  });
+
+  it('says the outcome is unknown when the connection is lost under the commit', async () => {
+    let server: FakeServer | undefined;
+    const made = transactional(undefined, {
+      silent: (sql) => {
+        if (sql !== 'commit tran') return false;
+        setTimeout(() => server?.send([], true), 5);
+        return true;
+      },
+    });
+    server = made.server;
+    const conn = await open(made.server);
+    const error = await rejection(conn.transaction((tx) => tx.query('insert t values (1)')));
+    expect(error).toMatchObject({ code: 'ETRANSACTION' });
+    expect(error.message).toContain('whether it committed is unknown');
+    expect((error as AseError).cause).toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('says the outcome is unknown when the commit times out and the cancel ends the transaction', async () => {
+    const made = transactional(undefined, { silent: (sql) => sql === 'commit tran' });
+    const conn = await openWith(made.server, { requestTimeoutMs: 30 });
+    const error = await rejection(conn.transaction((tx) => tx.query('insert t values (1)')));
+    expect(error).toMatchObject({ code: 'ETRANSACTION' });
+    expect((error as AseError).cause).toMatchObject({ code: 'ETIMEOUT' });
+    // A timeout on the begin is a plain timeout, the transaction not left open.
+    const slow = transactional(undefined, { silent: (sql) => sql === 'begin tran' });
+    const other = await openWith(slow.server, { requestTimeoutMs: 30 });
+    expect(await rejection(other.transaction(async () => 1))).toMatchObject({ code: 'ETIMEOUT' });
+    expect(other.inTransaction).toBe(false);
+    await conn.close();
+    await other.close();
   });
 
   it('closes the connection when the rollback fails, and rethrows what fn threw', async () => {

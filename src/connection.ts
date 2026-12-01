@@ -53,7 +53,7 @@ import { type BoundParameter, bindParameters, type Params } from './sql/placehol
 import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
 import { isTypedParam } from './types/param-types.ts';
-import { resolveTypeMapping } from './types/type-options.ts';
+import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
 
 export interface ConnectionEvents {
   /**
@@ -119,6 +119,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   protected live(): Session {
     return this.session;
+  }
+
+  /**
+   * The session, for a request made through this connection's own
+   * methods: {@link live}, and for a transaction's connection, refused
+   * while a `transaction()` nested in it runs.
+   */
+  protected forRequest(): Session {
+    return this.live();
   }
 
   /** The `transaction()` this connection was given for, if it was. */
@@ -280,7 +289,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: SqlRequest;
     let session: Session;
     try {
-      session = this.live();
+      session = this.forRequest();
       [text, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
@@ -339,7 +348,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: SqlRequest;
     let session: Session;
     try {
-      session = this.live();
+      session = this.forRequest();
       [, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
@@ -380,12 +389,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
 
   /** What `options` says about the results, checked, the connection's `types` filled in. */
   private resultOptions(options: RequestOptions | undefined): ResultOptions {
-    const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
-    const types = resolveTypeMapping(options?.types, this.session.config.types);
-    const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
-    const highWaterMark =
-      options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
-    return { rowMode, types, errors, highWaterMark, ...this.wait(options) };
+    return { ...resultOptionsOf(options, this.session.config.types), check: this.turnCheck() };
   }
 
   /**
@@ -459,7 +463,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: ProcedureRequest;
     let session: Session;
     try {
-      session = this.live();
+      session = this.forRequest();
       if (typeof procedure !== 'string' || procedure === '') {
         throw new TypeError('procedure must be the name of a procedure, a non-empty string');
       }
@@ -543,7 +547,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   ping(options?: PingOptions): Promise<void> {
     try {
-      return this.live().ping(this.wait(options));
+      return this.forRequest().ping(this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -570,7 +574,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   beginTransaction(options?: BeginTransactionOptions): Promise<void> {
     try {
-      const session = this.live();
+      const session = this.forRequest();
       const isolationLevel = isolationOf(options);
       return beginTransaction(session, isolationLevel, this.wait(options));
     } catch (error) {
@@ -588,7 +592,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   commit(options?: PingOptions): Promise<void> {
     try {
-      return commitTransaction(this.live(), this.wait(options));
+      return commitTransaction(this.forRequest(), this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -605,7 +609,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   rollback(options?: RollbackOptions): Promise<void> {
     try {
-      const session = this.live();
+      const session = this.forRequest();
       const savepoint =
         options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
       return rollbackTransaction(session, savepoint, this.wait(options));
@@ -624,7 +628,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   savepoint(name: string, options?: PingOptions): Promise<void> {
     try {
-      return saveTransaction(this.live(), checkSavepoint(name), this.wait(options));
+      return saveTransaction(this.forRequest(), checkSavepoint(name), this.wait(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -650,13 +654,19 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * their turn comes (the server rolled it back: a deadlock, an error that
    * aborts the batch, a cancel during DML), and once `fn` has settled; so
    * nothing meant for the transaction runs outside it, committed by
-   * itself. What runs on the connection itself meanwhile runs in the
-   * transaction too (a pool's `transaction()` gives `fn` a connection of
-   * its own). `options.isolationLevel` is as for {@link beginTransaction}.
+   * itself. Its `commit()`, `beginTransaction()` and `rollback()` of the
+   * whole transaction are refused too: return from `fn` to commit, throw
+   * to roll back (savepoints are fine). It emits no events. What runs on
+   * the connection itself meanwhile runs in the transaction too (a pool's
+   * `transaction()` gives `fn` a connection of its own).
+   * `options.isolationLevel` is as for {@link beginTransaction}.
    *
    * `tx.transaction()` nests, with a savepoint: if its function rejects,
    * only its work is rolled back; otherwise it is left for the outer one
-   * to commit. A nested one can't have an isolation level of its own, and
+   * to commit. While it runs, `tx` refuses requests (they would come
+   * after the savepoint, and go with it): await it, and the outer
+   * `transaction()` rolls back and rejects if `fn` returns before it is
+   * over. A nested one can't have an isolation level of its own, and
    * runs one at a time (`ETRANSACTION`). So does a `transaction()` on the
    * connection itself: it rejects with `ETRANSACTION` while another runs
    * on it, and when a transaction is already open as its turn comes (begun
@@ -664,15 +674,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * statement): commit or roll that back first.
    *
    * Rejects with `ETRANSACTION` when the transaction didn't last until
-   * `fn` resolved (the server rolled it back, or `fn` ended it): nothing
-   * of it was committed; or when `fn` began a transaction of its own
-   * (`begin tran`) and left it open, which the commit then ends instead,
-   * so everything is rolled back. If the rollback fails, the connection is
-   * closed (the server rolls back what was open when a session ends) and
-   * the promise rejects with `fn`'s error all the same. A failed begin or
-   * commit rejects as {@link query} does (a failed commit is rolled back).
-   * The transaction's own statements have no timeout: a commit cut short
-   * would leave its outcome unknown.
+   * `fn` resolved (the server rolled it back, and nothing of it was
+   * committed; or SQL `fn` ran ended it); when `fn` began a transaction
+   * of its own (`begin tran`) and left it open, which the commit then ends
+   * instead, so everything is rolled back; and when the commit was cut
+   * short (a timeout, a lost connection) with the transaction gone, so
+   * whether it committed is unknown. If the rollback fails, the
+   * connection is closed (the server rolls back what was open when a
+   * session ends) and the promise rejects with `fn`'s error all the same.
+   * A failed begin or commit rejects as {@link query} does (a failed
+   * commit is rolled back). The transaction's statements take the
+   * connection's `requestTimeoutMs`.
    */
   transaction<T>(fn: (tx: Connection) => Promise<T>, options?: TransactionOptions): Promise<T> {
     try {
@@ -749,17 +761,57 @@ class TransactionConnection extends Connection {
   }
 
   override get state(): ConnectionState {
-    try {
-      this.live();
-    } catch {
-      return 'closed';
+    return this.usable() ? super.state : 'closed';
+  }
+
+  /** As {@link Connection.inTransaction}; `false` once its transaction is over. */
+  override get inTransaction(): boolean {
+    return this.usable() && super.inTransaction;
+  }
+
+  /**
+   * Refused (`ETRANSACTION`): `transaction()` begins and ends the
+   * transaction; nest with this connection's `transaction()`.
+   */
+  override beginTransaction(): Promise<void> {
+    return Promise.reject(ownedByTransaction('beginTransaction()', 'nest with tx.transaction()'));
+  }
+
+  /** Refused (`ETRANSACTION`): return from the function to commit. */
+  override commit(): Promise<void> {
+    return Promise.reject(ownedByTransaction('commit()', 'return from the function to commit'));
+  }
+
+  /**
+   * To a savepoint, as on any connection. The whole transaction is
+   * refused (`ETRANSACTION`): throw from the function to roll back.
+   */
+  override rollback(options?: RollbackOptions): Promise<void> {
+    if (options?.savepoint === undefined) {
+      return Promise.reject(
+        ownedByTransaction('rollback() of the whole transaction', 'throw from the function'),
+      );
     }
-    return super.state;
+    return super.rollback(options);
   }
 
   protected override live(): Session {
     this.scope.checkActive();
     return this.outer();
+  }
+
+  protected override forRequest(): Session {
+    this.scope.checkRequest();
+    return this.outer();
+  }
+
+  private usable(): boolean {
+    try {
+      this.live();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   protected override transactionScope(): TransactionScope {
@@ -772,8 +824,32 @@ class TransactionConnection extends Connection {
   }
 }
 
+/**
+ * What `options` says about a request's results, checked (throws what
+ * the request would fail with), `defaults` filling in its `types`.
+ */
+export function resultOptionsOf(
+  options: RequestOptions | undefined,
+  defaults: TypeMapping,
+): ResultOptions {
+  const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
+  const types = resolveTypeMapping(options?.types, defaults);
+  const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
+  const highWaterMark =
+    options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
+  return { rowMode, types, errors, highWaterMark, ...waitOptions(options) };
+}
+
+/** What a transaction's connection rejects `what` with: `transaction()` ends the transaction. */
+function ownedByTransaction(what: string, instead: string): AseError {
+  return new AseError(
+    'ETRANSACTION',
+    `${what} can't be used on the connection transaction() gives its function, as transaction() ends the transaction: ${instead}`,
+  );
+}
+
 /** `options.isolationLevel`, checked. */
-function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
+export function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
   if (options !== undefined && (typeof options !== 'object' || options === null)) {
     throw new TypeError('options must be an object');
   }
