@@ -134,10 +134,10 @@ procedure and line, once the whole response is in.
 
 ## Transactions
 
-`transaction(fn)` begins a transaction, runs `fn`, and commits when it
-resolves or rolls back when it throws (and rethrows). Inside a transaction
-already open it nests with a savepoint, so a failure undoes only its own
-part.
+`transaction(fn)` begins a transaction, runs `fn` with a connection for
+it, and commits when `fn` resolves or rolls back when it throws (and
+rethrows). `tx.transaction()` nests with a savepoint, so a failure
+undoes only its own part.
 
 ```ts
 import { IsolationLevel } from 'sybase-ase-node';
@@ -150,6 +150,15 @@ const orderId = await conn.transaction(async (tx) => {
 }, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
 ```
 
+Make the transaction's requests through `tx`. When the server rolls a
+transaction back by itself (a deadlock, an error that aborts the batch),
+ASE runs what follows outside any transaction, each statement committing
+on its own. `tx` refuses those requests with `ETRANSACTION` instead, and
+`transaction()` rejects rather than pretend it committed. It also refuses
+to start while another `transaction()` runs on the connection, or while a
+transaction is already open (in chained mode, after a statement that
+opened one): it won't commit work it didn't begin.
+
 `beginTransaction()`, `commit()`, `rollback()` and `savepoint(name)` /
 `rollback({ savepoint })` do the same by hand, as ASE's `begin tran`,
 `commit tran`, `rollback tran` and `save tran`, nesting as ASE nests. A
@@ -157,12 +166,10 @@ transaction's own isolation level lasts until it ends; then the session's
 (`session.isolationLevel`, default 1) is back. `conn.inTransaction` says
 whether one is open, as the server reports after every statement: still
 `true` after an error that aborts only its statement (a duplicate key),
-`false` once the server has rolled the transaction back (a deadlock, an
-error that aborts the batch). When that happens inside `fn` and `fn`
-carries on, `transaction()` rejects with `ETRANSACTION` rather than
-pretend it committed. `session: { chained: true }` turns on chained mode,
-the JDBC "autocommit off": statements open a transaction by themselves,
-and `commit()` or `rollback()` ends it.
+`false` once the server has rolled the transaction back.
+`session: { chained: true }` turns on chained mode, the JDBC "autocommit
+off": statements open a transaction by themselves (on ASE 15.7 any
+`select` does), and `commit()` or `rollback()` ends it.
 
 ## Pool
 
@@ -186,9 +193,11 @@ await pool.end();                             // waits for the work in flight, c
 
 A connection given back is reset before it is handed out again: a
 transaction left open is rolled back and a `use` undone (`onRelease`;
-pass a function to reset more). TDS 5.0 has no way to reset a whole
-session, so temp tables and `set` options a request changed stay with the
-connection. Callers wait in order, for at most `acquireTimeoutMs` (30 s,
+pass a function to reset more), and the handle given out stops working,
+so a stale reference can't reach the next holder. TDS 5.0 has no way to
+reset a whole session, so temp tables and `set` options a request changed
+stay with the connection. In chained mode, work not committed before the
+connection goes back is rolled back. Callers wait in order, for at most `acquireTimeoutMs` (30 s,
 then `EPOOL_TIMEOUT`). Idle connections beyond `min` close after
 `idleTimeoutMs`; `maxLifetimeMs` retires old ones; `validate: 'onAcquire'`
 pings an idle connection before handing it out.

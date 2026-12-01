@@ -1179,10 +1179,14 @@ without cursors.
 * What the driver does (D45): stays in unchained mode unless `session.chained`; sends `set
   transaction isolation level <session.isolationLevel>` (default 1) in the setup batch;
   `beginTransaction()` is `begin tran`, or `set transaction isolation level N` + `begin tran` in
-  one request; `commit()` / `rollback()` are `commit tran` / `rollback tran`, plus `set
-  transaction isolation level <session's>` in the same request when the transaction set its own;
-  `transaction(fn)` decides when its first request's turn comes: `begin tran` when no transaction
-  is open, `save tran sybase_ase_node_sp_<n>` (rolled back to on error) when one is; "transaction
+  one request; `commit()` is `commit tran`, plus `if @@trancount = 0 set transaction isolation
+  level <session's>` when the transaction set its own (so an inner commit of nested ones leaves
+  the outer's level; the `if` begins no transaction, in chained mode on 15.7 either, LIVE);
+  `rollback()` is `rollback tran`, plus the plain `set` in that case. `transaction(fn)` sends
+  `begin tran` when its turn comes and no transaction is open (one open is `ETRANSACTION`: it
+  won't commit work it didn't begin), nests through its own connection with `save tran
+  sybase_ase_node_sp_<n>`, and refuses that connection's requests once the server no longer has
+  the transaction open (after a server rollback ASE would run them in autocommit). "Transaction
   open" comes from the `DONE_INXACT` of each response's last DONE. The pool's reset sends
   `rollback tran` when INXACT was last seen, and `use [<db>]` when the database changed (D46).
 
