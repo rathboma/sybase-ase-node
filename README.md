@@ -13,9 +13,11 @@ bridge and no ODBC/FreeTDS.
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
 > its output parameters and return status too, and `close()` logs out.
 > Any request can be cancelled or timed out, leaving the connection
-> usable. `tls` connects to a server's SSL port. A `debug` hook and
-> diagnostics_channel tracing show what goes on. Transactions and the pool
-> come in later milestones. Nothing is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> usable. `conn.transaction(fn)` runs a transaction. `tls` connects to a
+> server's SSL port. A `debug` hook and diagnostics_channel tracing show
+> what goes on. The pool and prepared statements come in later
+> milestones. Nothing is published yet. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -129,6 +131,38 @@ procedure's precision and scale (ASE 16.0 misreads a named one of another
 size). Leave a named parameter out, or `undefined`, for its default. An
 error inside the procedure rejects with a `ServerError` naming the
 procedure and line, once the whole response is in.
+
+## Transactions
+
+`transaction(fn)` begins a transaction, runs `fn`, and commits when it
+resolves or rolls back when it throws (and rethrows). Inside a transaction
+already open it nests with a savepoint, so a failure undoes only its own
+part.
+
+```ts
+import { IsolationLevel } from 'sybase-ase-node';
+
+const orderId = await conn.transaction(async (tx) => {
+  await tx.query('insert orders (customer) values (?)', [42]);
+  const { rows } = await tx.query('select @@identity as id');
+  await tx.query('insert order_lines (order_id, sku) values (?, ?)', [rows[0].id, 'A-1']);
+  return rows[0].id;
+}, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
+```
+
+`beginTransaction()`, `commit()`, `rollback()` and `savepoint(name)` /
+`rollback({ savepoint })` do the same by hand, as ASE's `begin tran`,
+`commit tran`, `rollback tran` and `save tran`, nesting as ASE nests. A
+transaction's own isolation level lasts until it ends; then the session's
+(`session.isolationLevel`, default 1) is back. `conn.inTransaction` says
+whether one is open, as the server reports after every statement: still
+`true` after an error that aborts only its statement (a duplicate key),
+`false` once the server has rolled the transaction back (a deadlock, an
+error that aborts the batch). When that happens inside `fn` and `fn`
+carries on, `transaction()` rejects with `ETRANSACTION` rather than
+pretend it committed. `session: { chained: true }` turns on chained mode,
+the JDBC "autocommit off": statements open a transaction by themselves,
+and `commit()` or `rollback()` ends it.
 
 ## Values
 

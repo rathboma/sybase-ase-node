@@ -98,6 +98,14 @@ const server = scripted((sql) => (sql.startsWith('waitfor') ? null : [doneBytes(
   attention: () => [[doneBytes('le', DoneStatus.ATTN)], [doneBytes('le')]],
 });
 sent(server); // ['waitfor ...', 'ATTN', 'SYNC 1', 'SYNC 2']: what the client sent, in words
+
+// A scripted server that keeps the transaction state as ASE does
+// (test/helpers/fake-transactions.ts): @@trancount, savepoints, the
+// isolation level and database, INXACT on the DONEs; `fail` aborts a
+// statement, `deadlock` rolls the transaction back, `hang` never answers.
+// The pool's unit tests give each connection one through the socket hook.
+const { server, state } = transactional();
+await conn.transaction((tx) => tx.query('fail'));   // state.trancount === 0
 ```
 
 `drainAll` adapts any parser with `push(chunk)` / `next()`; for another

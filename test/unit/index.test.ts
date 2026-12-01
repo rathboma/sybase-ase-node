@@ -6,9 +6,10 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports connect(), the error classes, the query channel name, iconvLiteCodecs and sql', () => {
+  it('exports connect(), the error classes, the query channel name, IsolationLevel, iconvLiteCodecs and sql', () => {
     expect(Object.keys(entry).sort()).toEqual([
       'AseError',
+      'IsolationLevel',
       'QUERY_CHANNEL',
       'ServerError',
       'connect',
@@ -19,6 +20,12 @@ describe('package entry point', () => {
     ]);
     expect(entry.QUERY_CHANNEL).toBe('sybase-ase-node:query');
     expect(entry.connect).toBeTypeOf('function');
+    expect(entry.IsolationLevel).toEqual({
+      READ_UNCOMMITTED: 0,
+      READ_COMMITTED: 1,
+      REPEATABLE_READ: 2,
+      SERIALIZABLE: 3,
+    });
   });
 
   it('sql is the template tag and holds the SQL types and Output', () => {

@@ -334,8 +334,25 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   it arrives, bytes left over when a response ends at once, and fewer than
   a packet's when the next request would be sent (it isn't), since read
   as the start of its answer they would leave it waiting for good.
-- Tracks `ENVCHANGE` (current database), and transaction state from `DONE`'s
-  `DONE_INXACT` / `@@trancount`.
+- Tracks `ENVCHANGE` (current database), and whether a transaction is
+  open from the `DONE_INXACT` of each response's last `DONE` (03 §5.5;
+  TranState is diagnostic only).
+- **Transactions** (`src/session/transaction.ts`, M8.1, D45): ASE's own
+  statements as language requests, through the same request path as
+  `query()` (so they queue, take `signal`/`timeoutMs` and fail with
+  `ServerError`): `begin tran`, `commit tran`, `rollback tran [sp]`,
+  `save tran [sp]`. The SQL of `transaction(fn)`'s first request is made
+  when its turn comes (`Session.executeAtTurn()`), from `inTransaction`
+  then: `begin tran`, or `save tran sybase_ase_node_sp_<n>` when a
+  transaction is already open, so nesting is decided by the server's
+  state, not by what the caller last saw. A transaction's own isolation
+  level is set in the same request as its `begin tran`, and the session's
+  (`session.isolationLevel`, sent in the setup batch) is put back in the
+  same request as its `commit tran` or `rollback tran`, as ASE keeps a
+  level set inside a transaction for the session (LIVE). `Session.drain()`
+  waits for the requests queued so far without sending anything, for a
+  decision that needs the server's state (the end of a nested
+  `transaction()`, the pool's reset).
 
 ## Transport
 
@@ -405,13 +422,15 @@ ac.abort();   // sends ATTN; q rejects with code 'ECANCEL' once the server has s
 await conn.cancel();   // the same for whatever is in flight
 await conn.ping();     // a round trip that runs no SQL
 
-await conn.transaction(async (c) => { await c.query('...'); });
+// Transactions: commit on success, roll back on throw; nested = savepoint
+await conn.transaction(async (tx) => { await tx.query('...'); }, { isolationLevel: 3 });
+await conn.beginTransaction(); await conn.savepoint('a'); await conn.rollback({ savepoint: 'a' }); await conn.commit();
 await conn.close();   // LOGOUT
 ```
 
 Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
 `ETIMEOUT`, `ECANCEL`, `ECANCEL_TIMEOUT`, `ESOCKET`, `ECLOSED`,
-`EPROTOCOL`, `ECHARSET`, `EPARAM`, `ESERVER`, `EPOOL_TIMEOUT`...). Server errors (severity > 10) are a
+`EPROTOCOL`, `ECHARSET`, `EPARAM`, `ESERVER`, `ETRANSACTION`, `EPOOL_TIMEOUT`). Server errors (severity > 10) are a
 `ServerError` subclass carrying `number`, `severity`, `state`, `procedure`,
 `line`, `server`, all `messages` and the partial results. `query()` rejects
 only after the response is drained to its final DONE, so the connection is

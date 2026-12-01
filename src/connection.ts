@@ -15,13 +15,16 @@ import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
+  BeginTransactionOptions,
   Execution,
   PingOptions,
   ProcedureOptions,
   ProcedureResult,
   QueryResult,
   RequestOptions,
+  RollbackOptions,
   Row,
+  TransactionOptions,
 } from './result.ts';
 import { ExecutionStream } from './session/execution.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
@@ -33,6 +36,16 @@ import {
   type Session,
   type SqlRequest,
 } from './session/session.ts';
+import {
+  beginTransaction,
+  checkIsolationLevel,
+  checkSavepoint,
+  commitTransaction,
+  type IsolationLevel,
+  rollbackTransaction,
+  runTransaction,
+  saveTransaction,
+} from './session/transaction.ts';
 import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
@@ -81,12 +94,26 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 export class Connection extends EventEmitter<ConnectionEvents> {
   private readonly session: Session;
 
-  /** Use {@link connect}. */
-  constructor(session: Session) {
+  /**
+   * Use {@link connect}. `listen`: hear the session's close and messages
+   * (a pool hears them itself, and passes them on to who holds the
+   * connection).
+   */
+  constructor(session: Session, listen = true) {
     super();
     this.session = session;
-    session.onClose = (error) => this.emit('close', error);
-    session.onMessage = (message) => this.emit('message', message);
+    if (listen) {
+      session.onClose = (error) => this.emit('close', error);
+      session.onMessage = (message) => this.emit('message', message);
+    }
+  }
+
+  /**
+   * The session, for a request. Throws `ECLOSED` once this connection
+   * can't take requests any more: a pooled one that has been released.
+   */
+  protected live(): Session {
+    return this.session;
   }
 
   get state(): ConnectionState {
@@ -109,10 +136,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
-   * A transaction was open when the last request ended: a `begin tran`
-   * without its `commit`, or in chained mode a statement that reads or
-   * changes a table (a `set`, a `print` or a select of variables begins
-   * none).
+   * A transaction was open when the last request ended (the server says
+   * so at the end of each statement): a `begin tran` without its
+   * `commit`, or in chained mode a statement that reads or changes a
+   * table (on ASE 16.0 a `set`, a `print` or a select of variables begins
+   * none; on 15.7 any `select` does). Still `true` after an error that
+   * aborted only its statement (a duplicate key: the transaction goes
+   * on); `false` once the server has rolled the transaction back (a
+   * deadlock, an error that aborts the batch, sometimes a cancel).
    */
   get inTransaction(): boolean {
     return this.session.inTransaction;
@@ -227,12 +258,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   ): Promise<QueryResult<R>> {
     let text: string;
     let request: SqlRequest;
+    let session: Session;
     try {
+      session = this.live();
       [text, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(text, undefined, () => this.session.execute<R>(request).collect());
+    return this.traced(text, undefined, () => session.execute<R>(request).collect());
   }
 
   /**
@@ -284,12 +317,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
     let request: SqlRequest;
+    let session: Session;
     try {
+      session = this.live();
       [, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
     }
-    return this.session.execute<R>(request);
+    return session.execute<R>(request);
   }
 
   /**
@@ -402,7 +437,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
     let request: ProcedureRequest;
+    let session: Session;
     try {
+      session = this.live();
       if (typeof procedure !== 'string' || procedure === '') {
         throw new TypeError('procedure must be the name of a procedure, a non-empty string');
       }
@@ -419,9 +456,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(`exec ${procedure}`, procedure, () =>
-      this.session.callProcedure<R>(request),
-    );
+    return this.traced(`exec ${procedure}`, procedure, () => session.callProcedure<R>(request));
   }
 
   /**
@@ -462,7 +497,13 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * within `cancelTimeoutMs`, the connection is closed (`ECANCEL_TIMEOUT`).
    */
   cancel(): Promise<void> {
-    return this.session.cancel();
+    let session: Session;
+    try {
+      session = this.live();
+    } catch {
+      return Promise.resolve();
+    }
+    return session.cancel();
   }
 
   /**
@@ -482,7 +523,136 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   ping(options?: PingOptions): Promise<void> {
     try {
-      return this.session.ping(waitOptions(options));
+      return this.live().ping(waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Begins a transaction (`begin tran`), once the requests before it have
+   * finished: the statements after it are undone by {@link rollback} or
+   * kept by {@link commit}, and other sessions don't see what they
+   * change until then. With `options.isolationLevel` (0 to 3), the
+   * transaction runs at that level (`set transaction isolation level`
+   * first, in the same request), and `commit()` or `rollback()` puts the
+   * session's back (`session.isolationLevel`, default 1).
+   *
+   * As in ASE, a transaction begun while one is open nests in it:
+   * `@@trancount` goes up, a `commit()` only brings it down again until
+   * the outermost one commits, and a `rollback()` undoes everything. For
+   * work that should be undone alone, use a savepoint ({@link savepoint}),
+   * or {@link transaction}, which nests with one.
+   *
+   * Rejects as {@link query} does: `options.signal` and
+   * `options.timeoutMs` bound it, and so does the connection's
+   * `requestTimeoutMs`.
+   */
+  beginTransaction(options?: BeginTransactionOptions): Promise<void> {
+    try {
+      const session = this.live();
+      const isolationLevel = isolationOf(options);
+      return beginTransaction(session, isolationLevel, waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Commits the open transaction (`commit tran`), once the requests
+   * before it have finished, and puts the session's isolation level back
+   * if the transaction had one of its own. In a nested transaction it
+   * commits nothing yet: it ends the innermost one. With no transaction
+   * open it does nothing (ASE doesn't complain). Rejects as
+   * {@link beginTransaction} does.
+   */
+  commit(options?: PingOptions): Promise<void> {
+    try {
+      return commitTransaction(this.live(), waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Rolls the open transaction back (`rollback tran`), once the requests
+   * before it have finished: all of it, nested ones included, and puts
+   * the session's isolation level back as {@link commit} does. With no
+   * transaction open it does nothing. With `options.savepoint`, rolls
+   * back only to that savepoint ({@link savepoint}), and the transaction
+   * stays open; a savepoint the transaction doesn't have is a
+   * `ServerError` (6401). Rejects as {@link beginTransaction} does.
+   */
+  rollback(options?: RollbackOptions): Promise<void> {
+    try {
+      const session = this.live();
+      const savepoint =
+        options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
+      return rollbackTransaction(session, savepoint, waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Marks a savepoint in the open transaction (`save tran <name>`), once
+   * the requests before it have finished: `rollback({ savepoint: name })`
+   * undoes what came after it, and leaves the transaction open. A second
+   * savepoint of the same name replaces the first. With no transaction
+   * open it is a `ServerError` (628). Rejects as
+   * {@link beginTransaction} does.
+   */
+  savepoint(name: string, options?: PingOptions): Promise<void> {
+    try {
+      return saveTransaction(this.live(), checkSavepoint(name), waitOptions(options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Runs `fn` in a transaction: begins one, calls `fn` with this
+   * connection, and commits once the promise it returns resolves, or
+   * rolls back if it rejects, rejecting with what it rejected with.
+   * Resolves with what `fn` resolved with.
+   *
+   * ```ts
+   * const id = await conn.transaction(async (tx) => {
+   *   await tx.query('insert orders (customer) values (?)', [42]);
+   *   const { rows } = await tx.query('select @@identity as id');
+   *   return rows[0].id;
+   * });
+   * ```
+   *
+   * `options.isolationLevel` is as for {@link beginTransaction}. Make
+   * every request of the transaction inside `fn`, through the connection
+   * it gets, and await them: what else runs on the connection meanwhile
+   * runs in the transaction too (a pool's `transaction()` gives `fn` a
+   * connection of its own).
+   *
+   * When a transaction is already open as it begins (an outer
+   * `transaction()`, a {@link beginTransaction}, or in chained mode one a
+   * statement began), it nests with a savepoint: if `fn` rejects, only
+   * its work is rolled back, and otherwise it is left for the open
+   * transaction to commit. Such a nested one can't have an isolation
+   * level of its own (`ETRANSACTION`).
+   *
+   * Rejects with `ETRANSACTION` when the transaction didn't last as long
+   * as `fn`: the server rolled it back while `fn` ran (a deadlock, an
+   * error that aborts the batch, a cancel during DML) and `fn` resolved
+   * all the same, or `fn` committed or rolled it back itself, so this
+   * commits nothing; or `fn` began a transaction of its own (`begin
+   * tran`) and left it open, which the commit then ends instead, so
+   * everything is rolled back. If the rollback fails, the connection is
+   * closed (the server rolls back what was open when a session ends) and
+   * the promise rejects with `fn`'s error all the same. A failed begin or
+   * commit rejects as {@link query} does (a failed commit is rolled back).
+   */
+  transaction<T>(fn: (connection: this) => Promise<T>, options?: TransactionOptions): Promise<T> {
+    try {
+      const session = this.live();
+      if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+      return runTransaction(session, this, fn, isolationOf(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -494,11 +664,23 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * answer it within 2 s, the connection is destroyed instead.
    */
   close(): Promise<void> {
-    return this.session.close();
+    let session: Session;
+    try {
+      session = this.live();
+    } catch {
+      return Promise.resolve();
+    }
+    return session.close();
   }
 
   /** Closes the connection now. Requests in flight reject with `ECLOSED`. */
   destroy(reason?: Error): void {
+    let session: Session;
+    try {
+      session = this.live();
+    } catch {
+      return;
+    }
     let error: AseError | undefined;
     if (reason !== undefined) {
       error = isAseError(reason)
@@ -507,13 +689,22 @@ export class Connection extends EventEmitter<ConnectionEvents> {
             cause: reason,
           });
     }
-    this.session.destroy(error);
+    session.destroy(error);
   }
 
   /** `close()`, for `await using`. */
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
   }
+}
+
+/** `options.isolationLevel`, checked. */
+function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('options must be an object');
+  }
+  const level = options?.isolationLevel;
+  return level === undefined ? undefined : checkIsolationLevel('isolationLevel', level);
 }
 
 /** `options.signal` and `options.timeoutMs`, checked. */

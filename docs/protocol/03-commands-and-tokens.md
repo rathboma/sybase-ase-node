@@ -1153,10 +1153,38 @@ without cursors.
   `begin transaction` then queues an OPTIONCMD isolation that only goes out with the next request
   (`go-ase/transaction.go:77-90`), and its isolation constants start at 1
   (`go-dblib/isolationlevels.go:17-18`) — read committed would be sent as 2.
-* Recommendation: stay in unchained mode; implement `beginTransaction(isolation)` as one language
-  request `set transaction isolation level N begin tran`, `commit tran` / `rollback tran`; track
-  "transaction open" from `DONE_INXACT` of the last DONE of each response; on pool release send
-  `if @@trancount > 0 rollback tran` when INXACT was last seen.
+* LIVE (M8.1, 16.0 SP03 and 15.7 ESD#1, both modes unless said):
+  * `commit tran` and `rollback tran` with no transaction open do nothing: no message, no error,
+    `DONE(FINAL)`. So a driver can always send them; no `if @@trancount > 0` guard is needed (and
+    on 15.7 in chained mode a `select @@trancount` would itself begin a transaction).
+  * `set transaction isolation level N` is accepted inside a transaction, and the level **stays
+    with the session** after it commits or rolls back (`@@isolation` 3 after `begin tran`, `set
+    … 3`, `rollback`). A driver that gives one transaction its own level must set the session's
+    back.
+  * `use <db>` is accepted inside a transaction, and the database stays changed after a rollback.
+  * `save tran x` with no transaction: EED 628 (class 16). `rollback tran <name>` for a savepoint
+    the transaction doesn't have: EED 6401 (class 16), the transaction stays open. Savepoint names
+    can be bracket-quoted (`save tran [my sp]`), and double-quoted with `quoted_identifier` on.
+  * Nested `begin tran`: `@@trancount` 2; `commit tran` brings it to 1 (nothing committed yet);
+    `rollback tran` undoes everything (0). The same in chained mode: an explicit `begin tran` on
+    top of the implicit transaction makes 2.
+  * A duplicate key inside `begin tran`: `EED 2601` … `EED 3621` `DONE(ERROR|INXACT|COUNT)`
+    TranState 4; the transaction and the rows inserted before stay. `select convert(int, 'abc')` inside
+    `begin tran`: `DONE(ERROR)` TranState 3, no INXACT, `@@trancount` 0, the earlier insert gone
+    (an error that aborts the batch rolls the transaction back).
+  * Chained mode on 15.7: `select @@trancount, @@tranchained` right after `set chained on` returns
+    `1, 1`: on 15.7 any `select`, even of variables, begins a transaction (16.0: `0, 1`). `set
+    chained off` is then refused (226) until the transaction ends. `rollback tran` followed by `use
+    <db>` begins none on either server.
+* What the driver does (D45): stays in unchained mode unless `session.chained`; sends `set
+  transaction isolation level <session.isolationLevel>` (default 1) in the setup batch;
+  `beginTransaction()` is `begin tran`, or `set transaction isolation level N` + `begin tran` in
+  one request; `commit()` / `rollback()` are `commit tran` / `rollback tran`, plus `set
+  transaction isolation level <session's>` in the same request when the transaction set its own;
+  `transaction(fn)` decides when its first request's turn comes: `begin tran` when no transaction
+  is open, `save tran sybase_ase_node_sp_<n>` (rolled back to on error) when one is; "transaction
+  open" comes from the `DONE_INXACT` of each response's last DONE. The pool's reset sends
+  `rollback tran` when INXACT was last seen, and `use [<db>]` when the database changed (D46).
 
 ### 11.5 Text size and other session defaults
 
@@ -1181,7 +1209,7 @@ Recommended default init batch (one LANGUAGE request, configurable): `set textsi
 double-quoted strings are parsed — make it an option), optional `set transaction isolation
 level`, then `use <db>` (quote the name or pass it as a parameter like jConnect). The driver
 sends `set textsize 2147483647`, `set quoted_identifier on`, `set chained off`,
-`set ansinull off` and `use [<db>]` (PLAN D22).
+`set ansinull off`, `set transaction isolation level 1` and `use [<db>]` (PLAN D22, D45).
 
 Quoting the database name (LIVE, ASE 16.0 SP03 and 15.7 ESD#1): `use [name]` works whatever
 `quoted_identifier` is set to, and `]]` inside brackets stands for `]` (`use [we]]ird]` reached
