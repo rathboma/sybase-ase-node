@@ -4,6 +4,7 @@
 // shape them.
 
 import type { ServerMessage } from './errors.ts';
+import type { IsolationLevel } from './session/transaction.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
 import type { TypeOptions } from './types/type-options.ts';
 
@@ -75,6 +76,29 @@ export interface RequestOptions {
 
 /** Options for `ping()`: how to bound it, as for any request. */
 export type PingOptions = Pick<RequestOptions, 'signal' | 'timeoutMs'>;
+
+/** Options for `transaction()`. */
+export interface TransactionOptions {
+  /**
+   * The transaction's isolation level, 0 to 3 (`IsolationLevel`): sent as
+   * `set transaction isolation level` before `begin tran`, and the
+   * session's level (`session.isolationLevel`) put back when it ends.
+   * Default: the session's. Not for a nested transaction.
+   */
+  readonly isolationLevel?: IsolationLevel | undefined;
+}
+
+/** Options for `beginTransaction()`: its isolation level, and how to bound the request. */
+export interface BeginTransactionOptions extends TransactionOptions, PingOptions {}
+
+/** Options for `rollback()`. */
+export interface RollbackOptions extends PingOptions {
+  /**
+   * Roll back to this savepoint (`savepoint()`), not the whole
+   * transaction, which stays open.
+   */
+  readonly savepoint?: string | undefined;
+}
 
 /** Options for one procedure call. */
 export interface ProcedureOptions extends RequestOptions {

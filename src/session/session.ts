@@ -57,6 +57,7 @@ import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
 import { isDone, responseError, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
+import type { IsolationLevel } from './transaction.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
 export interface SessionConfig {
@@ -79,6 +80,8 @@ export interface SessionConfig {
   readonly quotedIdentifier: boolean;
   readonly chained: boolean;
   readonly ansiNull: boolean;
+  /** `set transaction isolation level`, in the setup batch; what the transaction helpers go back to. */
+  readonly isolationLevel: IsolationLevel;
   readonly init: string | undefined;
   readonly rowMode: RowMode;
   /** What values decode to, unless a request says otherwise. */
@@ -137,10 +140,16 @@ export interface ResultOptions {
   readonly signal?: AbortSignal | undefined;
   /** Time allowed from the send to the end of the response; 0 for none. Default: the config's. */
   readonly timeoutMs?: number | undefined;
+  /**
+   * Called when the request's turn comes, before anything is sent: what
+   * it throws fails the request, unsent (a request of a transaction the
+   * server has rolled back, D45).
+   */
+  readonly check?: (() => void) | undefined;
 }
 
 /** How to bound a request that returns nothing. */
-export type WaitOptions = Pick<ResultOptions, 'signal' | 'timeoutMs'>;
+export type WaitOptions = Pick<ResultOptions, 'signal' | 'timeoutMs' | 'check'>;
 
 /** A SQL request: its text and parameters, and how to read its results. */
 export interface SqlRequest extends ResultOptions {
@@ -542,16 +551,18 @@ export class Session {
 
   /**
    * The setup batch (03 §11.5-11.6, D22): `set textsize`, the session
-   * options, and `use` for the configured database; then the caller's
+   * options and isolation level, and `use` for the configured database; then the caller's
    * `init` SQL, as a request of its own. Leaves the session ready.
    */
   async setup(): Promise<void> {
-    const { textSize, quotedIdentifier, chained, ansiNull, database, init } = this.config;
+    const { textSize, quotedIdentifier, chained, ansiNull, isolationLevel, database, init } =
+      this.config;
     const statements = [
       `set textsize ${textSize}`,
       `set quoted_identifier ${onOff(quotedIdentifier)}`,
       `set chained ${onOff(chained)}`,
       `set ansinull ${onOff(ansiNull)}`,
+      `set transaction isolation level ${isolationLevel}`,
     ];
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
     await this.runSql(statements.join('\n'));
@@ -600,6 +611,27 @@ export class Session {
    */
   execute<R>(request: SqlRequest): ExecutionStream<R> {
     return this.stream<R>(() => this.encodeRequest(request), request.sql, request);
+  }
+
+  /**
+   * {@link execute} for SQL that depends on the session's state when the
+   * request's turn comes (the transaction helpers' `begin tran` or `save
+   * tran`): `build` makes it then, once the responses before it have been
+   * read, so `inTransaction` is the server's. What `build` throws fails the
+   * request before anything is sent. Not for SQL that may mention
+   * `char_convert`, or parameters.
+   */
+  executeAtTurn<R>(build: () => string, options: ResultOptions = {}): ExecutionStream<R> {
+    return this.stream<R>(() => this.encodeRequest({ sql: build() }), undefined, options);
+  }
+
+  /**
+   * Resolves once the requests made before it are over, whatever became of
+   * them: the session's state (`inTransaction`, `database`) is then what
+   * the server last said. Sends nothing; never rejects.
+   */
+  drain(): Promise<void> {
+    return this.serialize(() => Promise.resolve());
   }
 
   /**
@@ -681,7 +713,15 @@ export class Session {
       highWaterMark = DEFAULT_HIGH_WATER_MARK,
       signal,
       timeoutMs = this.config.requestTimeoutMs,
+      check,
     } = options;
+    const encodeChecked =
+      check === undefined
+        ? encode
+        : () => {
+            check();
+            return encode();
+          };
     const turn: Turn = {
       started: false,
       cancelled: undefined,
@@ -715,7 +755,7 @@ export class Session {
       turn.started = true;
       this.current = turn;
       try {
-        await this.perform(encode, sql, async (payload) => {
+        await this.perform(encodeChecked, sql, async (payload) => {
           // Cancelled since its turn began, by the debug hook on hearing of it: not sent after all.
           if (turn.cancelled !== undefined) throw turn.cancelled;
           const onToken = (token: Token): void => execution.push(token);

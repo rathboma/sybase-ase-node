@@ -13,9 +13,11 @@ bridge and no ODBC/FreeTDS.
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
 > its output parameters and return status too, and `close()` logs out.
 > Any request can be cancelled or timed out, leaving the connection
-> usable. `tls` connects to a server's SSL port. A `debug` hook and
-> diagnostics_channel tracing show what goes on. Transactions and the pool
-> come in later milestones. Nothing is published yet. See [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+> usable. `conn.transaction(fn)` runs a transaction, and `createPool()`
+> shares connections. `tls` connects to a server's SSL port. A `debug`
+> hook and diagnostics_channel tracing show what goes on. Prepared
+> statements come in a later milestone. Nothing is published yet. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
 
@@ -129,6 +131,77 @@ procedure's precision and scale (ASE 16.0 misreads a named one of another
 size). Leave a named parameter out, or `undefined`, for its default. An
 error inside the procedure rejects with a `ServerError` naming the
 procedure and line, once the whole response is in.
+
+## Transactions
+
+`transaction(fn)` begins a transaction, runs `fn` with a connection for
+it, and commits when `fn` resolves or rolls back when it throws (and
+rethrows). `tx.transaction()` nests with a savepoint, so a failure
+undoes only its own part.
+
+```ts
+import { IsolationLevel } from 'sybase-ase-node';
+
+const orderId = await conn.transaction(async (tx) => {
+  await tx.query('insert orders (customer) values (?)', [42]);
+  const { rows } = await tx.query('select @@identity as id');
+  await tx.query('insert order_lines (order_id, sku) values (?, ?)', [rows[0].id, 'A-1']);
+  return rows[0].id;
+}, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
+```
+
+Make the transaction's requests through `tx`, and await them; return to
+commit and throw to roll back (`tx.commit()` is refused). When the server
+rolls a transaction back by itself (a deadlock, an error that aborts the
+batch), ASE runs what follows outside any transaction, each statement
+committing on its own. `tx` refuses those requests with `ETRANSACTION`
+instead, and `transaction()` rejects rather than pretend it committed. It also refuses
+to start while another `transaction()` runs on the connection, or while a
+transaction is already open (in chained mode, after a statement that
+opened one): it won't commit work it didn't begin.
+
+`beginTransaction()`, `commit()`, `rollback()` and `savepoint(name)` /
+`rollback({ savepoint })` do the same by hand, as ASE's `begin tran`,
+`commit tran`, `rollback tran` and `save tran`, nesting as ASE nests. A
+transaction's own isolation level lasts until it ends; then the session's
+(`session.isolationLevel`, default 1) is back. `conn.inTransaction` says
+whether one is open, as the server reports after every statement: still
+`true` after an error that aborts only its statement (a duplicate key),
+`false` once the server has rolled the transaction back.
+`session: { chained: true }` turns on chained mode, the JDBC "autocommit
+off": statements open a transaction by themselves (on ASE 15.7 any
+`select` does), and `commit()` or `rollback()` ends it.
+
+## Pool
+
+`createPool()` takes the connect options plus its own, and opens
+connections as requests need them, up to `max`. `pool.query()`,
+`pool.execute()` and `pool.callProcedure()` take a connection for one
+request; `acquire()` or `withConnection()` keeps one for longer (a GUI's
+editor tab, an export), and `pool.transaction()` for a transaction.
+
+```ts
+import { createPool } from 'sybase-ase-node';
+
+const pool = createPool({ host, user, password, database, max: 10, idleTimeoutMs: 30_000 });
+const { rows } = await pool.query('select * from users where id = ?', [42]);
+
+await using conn = await pool.acquire();      // given back at the end of the scope
+for await (const row of conn.execute('select * from big_table').rows()) write(row);
+
+await pool.end();                             // waits for the work in flight, closes everything
+```
+
+A connection given back is reset before it is handed out again: a
+transaction left open is rolled back and a `use` undone (`onRelease`;
+pass a function to reset more), and the handle given out stops working,
+so a stale reference can't reach the next holder. TDS 5.0 has no way to
+reset a whole session, so temp tables and `set` options a request changed
+stay with the connection. In chained mode, work not committed before the
+connection goes back is rolled back. Callers wait in order, for at most `acquireTimeoutMs` (30 s,
+then `EPOOL_TIMEOUT`). Idle connections beyond `min` close after
+`idleTimeoutMs`; `maxLifetimeMs` retires old ones; `validate: 'onAcquire'`
+pings an idle connection before handing it out.
 
 ## Values
 

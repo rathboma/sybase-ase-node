@@ -334,8 +334,91 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   it arrives, bytes left over when a response ends at once, and fewer than
   a packet's when the next request would be sent (it isn't), since read
   as the start of its answer they would leave it waiting for good.
-- Tracks `ENVCHANGE` (current database), and transaction state from `DONE`'s
-  `DONE_INXACT` / `@@trancount`.
+- Tracks `ENVCHANGE` (current database), and whether a transaction is
+  open from the `DONE_INXACT` of each response's last `DONE` (03 §5.5;
+  TranState is diagnostic only).
+- **Transactions** (`src/session/transaction.ts`, M8.1, D45): ASE's own
+  statements as language requests, through the same request path as
+  `query()` (so they queue, take `signal`/`timeoutMs` and fail with
+  `ServerError`): `begin tran`, `commit tran`, `rollback tran [sp]`,
+  `save tran [sp]`. `transaction(fn)` gives `fn` a `TransactionConnection`
+  (`src/connection.ts`): the same session, reached through `live()`, which
+  throws once `fn` has settled or the outer connection can't be used (a
+  released pooled one), and with a turn check on every request
+  (`ResultOptions.check`, run when the request's turn comes, before
+  encoding): a transaction the server no longer has open refuses the
+  request, `ETRANSACTION`, unsent. Its `transaction()` nests with `save
+  tran sybase_ase_node_sp_<n>`, one at a time. A top-level one refuses to
+  start while another runs on the connection, or (decided at its turn,
+  `Session.executeAtTurn()`) while a transaction is open. Every statement
+  `transaction()` sends goes through `live()` again, so one still running
+  when its pooled connection is released sends nothing more. The
+  connection's own request methods go through `forRequest()`, which on a
+  transaction's connection also refuses requests while a nested
+  `transaction()` runs (they would land after its savepoint) and refuses
+  `commit()`, `beginTransaction()` and a whole `rollback()`: the nested
+  call's own statements use `live()`. A commit cut short with the
+  transaction gone is `ETRANSACTION`, outcome unknown. A transaction's own isolation level is set
+  in the same request as its `begin tran`, and the session's
+  (`session.isolationLevel`, sent in the setup batch) is put back with the
+  `commit tran` (`if @@trancount = 0 set transaction isolation level N`,
+  so an inner commit leaves the outer's level) or `rollback tran` that
+  ends it, as ASE keeps a level set inside a transaction for the session
+  (LIVE). `Session.drain()` waits for the requests queued so far without
+  sending anything, for a decision that needs the server's state (the end
+  of a nested `transaction()`, the pool's reset). Objects that make
+  requests (M9's prepared statements too) hold the `Connection` and reach
+  the session through `live()`, so a released pooled handle stops them.
+## Pool
+
+`src/pool.ts` (M8.2, D46). `createPool(options)` checks the connect
+options once and opens sessions with `openSession()` as requests need
+them, up to `max`; `min` are opened up front and after a close. Idle
+sessions wait in a LIFO list (the most recently used first, so the rest
+age out under `idleTimeoutMs`); callers wait in a FIFO queue, each with
+its `acquireTimeoutMs` timer (`EPOOL_TIMEOUT`) and `signal` (`ECANCEL`).
+A new session is opened only for a waiter nothing else is coming for
+(waiters > sessions opening + being validated), and goes to the longest
+waiting caller, not necessarily the one it was opened for; a failed open
+rejects that caller with the connect error, so a down server fails fast.
+
+`acquire()` hands out a `PooledConnection`: a `Connection` subclass over
+the pool's session, made for that hand-out. Connection methods reach the
+session through `live()`, which a released `PooledConnection` makes throw
+`ECLOSED`, so a stale reference can't run a request on a session that
+someone else now holds; its `state` reads `closed`, `cancel()`, `close()`
+and `destroy()` do nothing. The pool, not the handle, listens to the
+session's close and messages, and passes them to whoever holds it.
+
+`release()` drains the holder's requests, then resets the session
+(`onRelease: 'rollback'`, D46): one request when anything needs undoing,
+`rollback tran` (with the isolation level put back) when a transaction is
+open, `use [<database>]` when the database isn't the one it had after
+setup, none otherwise; a function `onRelease` runs after that with a
+handle valid only meanwhile. A session that fails its reset, or is still
+in a transaction after it, is destroyed instead of reused (the server
+rolls back on disconnect). So are sessions that close by themselves
+(the server dropped them, `EPROTOCOL`, `ECANCEL_TIMEOUT`): the session's
+`onClose` forgets them at once, idle or held, and one that closed before
+the pool could hear of it is a failed open. A new session that
+`session.init` left in a transaction is rolled back before its first
+hand-out. `validate: 'onAcquire'` pings an idle session (OPTIONCMD, no
+SQL) before handing it out, giving up after 5 s. Sessions being logged
+out (idle too long, too old, the pool ending) count against `max` until
+they have closed, so the server never sees more. `end()` rejects the
+waiters, aborts the connects under way, logs the idle sessions out, and
+the held ones once they come back; it resolves when the last one is
+closed. A released `PooledConnection` reports `inTransaction` and
+`database` as they were at release.
+
+`pool.query()`, `callProcedure()` and `withConnection()` are acquire,
+run, release; `pool.execute()` returns a `PooledExecution` that acquires
+when created, becomes the connection's execution, and gives the
+connection back once the session is done with the request
+(`ExecutionStream.settled`: the response read into the execution, or
+the request failed or was cancelled and acknowledged), whether or not the
+reader has caught up. A cancel while it waits for a connection aborts the
+acquire, and nothing is sent.
 
 ## Transport
 
@@ -405,13 +488,21 @@ ac.abort();   // sends ATTN; q rejects with code 'ECANCEL' once the server has s
 await conn.cancel();   // the same for whatever is in flight
 await conn.ping();     // a round trip that runs no SQL
 
-await conn.transaction(async (c) => { await c.query('...'); });
+// Transactions: commit on success, roll back on throw; tx.transaction() nests with a savepoint
+await conn.transaction(async (tx) => { await tx.query('...'); }, { isolationLevel: 3 });
+await conn.beginTransaction(); await conn.savepoint('a'); await conn.rollback({ savepoint: 'a' }); await conn.commit();
 await conn.close();   // LOGOUT
+
+// Pool: same request methods, plus acquire/withConnection/transaction
+const pool = createPool({ host, user, password, max: 10 });
+await pool.query('select 1');
+await using held = await pool.acquire();   // released at the end of the scope
+await pool.end();
 ```
 
 Errors: one `AseError` class with a `code` (`ECONNECT`, `ETLS`, `ELOGIN`,
 `ETIMEOUT`, `ECANCEL`, `ECANCEL_TIMEOUT`, `ESOCKET`, `ECLOSED`,
-`EPROTOCOL`, `ECHARSET`, `EPARAM`, `ESERVER`, `EPOOL_TIMEOUT`...). Server errors (severity > 10) are a
+`EPROTOCOL`, `ECHARSET`, `EPARAM`, `ESERVER`, `ETRANSACTION`, `EPOOL_TIMEOUT`). Server errors (severity > 10) are a
 `ServerError` subclass carrying `number`, `severity`, `state`, `procedure`,
 `line`, `server`, all `messages` and the partial results. `query()` rejects
 only after the response is drained to its final DONE, so the connection is

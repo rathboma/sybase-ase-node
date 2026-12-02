@@ -176,6 +176,7 @@ describe.each<Chunking>(['packets', 'bytes'])('a login replayed from a capture, 
         'set quoted_identifier on',
         'set chained off',
         'set ansinull off',
+        'set transaction isolation level 1',
         'use [ase_node_test]',
       ].join('\n'),
     );
@@ -696,6 +697,7 @@ describe('setup', () => {
         quotedIdentifier: false,
         chained: true,
         ansiNull: true,
+        isolationLevel: 3,
         database: 'odd]name',
         init: 'set rowcount 10',
       }),
@@ -706,6 +708,7 @@ describe('setup', () => {
         'set quoted_identifier off',
         'set chained on',
         'set ansinull on',
+        'set transaction isolation level 3',
         'use [odd]]name]',
       ].join('\n'),
     );

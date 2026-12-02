@@ -24,6 +24,11 @@ import type { QueryResult } from './result.ts';
  *   values don't match, there are too many, or a value can't be sent as
  *   the requested type.
  * - `ESERVER`: the server reported an error (see {@link ServerError}).
+ * - `ETRANSACTION`: `transaction()` couldn't end the transaction as its
+ *   function left it: the server had rolled it back (a deadlock, a
+ *   batch-aborting error), or the function ended it or began one it left
+ *   open; or a transaction couldn't be rolled back, so its connection was
+ *   closed.
  * - `EPOOL_TIMEOUT`: no pooled connection became free in time.
  */
 export type AseErrorCode =
@@ -39,6 +44,7 @@ export type AseErrorCode =
   | 'ECHARSET'
   | 'EPARAM'
   | 'ESERVER'
+  | 'ETRANSACTION'
   | 'EPOOL_TIMEOUT';
 
 /** One message from the server: an error, a warning or an informational `print`. */

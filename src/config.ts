@@ -9,6 +9,7 @@ import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { ErrorMode, RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
+import { checkIsolationLevel, type IsolationLevel } from './session/transaction.ts';
 import type { SocketFactory } from './transport/socket.ts';
 import { secureContextFor } from './transport/tls.ts';
 import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
@@ -17,10 +18,26 @@ import { resolveTypeMapping, type TypeOptions } from './types/type-options.ts';
 export interface SessionOptions {
   /** `set quoted_identifier`: double quotes delimit identifiers, not strings. Default `true`, as jConnect and jTDS. */
   readonly quotedIdentifier?: boolean | undefined;
-  /** `set chained`: chained (implicit) transaction mode. Default `false`, ASE's own default. */
+  /**
+   * `set chained`: chained mode, where the first statement that reads or
+   * changes a table begins a transaction (on ASE 15.7 any `select` does),
+   * which lasts until `commit()` or `rollback()`: what JDBC calls
+   * autocommit off, and what jConnect and jTDS turn on for it. Default
+   * `false`, ASE's own default: every statement commits by itself unless
+   * a transaction is begun.
+   */
   readonly chained?: boolean | undefined;
   /** `set ansinull`: SQL-standard NULL comparisons and warnings. Default `false`, ASE's own default. */
   readonly ansiNull?: boolean | undefined;
+  /**
+   * `set transaction isolation level`: 0 read uncommitted, 1 read
+   * committed, 2 repeatable read, 3 serializable. Default 1, ASE's own
+   * default. A transaction begun with an `isolationLevel` of its own puts
+   * this one back when it ends (`commit()`, `rollback()`), as ASE keeps a
+   * level set inside a transaction for the session: change the session's
+   * level here rather than with SQL, which the driver doesn't follow.
+   */
+  readonly isolationLevel?: IsolationLevel | undefined;
   /**
    * SQL to run after the setup batch and `use`, as a request of its own. An
    * error in it fails the connect; what it returns is dropped.
@@ -280,6 +297,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     quotedIdentifier: session.quotedIdentifier ?? true,
     chained: session.chained ?? false,
     ansiNull: session.ansiNull ?? false,
+    isolationLevel: checkIsolationLevel('session.isolationLevel', session.isolationLevel ?? 1),
     init: session.init?.trim() ? session.init : undefined,
     rowMode,
     types,
@@ -383,7 +401,8 @@ function keepAliveDelay(
   return initialDelayMs;
 }
 
-function checkInteger(name: string, value: number, min: number, max: number): void {
+/** Throws a `RangeError` unless `value` is an integer from `min` to `max`. */
+export function checkInteger(name: string, value: number, min: number, max: number): void {
   if (!(Number.isInteger(value) && value >= min && value <= max)) {
     throw new RangeError(`${name} must be an integer from ${min} to ${max}, not ${value}`);
   }

@@ -25,8 +25,19 @@ export {
   ServerError,
   type ServerMessage,
 } from './errors.ts';
+export {
+  type AcquireOptions,
+  createPool,
+  type Pool,
+  type PooledConnection,
+  type PoolOptions,
+  type PoolStats,
+  type ReleaseMode,
+  type ValidateMode,
+} from './pool.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type {
+  BeginTransactionOptions,
   ColumnsEvent,
   DoneEvent,
   ErrorMode,
@@ -39,13 +50,16 @@ export type {
   ResultEvent,
   ResultSet,
   ReturnStatusEvent,
+  RollbackOptions,
   Row,
   RowEvent,
   RowMode,
   ServerMessageEvent,
+  TransactionOptions,
 } from './result.ts';
 export type { ProcedureParams } from './session/procedure.ts';
 export type { PasswordEncryption, ServerInfo, SessionState } from './session/session.ts';
+export { IsolationLevel } from './session/transaction.ts';
 export type { Params } from './sql/placeholders.ts';
 export { type SqlTag, type Statement, sql } from './sql/statement.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
