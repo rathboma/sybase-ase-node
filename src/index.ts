@@ -1,3 +1,11 @@
+/**
+ * A pure TypeScript driver for SAP (Sybase) Adaptive Server Enterprise,
+ * speaking TDS 5.0 directly. Open a connection with {@link connect}, or
+ * share connections with {@link createPool}. Errors are {@link AseError}s.
+ *
+ * @module sybase-ase-node
+ */
+
 export { type IconvLite, iconvLiteCodecs } from './charset/iconv-lite.ts';
 export type { CharsetCodec, CodecHook } from './charset/index.ts';
 export type { ConnectOptions, SessionOptions, TlsOptions } from './config.ts';

@@ -10,6 +10,7 @@
       "src/**",
       "test/**",
       "bench/**",
+      "examples/**",
       "!test/fixtures",
       "!bench/fixtures",
       "*.ts",

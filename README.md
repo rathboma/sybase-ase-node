@@ -4,20 +4,33 @@
 
 A pure TypeScript driver for **SAP (Sybase) Adaptive Server Enterprise**. It
 speaks the TDS 5.0 wire protocol directly, with no native addons, no Java
-bridge and no ODBC/FreeTDS.
+bridge and no ODBC/FreeTDS, and has no runtime dependencies.
 
-> **Status: pre-alpha.** `connect()` logs in (the password RSA-encrypted
-> by default) and sets the session up, `conn.query(sql, params)` runs a
-> batch with its parameters and returns its result sets, row counts and
-> messages, `conn.execute(sql, params)` streams them with backpressure,
-> `conn.callProcedure(name, params)` calls a stored procedure and returns
-> its output parameters and return status too, and `close()` logs out.
-> Any request can be cancelled or timed out, leaving the connection
-> usable. `conn.transaction(fn)` runs a transaction, and `createPool()`
-> shares connections. `tls` connects to a server's SSL port. A `debug`
-> hook and diagnostics_channel tracing show what goes on. Prepared
-> statements come in a later milestone. Nothing is published yet. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
+- Queries with `?` and `:name` parameters, all result sets, row counts and
+  messages, and exact values by default (`bigint`, decimal strings, dates
+  as the server holds them)
+- Streaming with backpressure, cancel and timeouts that leave the
+  connection usable
+- Stored procedures with output parameters and return status
+- Transactions with savepoints, and a connection pool
+- RSA-encrypted passwords, TLS, any ASE character set
+- ESM and CommonJS, with types
+
+> **Status: pre-1.0, not yet on npm.** Everything below works and is tested
+> against live servers; prepared statements and batched execution are still
+> to come ([M9](https://github.com/rathboma/sybase-ase-node/issues/41)). The
+> API may still change before 1.0. See the
+> [plan](https://github.com/rathboma/sybase-ase-node/blob/main/docs/PLAN.md).
+
+**Contents:** [Install](#install) · [Quick start](#quick-start) ·
+[Connecting](#connecting) · [Queries](#queries) ·
+[Parameters](#parameters) · [Streaming](#streaming) ·
+[Cancel and timeouts](#cancel-and-timeouts) ·
+[Stored procedures](#stored-procedures) · [Transactions](#transactions) ·
+[Pool](#pool) · [Values](#values) · [Errors](#errors) ·
+[ASE gotchas](#ase-gotchas) · [Character sets](#character-sets) ·
+[TLS](#tls) · [Debugging](#debugging) · [Examples](#examples) ·
+[API reference](#api-reference) · [Development](#development)
 
 ## Why
 
@@ -26,6 +39,141 @@ FreeTDS bindings, or ODBC. Those are awkward to install (especially in
 Electron apps like [Beekeeper Studio](https://www.beekeeperstudio.io)) and
 hard to debug. A protocol-level TypeScript driver installs anywhere Node
 runs.
+
+## Install
+
+```sh
+npm install sybase-ase-node
+```
+
+Until the first release is on npm, build it from a clone (`npm ci && npm
+run build`) and install the folder.
+
+**Node** 22.12 or later. The package is ESM and CommonJS
+(`require('sybase-ase-node')` works), with TypeScript types for both.
+
+**Servers.** Every change is tested against:
+
+| Server | Server charset | Notes |
+|---|---|---|
+| ASE 16.0 SP03 PL02 | iso_1 | 2 KB pages; Node 22 and 24 |
+| ASE 15.7 ESD#1 | utf8 | also its SSL port, TLS 1.0 |
+
+Earlier 16.0 service packs and other 15.x releases should work but aren't
+tested yet; a compatibility run over more versions comes before 1.0
+([#46](https://github.com/rathboma/sybase-ase-node/issues/46)). ASE 15.0.2
+or later is needed for an encrypted password; an older server gets it in
+clear unless you set `passwordEncryption: 'require'`. Microsoft SQL Server
+speaks TDS 7, which this driver doesn't: use
+[tedious](https://www.npmjs.com/package/tedious) for it.
+
+## Quick start
+
+```ts
+import { connect } from 'sybase-ase-node';
+
+const conn = await connect({
+  host: 'db.example.com',
+  port: 5000,
+  user: 'app',
+  password: process.env.ASE_PASSWORD,
+  database: 'sales',
+});
+
+const { rows } = await conn.query(
+  'select id, name, total from orders where customer = ? and placed > ?',
+  [42, '2026-01-01'],
+);
+console.log(rows); // [{ id: 1, name: 'Widgets', total: '199.90' }, ...]
+
+await conn.close();
+```
+
+The same from CommonJS: `const { connect } = require('sybase-ase-node')`.
+[`examples/`](https://github.com/rathboma/sybase-ase-node/tree/main/examples)
+has runnable scripts for each feature below.
+
+## Connecting
+
+`connect(options)` connects, logs in (the password RSA-encrypted), runs the
+session setup and resolves with a `Connection`. The options that matter
+most:
+
+| Option | Default | |
+|---|---|---|
+| `host`, `port` | port `5000` | where the server listens |
+| `user`, `password` | | the login |
+| `database` | the login's default | `use`d after login |
+| `appName` | `sybase-ase-node` | shown in `sysprocesses.program_name` |
+| `passwordEncryption` | `'auto'` | `'require'` refuses to send it in clear; `'disable'` never encrypts |
+| `charset` | `'utf8'` | the client charset ([Character sets](#character-sets)) |
+| `tls` | off | `true` or `tls.connect` options, for an SSL port ([TLS](#tls)) |
+| `connectTimeoutMs` | `15000` | the whole connect, login included |
+| `requestTimeoutMs` | none | default timeout for each request |
+| `cancelTimeoutMs` | `5000` | how long a cancel may take before the connection is dropped |
+| `keepAlive` | `true` | TCP keepalive, after 30 s idle |
+| `rowMode` | `'object'` | rows as objects, or `'array'` |
+| `types` | exact | how bigint, decimal and date values decode ([Values](#values)) |
+| `textSize` | 2 GB | `set textsize`; ASE's own default cuts text and image values at 32 KB |
+| `session` | | `quotedIdentifier` (on), `chained` (off), `ansiNull`, `isolationLevel`, and `init` SQL run after login |
+| `socket` | TCP | a function that opens the stream, for an SSH tunnel say |
+| `signal` | | an `AbortSignal` that aborts the connect |
+| `debug` | | a hook that hears every packet and token ([Debugging](#debugging)) |
+
+[`ConnectOptions`](https://rathboma.github.io/sybase-ase-node/interfaces/sybase-ase-node.ConnectOptions.html)
+in the API reference has them all.
+
+A connection runs one request at a time and queues the rest in order, so
+it is safe to share between callers. It tells you about the session:
+
+```ts
+conn.serverInfo;     // { name: 'ASE', version: '16.0.3.2', tdsVersion: '5.0.0.0' }
+conn.database;       // 'sales', kept up to date after a `use`
+conn.spid;           // the server process id, for sp_who or kill
+conn.charset;        // 'utf8'
+conn.inTransaction;  // as the server reports after each statement
+conn.state;          // 'ready' | 'busy' | 'cancelling' | 'closing' | 'closed'
+conn.on('close', (error) => { /* error says why, unless close() did it */ });
+```
+
+`close()` logs out; `destroy()` drops the socket. Both connections and
+pools support `await using` (Node 24+, or TypeScript compiling it).
+
+## Queries
+
+`query(sql, params?, options?)` runs a batch and resolves once its whole
+response is in:
+
+```ts
+const result = await conn.query(`
+  print 'starting'
+  update orders set status = 'late' where due < getdate()
+  select count(*) as late from orders where status = 'late'
+  select top 5 * from orders order by due
+`);
+
+result.rows;        // the first result set's rows: [{ late: 12 }]
+result.resultSets;  // every result set, each with `columns` and `rows`
+result.rowCounts;   // [12, 1, 5]: rows changed, or returned, per statement
+result.messages;    // [{ number: 0, severity: 10, message: 'starting', ... }]
+```
+
+A batch can hold many statements, separated by whitespace (not `;`, see
+[ASE gotchas](#ase-gotchas)). Each result set's `columns` describe its
+columns: `name`, `type` (`'varchar'`, `'numeric'`...), `length`,
+`precision`, `scale`, `nullable`, `identity`, and for a table's column its
+`table`, `schema` and `catalog`.
+
+Rows are objects keyed by column name. Pass `{ rowMode: 'array' }` (per
+query, or on the connection) for arrays in column order, which keep both
+columns of `select a.id, b.id`; in an object the later one wins. In
+TypeScript, `query<Row>()` types the rows.
+
+A server error rejects the query with a `ServerError` once the server has
+finished the batch, so the connection is ready for the next request (see
+[Errors](#errors)). Pass `errors: 'report'` to get the results instead,
+every result set around a failing statement kept and the error among the
+messages, the way a script runner shows them.
 
 ## Parameters
 
@@ -45,10 +193,12 @@ await conn.query(sql`select * from orders where total > ${{ type: sql.Decimal(10
 The driver picks each value's type: a number as `int` or `float`, a
 `bigint` as `bigint`, a string as `varchar` (as `univarchar` when the
 server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
-`bigdatetime`, a boolean as `bit`; strings and buffers of any size go
-whole. Give a type with `{ type, value }`, the type being one of `sql.Int`,
-`sql.VarChar(20)`, `sql.Decimal(10, 2)`... or an ASE type name. A value
-that can't be sent is an `EPARAM` error, before anything is sent.
+`bigdatetime`, a boolean as `bit`, `null` as NULL; strings and buffers of
+any size go whole. Give a type with `{ type, value }`, the type being one
+of `sql.Int`, `sql.VarChar(20)`, `sql.Decimal(10, 2)`, `sql.Date`... or an
+ASE type name (`'univarchar'`). A value that can't be sent is an `EPARAM`
+error, before anything is sent. Parameters name values, not identifiers:
+a table or column name has to be in the SQL text.
 
 ## Streaming
 
@@ -66,14 +216,15 @@ for await (const event of conn.execute('select * from big_table', [], { rowMode:
 for await (const row of conn.execute('select * from big_table').rows()) write(row);
 ```
 
-Read an execution to its end or leave the loop (`break` cancels it on the
-server, and so does `await using` at the end of its scope): one left unread
-holds the connection. Don't run another query on the same connection inside the
-loop: it waits for the loop, which waits for it. A server error comes as a `message`
-event, and the loop throws a `ServerError` after the last event. Pass
-`errors: 'report'` to `execute()` or `query()` to keep going instead,
-every result set around a failing statement kept and the error among the
-messages, the way a script runner shows them.
+The events are `columns`, `row`, `done` (with its `rowCount`), `message`
+and `returnStatus`. Read an execution to its end or leave the loop
+(`break` cancels it on the server, and so does `await using` at the end of
+its scope): one left unread holds the connection. Don't run another query
+on the same connection inside the loop: it waits for the loop, which waits
+for it. A server error comes as a `message` event, and the loop throws a
+`ServerError` after the last event, unless `errors: 'report'`.
+[`stream-to-csv.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stream-to-csv.mjs)
+exports a table to a file with backpressure all the way through.
 
 ## Cancel and timeouts
 
@@ -100,10 +251,10 @@ waits behind others; `AbortSignal.timeout(ms)` bounds the whole wait. A
 cancel doesn't undo the statements that had finished, but stopping one
 that changes data can make ASE roll back the whole transaction (the
 error's message then says so), so check `conn.inTransaction` after a
-cancel. If the server doesn't acknowledge a cancel
-within `cancelTimeoutMs` (5 s), the connection is closed and the request
-fails with `ECANCEL_TIMEOUT`. TCP keepalive is on (`keepAlive`), so a
-connection whose server has silently gone closes instead of hanging.
+cancel. If the server doesn't acknowledge a cancel within
+`cancelTimeoutMs` (5 s), the connection is closed and the request fails
+with `ECANCEL_TIMEOUT`. TCP keepalive is on (`keepAlive`), so a connection
+whose server has silently gone closes instead of hanging.
 
 ## Stored procedures
 
@@ -127,10 +278,12 @@ await conn.callProcedure('sp_help', ['users']);
 
 An output parameter is as long as the server returns unless its type gives
 a length. A `numeric` or `decimal` parameter, input or output, needs the
-procedure's precision and scale (ASE 16.0 misreads a named one of another
-size). Leave a named parameter out, or `undefined`, for its default. An
-error inside the procedure rejects with a `ServerError` naming the
-procedure and line, once the whole response is in.
+procedure's precision and scale: ASE 16.0 misreads a named one of another
+size. Leave a named parameter out, or `undefined`, for its default; in an
+array, `undefined` is NULL. An error inside the procedure rejects with a
+`ServerError` naming the procedure and line, once the whole response is
+in; its `partial` holds the return status and anything the procedure
+returned before.
 
 ## Transactions
 
@@ -144,7 +297,7 @@ import { IsolationLevel } from 'sybase-ase-node';
 
 const orderId = await conn.transaction(async (tx) => {
   await tx.query('insert orders (customer) values (?)', [42]);
-  const { rows } = await tx.query('select @@identity as id');
+  const { rows } = await tx.query('select @@identity as id');   // a numeric: '1017'
   await tx.query('insert order_lines (order_id, sku) values (?, ?)', [rows[0].id, 'A-1']);
   return rows[0].id;
 }, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
@@ -155,10 +308,10 @@ commit and throw to roll back (`tx.commit()` is refused). When the server
 rolls a transaction back by itself (a deadlock, an error that aborts the
 batch), ASE runs what follows outside any transaction, each statement
 committing on its own. `tx` refuses those requests with `ETRANSACTION`
-instead, and `transaction()` rejects rather than pretend it committed. It also refuses
-to start while another `transaction()` runs on the connection, or while a
-transaction is already open (in chained mode, after a statement that
-opened one): it won't commit work it didn't begin.
+instead, and `transaction()` rejects rather than pretend it committed. It
+also refuses to start while another `transaction()` runs on the
+connection, or while a transaction is already open (in chained mode, after
+a statement that opened one): it won't commit work it didn't begin.
 
 `beginTransaction()`, `commit()`, `rollback()` and `savepoint(name)` /
 `rollback({ savepoint })` do the same by hand, as ASE's `begin tran`,
@@ -186,9 +339,15 @@ import { createPool } from 'sybase-ase-node';
 const pool = createPool({ host, user, password, database, max: 10, idleTimeoutMs: 30_000 });
 const { rows } = await pool.query('select * from users where id = ?', [42]);
 
+await pool.withConnection(async (conn) => {
+  await conn.query('create table #work (id int)');   // a temp table lives on one connection
+  // ...
+});
+
 await using conn = await pool.acquire();      // given back at the end of the scope
 for await (const row of conn.execute('select * from big_table').rows()) write(row);
 
+pool.stats;                                   // { total, idle, busy, pending }
 await pool.end();                             // waits for the work in flight, closes everything
 ```
 
@@ -198,29 +357,119 @@ pass a function to reset more), and the handle given out stops working,
 so a stale reference can't reach the next holder. TDS 5.0 has no way to
 reset a whole session, so temp tables and `set` options a request changed
 stay with the connection. In chained mode, work not committed before the
-connection goes back is rolled back. Callers wait in order, for at most `acquireTimeoutMs` (30 s,
-then `EPOOL_TIMEOUT`). Idle connections beyond `min` close after
-`idleTimeoutMs`; `maxLifetimeMs` retires old ones; `validate: 'onAcquire'`
-pings an idle connection before handing it out.
+connection goes back is rolled back. Callers wait in order, for at most
+`acquireTimeoutMs` (30 s, then `EPOOL_TIMEOUT`). Idle connections beyond
+`min` close after `idleTimeoutMs`; `maxLifetimeMs` retires old ones;
+`validate: 'onAcquire'` pings an idle connection before handing it out.
 
 ## Values
 
-Values come back exact by default: `bigint` for 64-bit integers, strings
-for `numeric`, `decimal` and money (`'-123.4500'`), and strings of the
-server's wall-clock time for the date and time types
-(`'2026-10-12 13:14:15.996'`, `'13:14:15.123456'` for a `bigtime`), with
-no time zone applied. The `types` option trades that for convenience, on
-the connection or per query:
+Values come back exact by default:
+
+| ASE type | JavaScript | With `types` |
+|---|---|---|
+| tinyint, smallint, int, unsigned smallint, unsigned int | `number` | |
+| bigint, unsigned bigint | `bigint` | `bigint: 'string'` or `'number'` (lossy past 2⁵³) |
+| real, float | `number` | |
+| numeric, decimal, money, smallmoney | `string`: `'-123.4500'`, every digit of the scale | `decimal: 'number'` (lossy) |
+| bit | `boolean` | |
+| char, varchar, nchar, nvarchar, text, unichar, univarchar, unitext, sysname | `string` | |
+| binary, varbinary, image, timestamp | `Buffer` | |
+| datetime | `'2026-10-12 13:14:15.996'` | `dateTime: 'date'`: a `Date` |
+| smalldatetime | `'2026-10-12 13:14:00'` | the same |
+| date | `'2026-10-12'` | the same |
+| time | `'13:14:15.996'` | a `Date` on 1900-01-01 |
+| bigdatetime | `'2026-10-12 13:14:15.123456'` | a `Date`, to the millisecond |
+| bigtime | `'13:14:15.123456'` | a `Date` on 1900-01-01, to the millisecond |
+| NULL | `null` | |
+
+Dates and times are strings of the server's wall-clock time, with no time
+zone applied, because ASE stores none. The `types` option trades exactness
+for convenience, on the connection or per query:
 
 ```ts
 const conn = await connect({ host, user, password, types: { dateTime: 'date' } });
 await conn.query('select getdate()', [], { types: { bigint: 'string', decimal: 'number' } });
 ```
 
-`bigint: 'bigint' | 'string' | 'number'`, `decimal: 'string' | 'number'`,
-`dateTime: 'string' | 'date'`, and with `'date'`, `timeZone: 'utc' |
-'local'`: whether the `Date`'s UTC fields (the default) or its local ones
-hold the server's time.
+With `dateTime: 'date'`, `timeZone: 'utc'` (the default) puts the server's
+time in the `Date`'s UTC fields, and `'local'` in its local ones. A
+`bigint` can't go through `JSON.stringify`; use `bigint: 'string'` where
+rows become JSON. A `Date` parameter is sent from its UTC fields, or its
+local ones under `timeZone: 'local'`.
+
+## Errors
+
+Every error the driver throws or rejects with is an `AseError` with a
+`code` to switch on. Errors the server reports are a `ServerError`, its
+subclass, with the server's fields.
+
+```ts
+import { isAseError, ServerError } from 'sybase-ase-node';
+
+try {
+  await conn.query('insert users (id, name) values (?, ?)', [1, 'Ada']);
+} catch (error) {
+  if (error instanceof ServerError && error.number === 2601) {
+    // duplicate key: error.message, error.severity, error.procedure, error.line,
+    // error.messages (everything the batch printed), error.partial (its results)
+  } else if (isAseError(error) && error.code === 'ETIMEOUT') {
+    // ...
+  } else throw error;
+}
+```
+
+| Code | Means | The connection |
+|---|---|---|
+| `ESERVER` | the server reported an error (severity above 10): a `ServerError` | usable |
+| `ELOGIN` | the server refused the login: a `ServerError` (4002 for a wrong password) | never opened |
+| `ECONNECT` | the TCP connection couldn't be opened | never opened |
+| `ETLS` | the TLS handshake or options failed, or a TLS port was reached without `tls` | never opened, or closed |
+| `ETIMEOUT` | a connect, request or pool timeout ran out | usable after a request timeout |
+| `ECANCEL` | the request or connect was cancelled | usable after a request |
+| `ECANCEL_TIMEOUT` | the server didn't acknowledge a cancel in time | closed |
+| `ESOCKET` | the socket failed | closed |
+| `ECLOSED` | the connection is closed, or the server closed it | closed |
+| `EPROTOCOL` | the server sent something that isn't valid TDS, or a feature the driver lacks | closed |
+| `ECHARSET` | text couldn't be converted to or from the session's charset | usable, unless it was in a response |
+| `EPARAM` | parameters that can't be sent: a count mismatch, or a value its type can't hold | usable: nothing was sent |
+| `ETRANSACTION` | `transaction()` couldn't commit as asked: the server had rolled back, or `fn` ended the transaction itself | usable, unless a rollback failed: then closed |
+| `EPOOL_TIMEOUT` | no pooled connection came free within `acquireTimeoutMs` | |
+
+`instanceof` and `isAseError()` work across copies of the package (its ESM
+and CommonJS builds, or two versions in one `node_modules`). Warnings and
+`print` output (severity 10 or less) never throw: they are in
+`result.messages`, and in `message` events while streaming.
+
+## ASE gotchas
+
+Things that surprise people coming from other databases, each checked on
+ASE 16.0 SP03 and 15.7:
+
+- **`;` is not a statement separator.** `select 1; select 2` fails with
+  error 102. Separate statements in a batch with whitespace or a newline.
+  `go` is an isql command, not SQL: split scripts on it yourself.
+- **Pagination** is `select top 10 ...`, or on ASE 16.0 `... order by x
+  rows limit 10 offset 20` (15.7 doesn't have it). ANSI `offset ... fetch`
+  and a bare `limit` are syntax errors.
+- **An empty string comes back as one space.** ASE stores `''` in a
+  `varchar` as `' '` (and `datalength('')` is 1), whether it came as a
+  literal or a parameter. Trim, or store NULL, if the difference matters.
+- **No `RETURNING` or `OUTPUT`.** Read the new identity with `select
+  @@identity` in the same batch or transaction, on the same connection.
+  It's a `numeric`, so it comes back as a string.
+- **No multi-row `values`.** `insert t values (1), (2)` fails: insert
+  one row per statement, or `insert ... select`.
+- **`print` output is a message**, in `result.messages`, not a result set.
+- **Text and image values are cut at `@@textsize`**, 32 KB by default in
+  other clients. The driver sets it to 2 GB (`textSize`).
+- **`create procedure` takes the rest of its batch as its body**, and
+  `create trigger` too: send each in a `query()` of its own.
+- **A `not null` `char(n)` comes back padded with spaces** to its length.
+  ASE stores a nullable `char` as a `varchar`, so that one isn't.
+- **Quoted identifiers are on** (`session.quotedIdentifier`), so
+  `"Order Date"` is a name and strings take single quotes; `[Order Date]`
+  works too.
 
 ## Character sets
 
@@ -300,19 +549,48 @@ await conn.close();
 await capture.close();
 ```
 
-Then `node tools/capture-dump.mjs session.jsonl` outlines it, message by
-message. The recording includes the login, so keep it private. APM tools
-can subscribe to the `sybase-ase-node:query` diagnostics_channel tracing
-channel, which traces every `conn.query()`.
+Then `node tools/capture-dump.mjs session.jsonl` (in a clone of this
+repository) outlines it, message by message. The recording includes the
+login, so keep it private. APM tools can subscribe to the
+`sybase-ase-node:query` diagnostics_channel tracing channel, which traces
+every `conn.query()`.
+
+## Examples
+
+[`examples/`](https://github.com/rathboma/sybase-ase-node/tree/main/examples)
+holds scripts that run against a server (the docker one by default, see
+[Development](#development)), and run in CI:
+
+| Script | Shows |
+|---|---|
+| [`basic-query.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/basic-query.mjs) | connecting, parameters, several result sets, messages, `@@identity` |
+| [`stream-to-csv.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stream-to-csv.mjs) | `execute()` streaming to a file with backpressure |
+| [`stored-procedure.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stored-procedure.mjs) | output parameters, return status, errors in a procedure |
+| [`transaction.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/transaction.mjs) | commit, rollback, savepoints, by hand |
+| [`pool.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/pool.mjs) | pooled queries, a held connection, a pooled transaction |
+| [`catalog.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/catalog.mjs) | what a database GUI reads: databases, tables, columns, indexes, keys, procedures and their source |
+
+```sh
+ASE_HOST=db.example.com ASE_USER=me ASE_PASSWORD=... ASE_DATABASE=mydb node examples/catalog.mjs
+```
+
+## API reference
+
+The [API reference](https://rathboma.github.io/sybase-ase-node/) documents
+every export, option and event, generated from the source by TypeDoc
+(`npm run docs:api` builds it into `api-docs/`). The
+[changelog](https://github.com/rathboma/sybase-ase-node/blob/main/CHANGELOG.md)
+lists what changed.
 
 ## Docs
 
-- [Plan and milestones](docs/PLAN.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Testing strategy](docs/TESTING.md)
-- Protocol reference: [`docs/protocol/`](docs/protocol/)
-- Research: [what SAP's clients send on the wire](docs/research/reference-clients.md),
-  [ecosystem, API and toolchain](docs/research/ecosystem.md)
+- [Plan and milestones](https://github.com/rathboma/sybase-ase-node/blob/main/docs/PLAN.md)
+- [Architecture](https://github.com/rathboma/sybase-ase-node/blob/main/docs/ARCHITECTURE.md)
+- [Testing strategy](https://github.com/rathboma/sybase-ase-node/blob/main/docs/TESTING.md)
+- [Protocol reference](https://github.com/rathboma/sybase-ase-node/tree/main/docs/protocol):
+  TDS 5.0 packets and login, datatypes, commands and tokens
+- Research: [what SAP's clients send on the wire](https://github.com/rathboma/sybase-ase-node/blob/main/docs/research/reference-clients.md),
+  [ecosystem, API and toolchain](https://github.com/rathboma/sybase-ase-node/blob/main/docs/research/ecosystem.md)
 
 ## Development
 
@@ -326,13 +604,15 @@ npm run lint               # Biome lint + format check (npm run format to fix)
 npm run typecheck          # TypeScript 7, no emit
 npm test                   # unit tests (Vitest), no server needed
 npm run check:package      # build, then publint and arethetypeswrong
+npm run docs:api           # the API reference, into api-docs/ (warnings fail it)
 ```
 
 `npm test` includes a few thousand fuzz cases from a fixed seed; run them at
-length, from a new seed, with `FUZZ_RUNS=2000 npm run test:fuzz` (some five minutes)
-([`docs/TESTING.md`](docs/TESTING.md) §1).
+length, from a new seed, with `FUZZ_RUNS=2000 npm run test:fuzz` (some five
+minutes) ([`docs/TESTING.md`](https://github.com/rathboma/sybase-ase-node/blob/main/docs/TESTING.md) §1).
 
-Integration tests need a live ASE. They skip when `ASE_HOST` is unset:
+Integration tests, the examples among them, need a live ASE. They skip
+when `ASE_HOST` is unset:
 
 ```sh
 tools/ase.sh up            # ASE 16.0 on localhost:5000 (tools/dev-setup.sh on a fresh machine)
@@ -341,18 +621,23 @@ ASE_HOST=127.0.0.1 npm run test:integration
 
 Benchmarks read a million rows through the parser alone, the whole driver
 and, with a server, live and through jConnect
-([`docs/benchmarks.md`](docs/benchmarks.md) has the results):
+([`docs/benchmarks.md`](https://github.com/rathboma/sybase-ase-node/blob/main/docs/benchmarks.md) has the results):
 
 ```sh
 npm run bench
 ```
 
 Differential tests compare the driver's values with SAP's jConnect over a
-corpus of queries (Java 17+; see [`docs/TESTING.md`](docs/TESTING.md) §4):
+corpus of queries (Java 17+; see [`docs/TESTING.md`](https://github.com/rathboma/sybase-ase-node/blob/main/docs/TESTING.md) §4):
 
 ```sh
 tools/dev-setup.sh --jconnect                  # extracts jConnect once (a 3.3 GB pull)
 RUN_DIFFERENTIAL=1 npm run test:differential
 ```
 
-Contributors (human or AI) should start with [`CLAUDE.md`](CLAUDE.md).
+Contributors (human or AI) should start with
+[`CLAUDE.md`](https://github.com/rathboma/sybase-ase-node/blob/main/CLAUDE.md).
+
+## License
+
+[Apache-2.0](https://github.com/rathboma/sybase-ase-node/blob/main/LICENSE)
