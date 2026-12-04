@@ -148,11 +148,16 @@ export interface ResultSet<R = Row> {
 
 export interface QueryResult<R = Row> {
   /**
-   * One per statement that returned rows, even none, in order. Statements
-   * that return no rows (DML, `set`, `print`...) have none.
+   * One per statement that returned rows, even none, in order, and more
+   * for a `select` with a `compute` clause (see {@link ResultSet}).
+   * Statements that return no rows (DML, `set`, `print`...) have none.
    */
   readonly resultSets: ResultSet<R>[];
-  /** The first result set's rows, or none. */
+  /**
+   * The first statement's rows, or none: its result set's, and when its
+   * `compute ... by` split them, those of every group (its COMPUTE rows
+   * aside).
+   */
   readonly rows: R[];
   /**
    * A count for each statement the server reported one for, in order,
@@ -176,7 +181,9 @@ export interface QueryResult<R = Row> {
 
 /**
  * A result set starts (`resultSet` counts them from 0): its columns, as in
- * {@link ResultSet}. Its rows follow, up to the next `done`.
+ * {@link ResultSet}. Its rows follow, up to the next `columns` or `done`:
+ * a `select` with a `compute` clause gives several result sets before its
+ * one `done`, whose count includes every one of their rows.
  */
 export interface ColumnsEvent {
   readonly kind: 'columns';
@@ -195,7 +202,7 @@ export interface RowEvent<R = Row> {
 
 /**
  * A statement, or a procedure the batch ran, ended (a DONE, DONEPROC or
- * DONEINPROC, 03 §5.5), and with it the result set it returned, if any.
+ * DONEINPROC, 03 §5.5), and with it the result sets it returned, if any.
  * Not one per statement: DDL and `set` may give none, and a statement
  * whose error carries extra data gives two.
  */

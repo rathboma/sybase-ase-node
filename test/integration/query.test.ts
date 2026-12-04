@@ -218,6 +218,8 @@ describeIntegration('query()', () => {
       ['sum(g)', 'int', 'sum'],
       ['count_big(g)', 'bigint', 'count_big'],
     ]);
+    // `rows`: every row of the select, its groups together.
+    expect(result.rows.map((r) => r.v)).toEqual(['a', 'b', 'c']);
     // One count for the select, compute rows included.
     expect(result.rowCounts.at(-1)).toBe(6);
     // The connection is in step after a unichar compute, whose ALTFMT length ASE gets wrong.

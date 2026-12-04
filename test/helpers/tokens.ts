@@ -52,8 +52,9 @@ export function text16(w: ByteWriter, value: string): ByteWriter {
 
 /**
  * The decoders, made to fail when one leaves part of a token with a length
- * unread (except ALTFMT's, which the parser checks itself). The parser skips such leftovers on purpose (a newer server may
- * append fields), so on known data a leftover means a misread layout.
+ * unread (but ALTFMT, which the parser reads by its content). The parser
+ * skips such leftovers on purpose (a newer server may append fields), so
+ * on known data a leftover means a misread layout.
  */
 export function strictDecoders(
   decoders: ReadonlyMap<number, TokenDecoder<Token>> = TOKEN_DECODERS,

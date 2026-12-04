@@ -131,7 +131,8 @@ export class ResponseReader {
         this.altNames.set(token.id, token.names);
         break;
       case 'ALTFMT': {
-        const operand = (n: number): string => this.rowFormatNames[n - 1] ?? '';
+        // An unnamed expression is named by its 1-based position: `sum(column 2)`.
+        const operand = (n: number): string => this.rowFormatNames[n - 1] || `column ${n}`;
         const names = this.altNames.get(token.id) ?? [];
         const columns = token.columns.map((format, i) =>
           computeColumnMetadata(format, i, operand(format.operand), names[i] ?? ''),
@@ -263,19 +264,53 @@ export class ResultCollector implements ResultSink {
   private readonly rowCounts: number[] = [];
   private rows: unknown[] | undefined;
   private status: number | undefined;
+  /**
+   * The first select's rows, every group of them when COMPUTE rows split
+   * it: the first result set's own array until a split.
+   */
+  private firstRows: unknown[] | undefined;
+  /** Rows still go to {@link firstRows}: the first select hasn't ended. */
+  private inFirst = false;
+  /** The last result set holds COMPUTE rows, and no DONE has come since. */
+  private afterCompute = false;
 
   columns(columns: readonly ColumnMetadata[], compute?: ComputeInfo): void {
     const rows: unknown[] = [];
     this.resultSets.push(compute === undefined ? { columns, rows } : { columns, rows, compute });
     this.rows = rows;
+    if (compute !== undefined) {
+      this.afterCompute = true;
+      return;
+    }
+    // Rows after COMPUTE rows, with no DONE between, are the same select's (03 §5.3).
+    const continues = this.afterCompute;
+    this.afterCompute = false;
+    if (this.firstRows === undefined) {
+      this.firstRows = rows;
+      this.inFirst = true;
+    } else if (this.inFirst && continues) {
+      if (this.firstRows === this.resultSets[0]?.rows) this.firstRows = [...this.firstRows];
+    } else {
+      this.inFirst = false;
+    }
   }
 
   row(row: unknown): void {
     this.rows?.push(row);
+    if (
+      this.inFirst &&
+      !this.afterCompute &&
+      this.firstRows !== undefined &&
+      this.firstRows !== this.rows
+    ) {
+      this.firstRows.push(row);
+    }
   }
 
   done(done: DoneEvent): void {
     if (done.rowCount !== undefined) this.rowCounts.push(done.rowCount);
+    if (this.firstRows !== undefined) this.inFirst = false;
+    this.afterCompute = false;
   }
 
   message(): void {
@@ -291,7 +326,7 @@ export class ResultCollector implements ResultSink {
     const resultSets = this.resultSets as ResultSet<R>[];
     return {
       resultSets,
-      rows: resultSets[0]?.rows ?? [],
+      rows: (this.firstRows ?? []) as R[],
       rowCounts: this.rowCounts,
       messages,
       ...(this.status !== undefined && { returnStatus: this.status }),

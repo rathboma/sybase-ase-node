@@ -219,7 +219,9 @@ for (const set of r.resultSets) {
 }
 ```
 
-`execute()` gives each one a `columns` event with the same `compute`.
+`result.rows` still holds every row of the first select, its groups
+together. `execute()` gives each result set a `columns` event with the
+same `compute`.
 
 ## Values
 

@@ -216,7 +216,12 @@ describe('ResponseBuilder', () => {
         [{ id: 2, by: [] }, [{ 'count(v)': 3 }]],
       ]);
       expect(result.resultSets[0]).not.toHaveProperty('compute');
-      expect(result.rows).toBe(result.resultSets[0]?.rows);
+      // `rows` keeps every row of the select, its groups together.
+      expect(result.rows).toEqual([
+        { g: 1, v: 'a' },
+        { g: 1, v: 'b' },
+        { g: 2, v: 'c' },
+      ]);
       expect(result.rowCounts).toEqual([6]);
     });
 
@@ -241,6 +246,34 @@ describe('ResponseBuilder', () => {
       expect(countSet?.columns.map((c) => [c.name, c.type, c.nullable, c.aggregate])).toEqual([
         ['count(v)', 'int', false, 'count'],
       ]);
+    });
+
+    it('rows: only the first select, not one after a compute without by', () => {
+      const plain = [
+        rowFmt2Bytes('le', GV),
+        sumByG,
+        rowBytes('le', GV, [1, 'a']),
+        sum(1),
+        doneBytes('le', MORE | COUNT, 2),
+      ];
+      const result = build([...plain, ...select(GV, [[5, 'z']], 0)]).result();
+      expect(result.rows).toEqual([{ g: 1, v: 'a' }]);
+      expect(result.resultSets.map((s) => s.rows.length)).toEqual([1, 1, 1]);
+    });
+
+    it('names an unnamed operand by its position', () => {
+      const unnamed: ResultColumn[] = [
+        { name: 'g', type: 'int' },
+        { name: '', type: 'varchar' },
+      ];
+      const result = build([
+        rowFmt2Bytes('le', unnamed),
+        countV,
+        rowBytes('le', unnamed, [1, 'a']),
+        count(1),
+        doneBytes('le', COUNT, 2),
+      ]).result();
+      expect(result.resultSets[1]?.rows).toEqual([{ 'count(column 2)': 1 }]);
     });
 
     it('takes a name the server sends in ALTNAME', () => {
@@ -292,6 +325,7 @@ describe('ResponseBuilder', () => {
         ...select(A, [[9]], 0),
       ]).result();
       expect(result.resultSets.at(-1)).toEqual({ columns: expect.any(Array), rows: [{ a: 9 }] });
+      expect(result.rows).toHaveLength(3);
       expect(result.resultSets).toHaveLength(6);
     });
   });
