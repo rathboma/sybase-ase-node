@@ -809,8 +809,16 @@ Tasks:
       from main (`.github/workflows/pages.yml`); `CHANGELOG.md` started
 - [ ] Compatibility matrix run: ASE 16.0 SP03 (iso_1), 16.0 SP02
       (`datagrip/sybase:16.0`), 15.7 (utf8); publish the results in the README
-- [ ] Release workflow (npm provenance), CHANGELOG, semver policy, `0.x` →
-      `1.0.0`
+- [x] Release workflow (#47): `.github/workflows/release.yml` on a `v*` tag
+      runs ci.yml (now also `workflow_call`), checks the tag matches
+      `package.json` and is on main, then `npm publish` (`next` dist-tag
+      for prereleases) through npm trusted publishing, `NPM_TOKEN` as the
+      fallback for the first publish (trusted publishing needs the package
+      to exist). Provenance only once the repo is public (npm refuses it
+      from a private one). `tools/check-pack.mjs` (in `check:package`)
+      checks the tarball and loads it via `import` and `require` from a
+      scratch install; NOTICE and CHANGELOG now ship
+- [ ] Semver policy in the README, `0.x` → `1.0.0` on npm
 
 ---
 
