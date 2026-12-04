@@ -39,6 +39,7 @@ export type { Capabilities } from './protocol/capabilities.ts';
 export type {
   BeginTransactionOptions,
   ColumnsEvent,
+  ComputeInfo,
   DoneEvent,
   ErrorMode,
   Execution,
@@ -63,7 +64,7 @@ export { IsolationLevel } from './session/transaction.ts';
 export type { Params } from './sql/placeholders.ts';
 export { type SqlTag, type Statement, sql } from './sql/statement.ts';
 export type { SocketFactory, SocketOptions } from './transport/socket.ts';
-export type { AseTypeName, ColumnMetadata } from './types/column-metadata.ts';
+export type { AseTypeName, ColumnMetadata, ComputeAggregate } from './types/column-metadata.ts';
 export type {
   ParamTypeName,
   SqlType,

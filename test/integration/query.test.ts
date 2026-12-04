@@ -193,4 +193,40 @@ describeIntegration('query()', () => {
     );
     expect(results.map((r) => r.rows)).toEqual([0, 1, 2, 3, 4].map((i) => [{ i }]));
   });
+  it('COMPUTE rows: a result set after the rows each one sums up (03 §5.3)', async () => {
+    const conn = await connection();
+    const result = await conn.query(
+      `create table #c (g int, v varchar(10), u unichar(5) null)
+       insert #c values (1, 'a', 'x') insert #c values (1, 'b', null) insert #c values (2, 'c', 'z')
+       select g, v, u from #c order by g, v compute count(v), max(u) by g compute sum(g), count_big(g)`,
+    );
+    expect(result.resultSets.map((s) => [s.compute, s.rows])).toEqual([
+      [
+        undefined,
+        [
+          { g: 1, v: 'a', u: 'x' },
+          { g: 1, v: 'b', u: null },
+        ],
+      ],
+      [{ id: 1, by: ['g'] }, [{ 'count(v)': 2, 'max(u)': 'x' }]],
+      [undefined, [{ g: 2, v: 'c', u: 'z' }]],
+      [{ id: 1, by: ['g'] }, [{ 'count(v)': 1, 'max(u)': 'z' }]],
+      [{ id: 2, by: [] }, [{ 'sum(g)': 4, 'count_big(g)': 3n }]],
+    ]);
+    // ALTFMT's usertype is the operand's: the types come from the values' datatypes.
+    expect(result.resultSets[4]?.columns.map((c) => [c.name, c.type, c.aggregate])).toEqual([
+      ['sum(g)', 'int', 'sum'],
+      ['count_big(g)', 'bigint', 'count_big'],
+    ]);
+    // One count for the select, compute rows included.
+    expect(result.rowCounts.at(-1)).toBe(6);
+    // The connection is in step after a unichar compute, whose ALTFMT length ASE gets wrong.
+    expect((await conn.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
+  });
+
+  it('COMPUTE over no rows: a compute row of NULLs all the same', async () => {
+    const conn = await connection();
+    const result = await conn.query('select id from sysobjects where 1 = 0 compute max(id)');
+    expect(result.resultSets.map((s) => s.rows)).toEqual([[], [{ 'max(id)': null }]]);
+  });
 });

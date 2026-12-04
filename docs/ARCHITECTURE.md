@@ -143,7 +143,10 @@ messages). Rules:
 - A decoder for a token with a length gets a reader holding exactly the
   body, so `reader.available()` is what's left of the token, reading past
   the end is `EPROTOCOL`, and unread trailing bytes are skipped: the parser
-  always advances by the declared length.
+  always advances by the declared length. The one exception is `ALTFMT`,
+  whose length ASE undercounts for a unichar operand (03 §5.3): it is read
+  from the stream like a no-length token, then advanced to the declared
+  length if that is longer.
 - For length-prefixed tokens the parser waits until the whole body is
   buffered, so a huge token is decoded once, not re-parsed for every
   incoming packet. No-length tokens (`ROW`, `PARAMS`...) are read straight

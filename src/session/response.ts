@@ -10,15 +10,22 @@ import { hasError, hasMore, inTransaction, rowCount } from '../protocol/tokens/d
 import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import { ColumnStatus } from '../protocol/tokens/rowfmt.ts';
-import type { DoneEvent, QueryResult, ResultSet, Row, RowMode } from '../result.ts';
-import { type ColumnMetadata, columnMetadata } from '../types/column-metadata.ts';
+import type { ComputeInfo, DoneEvent, QueryResult, ResultSet, Row, RowMode } from '../result.ts';
+import {
+  type ColumnMetadata,
+  columnMetadata,
+  computeColumnMetadata,
+} from '../types/column-metadata.ts';
 import type { Value } from '../types/values.ts';
 import { isErrorMessage, requestError, serverMessage } from './messages.ts';
 
 /** Where a {@link ResponseReader} puts what a response returns, in order. */
 export interface ResultSink {
-  /** A result set starts: its visible columns. Its rows follow. */
-  columns(columns: readonly ColumnMetadata[]): void;
+  /**
+   * A result set starts: its visible columns, and what it sums up when its
+   * rows are COMPUTE rows. Its rows follow.
+   */
+  columns(columns: readonly ColumnMetadata[], compute?: ComputeInfo): void;
   /** A row of the current result set, as the row mode makes it. */
   row(row: unknown): void;
   done(done: DoneEvent): void;
@@ -26,11 +33,17 @@ export interface ResultSink {
   returnStatus(value: number): void;
 }
 
-/** How rows of the current result set are made. */
+/** How rows of a result set are made. */
 interface Current {
   /** The row-format positions of the visible columns. */
   readonly visible: readonly number[];
   readonly names: readonly string[];
+}
+
+/** A result set's shape: a row format's, or a compute clause's. */
+interface Shape extends Current {
+  readonly columns: readonly ColumnMetadata[];
+  readonly compute?: ComputeInfo;
 }
 
 /** An output parameter of a procedure, as the server returned it. */
@@ -62,7 +75,16 @@ export class ResponseReader {
   private outputFormat: readonly ParamFormat[] | undefined;
   /** In an EED's extra data: its PARAMFMT and PARAMS, up to the next DONE (03 §6.1). */
   private eedData = false;
-  private current: Current | undefined;
+  /** The names of the current row format's columns, hidden ones included, by position. */
+  private rowFormatNames: readonly string[] = [];
+  /** The current row format's result sets. */
+  private main: Shape | undefined;
+  /** Its compute clauses' result sets, by compute id. */
+  private computes = new Map<number, Shape>();
+  /** Their ALTNAME names, by compute id: ASE sends them empty. */
+  private altNames = new Map<number, readonly string[]>();
+  /** The shape of the result set the rows go to now. */
+  private current: Shape | undefined;
 
   constructor(rowMode: RowMode, sink: ResultSink) {
     this.rowMode = rowMode;
@@ -72,21 +94,54 @@ export class ResponseReader {
   push(token: Token): void {
     switch (token.type) {
       case 'ROW':
-        if (this.current !== undefined) this.sink.row(this.row(this.current, token.values));
+        if (this.main === undefined) break;
+        // After COMPUTE rows, the select's next rows are a result set of their own.
+        if (this.current !== this.main) this.start(this.main);
+        this.sink.row(this.row(this.main, token.values));
         break;
+      case 'ALTROW': {
+        const shape = this.computes.get(token.id);
+        if (shape === undefined) break;
+        if (this.current !== shape) this.start(shape);
+        this.sink.row(this.row(shape, token.values));
+        break;
+      }
       case 'ROWFMT':
       case 'ROWFMT2': {
         // A row format starts a result set, which its DONE ends; ROWs
         // always follow their format, so the format alone delimits them
-        // (03 §5.4).
+        // (03 §5.4). Its ALTNAMEs and ALTFMTs come next, before any row
+        // (03 §5.3).
         const visible: number[] = [];
         const columns = token.columns.flatMap((format, index) => {
           if ((format.status & ColumnStatus.HIDDEN) !== 0) return [];
           visible.push(index);
           return [columnMetadata(format, index)];
         });
-        this.current = { visible, names: columns.map((c) => c.name) };
-        this.sink.columns(columns);
+        this.rowFormatNames = token.columns.map((c) =>
+          c.label !== '' ? c.label : (c.column ?? ''),
+        );
+        this.main = { visible, names: columns.map((c) => c.name), columns };
+        this.computes.clear();
+        this.altNames.clear();
+        this.start(this.main);
+        break;
+      }
+      case 'ALTNAME':
+        this.altNames.set(token.id, token.names);
+        break;
+      case 'ALTFMT': {
+        const operand = (n: number): string => this.rowFormatNames[n - 1] ?? '';
+        const names = this.altNames.get(token.id) ?? [];
+        const columns = token.columns.map((format, i) =>
+          computeColumnMetadata(format, i, operand(format.operand), names[i] ?? ''),
+        );
+        this.computes.set(token.id, {
+          visible: columns.map((_, i) => i),
+          names: columns.map((c) => c.name),
+          columns,
+          compute: { id: token.id, by: token.by.map(operand) },
+        });
         break;
       }
       case 'DONE':
@@ -130,8 +185,8 @@ export class ResponseReader {
         this.outputs.push({ name: token.format.name, value: token.value });
         break;
       default: {
-        // COMPUTE rows, CONTROL, ORDERBY and browse-mode tokens aren't
-        // part of the result yet.
+        // CONTROL, ORDERBY and browse-mode tokens aren't part of the
+        // result yet.
         if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.eedData = true;
         const message = serverMessage(token);
         if (message !== undefined) {
@@ -170,6 +225,13 @@ export class ResponseReader {
     return requestError(this.messages, this.failed, partial, this.last);
   }
 
+  /** Starts a result set of rows of this shape. */
+  private start(shape: Shape): void {
+    this.current = shape;
+    if (shape.compute === undefined) this.sink.columns(shape.columns);
+    else this.sink.columns(shape.columns, shape.compute);
+  }
+
   private row({ visible, names }: Current, values: readonly Value[]): unknown {
     if (this.rowMode === 'array') {
       // The token's array is the row's own: no copy unless some columns are hidden.
@@ -202,9 +264,9 @@ export class ResultCollector implements ResultSink {
   private rows: unknown[] | undefined;
   private status: number | undefined;
 
-  columns(columns: readonly ColumnMetadata[]): void {
+  columns(columns: readonly ColumnMetadata[], compute?: ComputeInfo): void {
     const rows: unknown[] = [];
-    this.resultSets.push({ columns, rows });
+    this.resultSets.push(compute === undefined ? { columns, rows } : { columns, rows, compute });
     this.rows = rows;
   }
 

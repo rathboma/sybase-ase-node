@@ -52,7 +52,7 @@ export function text16(w: ByteWriter, value: string): ByteWriter {
 
 /**
  * The decoders, made to fail when one leaves part of a token with a length
- * unread. The parser skips such leftovers on purpose (a newer server may
+ * unread (except ALTFMT's, which the parser checks itself). The parser skips such leftovers on purpose (a newer server may
  * append fields), so on known data a leftover means a misread layout.
  */
 export function strictDecoders(
@@ -64,7 +64,8 @@ export function strictDecoders(
       (reader: ByteReader, ctx: ParseContext) => {
         const token = decode(reader, ctx);
         const left = reader.available();
-        if (tokenLength(code)?.kind !== 'none' && left !== 0) {
+        // ALTFMT is read from the stream, its length aside (token-stream-parser.ts).
+        if (tokenLength(code)?.kind !== 'none' && code !== TokenCode.ALTFMT && left !== 0) {
           throw new Error(`${tokenName(code)}'s decoder left ${left} bytes unread`);
         }
         return token;

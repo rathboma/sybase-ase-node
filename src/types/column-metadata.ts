@@ -2,6 +2,7 @@
 // §4.3): a row format's column (ROWFMT/ROWFMT2) with its SQL type named
 // and its status bits spelled out.
 
+import { type AltColumnFormat, AltOperator } from '../protocol/tokens/altfmt.ts';
 import { type ColumnFormat, ColumnStatus } from '../protocol/tokens/rowfmt.ts';
 import { DataType } from './datatypes.ts';
 
@@ -74,7 +75,21 @@ export interface ColumnMetadata {
   readonly table?: string;
   /** For a column of a table, in a wide row format: its name in the table. */
   readonly baseColumn?: string;
+  /** For a column of COMPUTE rows (a result set with `compute`): its aggregate. */
+  readonly aggregate?: ComputeAggregate;
 }
+
+/** The aggregate of a `compute` clause's column. */
+export type ComputeAggregate = 'count' | 'count_big' | 'sum' | 'avg' | 'min' | 'max';
+
+const AGGREGATES: ReadonlyMap<number, ComputeAggregate> = new Map<number, ComputeAggregate>([
+  [AltOperator.COUNT, 'count'],
+  [AltOperator.COUNT_BIG, 'count_big'],
+  [AltOperator.SUM, 'sum'],
+  [AltOperator.AVG, 'avg'],
+  [AltOperator.MIN, 'min'],
+  [AltOperator.MAX, 'max'],
+]);
 
 // The usertypes of ASE's system types (02 §2.3, LIVE). They name the SQL
 // type even when the server sent it as another datatype (a NOT NULL or
@@ -260,5 +275,43 @@ export function columnMetadata(format: ColumnFormat, index: number): ColumnMetad
     ...(catalog && { catalog }),
     ...(schema && { schema }),
     ...(table && { table, ...(column && { baseColumn: column }) }),
+  };
+}
+
+/**
+ * The public description of the column at `index` of a compute clause's
+ * ALTFMT, which aggregates the row-format column named `operand`. It is
+ * named as the clause wrote it (`sum(price)`), unless the server sent an
+ * ALTNAME name, which ASE never does (03 §5.3). The ALTFMT's usertype is
+ * the operand's, so only `min` and `max`, whose value has the operand's
+ * type, take their SQL type from it; the others take it from the
+ * datatype (`sum` of a smallint is an int, `count_big` a bigint).
+ */
+export function computeColumnMetadata(
+  format: AltColumnFormat,
+  index: number,
+  operand: string,
+  altName: string,
+): ColumnMetadata {
+  const aggregate = AGGREGATES.get(format.operator);
+  const keepsType = aggregate === 'min' || aggregate === 'max';
+  const counts = aggregate === 'count' || aggregate === 'count_big';
+  const fn = aggregate ?? `op${format.operator.toString(16).padStart(2, '0')}`;
+  return {
+    index,
+    name: altName !== '' ? altName : `${fn}(${operand})`,
+    // A rowfmt label isn't needed: typeName reads the usertype and type info only.
+    type: typeName({ ...format, label: '', userType: keepsType ? format.userType : 0 }),
+    wireType: format.dataType,
+    userType: format.userType,
+    ...(format.length !== undefined && { length: format.length }),
+    ...(format.precision !== undefined && { precision: format.precision }),
+    ...(format.scale !== undefined && { scale: format.scale }),
+    // ALTFMT has no column status: an aggregate over no non-NULL values is NULL, a count never is.
+    nullable: !counts,
+    identity: false,
+    updatable: false,
+    hidden: false,
+    ...(aggregate !== undefined && { aggregate }),
   };
 }
