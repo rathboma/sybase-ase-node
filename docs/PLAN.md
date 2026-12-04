@@ -781,8 +781,15 @@ Notes and leftovers (M9.1):
 - `pool.prepare()` doesn't exist: a statement belongs to one connection,
   so prepare on an `acquire()`d one.
 - A deallocation cut short (a timeout, a cancel) leaves the id with the
-  session, which the pool's reset deallocates again; on a plain
-  connection it lasts until the connection closes.
+  session: `ps.close()` again retries it, and the pool's reset
+  deallocates it. The background DEALLOC after a prepare cut short has
+  no handle to retry with: if it too is cut short (a `conn.cancel()`
+  landing on it), the statement lasts until the connection closes or a
+  pool releases it.
+- Cancels of DYNAMIC executions: a one-off soak of 1 000 timeouts per
+  server (16.0 and 15.7), each followed by a prepared and a language
+  request, found none out of step (03 §8.4); the integration test keeps
+  40 per server.
 
 ---
 

@@ -654,6 +654,8 @@ export class Pool implements AsyncDisposable {
             void resetter.release();
           }
           await session.drain();
+          // Its own statements too: the next holder inherits none.
+          await session.deallocateAll();
         }
         if (!isClosed(session) && session.inTransaction) {
           throw new AseError('ETRANSACTION', 'a transaction was still open after the reset');

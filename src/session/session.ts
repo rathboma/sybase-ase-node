@@ -890,6 +890,11 @@ export class Session {
     for (const id of [...this.statements.keys()]) await this.deallocate(id);
   }
 
+  /** Statement `id` is prepared on this session and hasn't been deallocated, as far as it knows. */
+  hasPrepared(id: string): boolean {
+    return this.statements.has(id);
+  }
+
   /** The ids of the statements prepared on this session that haven't been deallocated. */
   get preparedStatements(): readonly string[] {
     return [...this.statements.keys()];

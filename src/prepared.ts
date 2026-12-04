@@ -82,6 +82,8 @@ export class PreparedStatement implements AsyncDisposable {
   /** The session it was prepared on: its id means nothing on another. */
   private readonly session: Session;
   private closing: Promise<void> | undefined;
+  /** `close()` has been called: executions are refused, even while a failed deallocation awaits a retry. */
+  private closeRequested = false;
 
   /** Use `conn.prepare()`. */
   constructor(
@@ -112,9 +114,13 @@ export class PreparedStatement implements AsyncDisposable {
     });
   }
 
-  /** `close()` has been called, or the connection it was prepared on has closed. */
+  /**
+   * `close()` has been called, the connection it was prepared on has
+   * closed, or the statement is otherwise gone from the server (a pool
+   * deallocated it on release).
+   */
   get closed(): boolean {
-    return this.closing !== undefined || this.session.state === 'closed';
+    return this.closeRequested || !this.session.hasPrepared(this.id);
   }
 
   /**
@@ -171,7 +177,7 @@ export class PreparedStatement implements AsyncDisposable {
     params: Params | undefined,
     options: RequestOptions | undefined,
   ): ExecutionStream<R> {
-    if (this.closing !== undefined) {
+    if (this.closeRequested) {
       throw new AseError('ECLOSED', 'the prepared statement has been closed');
     }
     const session = this.host.forRequest();
@@ -192,12 +198,18 @@ export class PreparedStatement implements AsyncDisposable {
    * on the connection have finished; executions made after reject with
    * `ECLOSED`. Calling it again returns the same promise. Resolves at once
    * when the connection has closed, or has been released to its pool
-   * (which deallocates it). Rejects as `conn.ping()` does (`options`
-   * bound it), the statement closed all the same.
+   * (which deallocates it), or is closing. Rejects as `conn.ping()` does
+   * (`options` bound it), the statement closed all the same; calling it
+   * again then tries the deallocation again.
    */
   close(options?: PingOptions): Promise<void> {
+    this.closeRequested = true;
     if (this.closing === undefined) {
-      this.closing = this.deallocate(options);
+      const closing = this.deallocate(options);
+      this.closing = closing;
+      closing.catch(() => {
+        if (this.closing === closing) this.closing = undefined;
+      });
     }
     return this.closing;
   }
@@ -209,14 +221,27 @@ export class PreparedStatement implements AsyncDisposable {
     } catch {
       return Promise.resolve();
     }
-    if (session !== this.session || session.state === 'closed') return Promise.resolve();
+    if (
+      session !== this.session ||
+      session.state === 'closed' ||
+      session.state === 'closing' ||
+      !session.hasPrepared(this.id)
+    ) {
+      return Promise.resolve();
+    }
     let wait: ResultOptions;
     try {
       wait = this.host.waitOptions(options);
     } catch (error) {
       return Promise.reject(error);
     }
-    return session.deallocate(this.id, { signal: wait.signal, timeoutMs: wait.timeoutMs });
+    return session
+      .deallocate(this.id, { signal: wait.signal, timeoutMs: wait.timeoutMs })
+      .catch((error: unknown) => {
+        // The statement died with the connection (a close queued before it).
+        if (session.state === 'closed' && (error as AseError).code === 'ECLOSED') return;
+        throw error;
+      });
   }
 
   /** `close()`, for `await using`. */

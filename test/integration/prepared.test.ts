@@ -260,6 +260,7 @@ describeIntegration('prepared statements, live', () => {
       await kept.query([1]);
       await first.release();
       await expect(kept.query([1])).rejects.toMatchObject({ code: 'ECLOSED' });
+      expect(kept.closed).toBe(true);
       await kept.close();
       // Every answer is an ACK: three requests, the last the pool's DEALLOC.
       expect(operations).toEqual([

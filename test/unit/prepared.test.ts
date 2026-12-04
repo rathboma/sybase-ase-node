@@ -374,6 +374,39 @@ describe('PreparedStatement', () => {
     await conn.close();
   });
 
+  it('a deallocation that fails can be tried again with close()', async () => {
+    let fail = true;
+    const server = dynamicServer({
+      dealloc: (parts) => {
+        if (!fail) return [ack(parts.id, 0), doneBytes('le')];
+        fail = false;
+        return [
+          ack(parts.id, 0),
+          eedBytes('le', { number: 999, severity: 16, message: 'no' }),
+          doneBytes('le', ERROR),
+        ];
+      },
+    });
+    const conn = await open(server);
+    const ps = await conn.prepare('insert t values (?, ?)');
+    await expect(ps.close()).rejects.toMatchObject({ number: 999 });
+    expect(ps.closed).toBe(true);
+    await ps.close();
+    const id = dynamics(server.received)[0]?.id;
+    expect(sent(server)).toEqual([`PREPARE ${id}`, `DEALLOC ${id}`, `DEALLOC ${id}`]);
+    await conn.close();
+  });
+
+  it('close() while the connection is closing resolves without a word', async () => {
+    const server = dynamicServer();
+    const conn = await open(server);
+    const ps = await conn.prepare('insert t values (?, ?)');
+    const closing = conn.close();
+    await ps.close();
+    await closing;
+    expect(sent(server).filter((s) => s.startsWith('DEALLOC'))).toEqual([]);
+  });
+
   it('a failed deallocation rejects, the statement closed all the same', async () => {
     const server = dynamicServer({
       dealloc: () => [
