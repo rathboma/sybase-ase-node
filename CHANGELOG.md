@@ -30,6 +30,9 @@ Nothing is published to npm yet. What the first release will hold:
   `cancel()`, `ping()`; the connection stays usable.
 - `conn.callProcedure()`: stored procedures over RPC, with output
   parameters and the return status.
+- `conn.executeMany()` and `pool.executeMany()`: one `insert`, `update` or
+  `delete` for many rows of values in one round trip, with per-row counts
+  and errors.
 - Character sets: `utf8` by default, ASE's own single-byte charsets built
   in, multi-byte ones through `iconv-lite` or a `codec`.
 - TLS for a server's SSL port (`tls`).

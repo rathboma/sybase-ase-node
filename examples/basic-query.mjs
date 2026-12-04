@@ -43,6 +43,13 @@ try {
     salary: { type: sql.Decimal(10, 2), value: '95500.00' },
   });
 
+  // Many rows in one round trip: the statement runs once per row.
+  const many = await conn.executeMany('insert #people (name, born) values (?, ?)', [
+    ['Mei Tanaka', '1985-03-02'],
+    ['Omar Haddad', null],
+  ]);
+  console.log('executeMany row counts:', many.rowCounts);
+
   // There's no RETURNING in ASE: ask for @@identity in the same batch.
   const { rows: inserted } = await conn.query(
     'insert #people (name) values (?) select @@identity as id',

@@ -45,6 +45,9 @@ export {
 } from './pool.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type {
+  BatchOptions,
+  BatchResult,
+  BatchRowError,
   BeginTransactionOptions,
   ColumnsEvent,
   DoneEvent,

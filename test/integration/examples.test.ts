@@ -62,6 +62,7 @@ describeIntegration('examples/', () => {
     expect(out).toContain("Ada O'Brien");
     expect(out).toContain('81000.50');
     expect(out).toContain('counting people');
+    expect(out).toContain('executeMany row counts: [ 1, 1 ]');
   });
 
   it('stream-to-csv.mjs', async () => {

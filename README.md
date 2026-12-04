@@ -12,19 +12,21 @@ bridge and no ODBC/FreeTDS, and has no runtime dependencies.
 - Streaming with backpressure, cancel and timeouts that leave the
   connection usable
 - Stored procedures with output parameters and return status
+- `executeMany()`: one statement for many rows of values, in one round trip
 - Transactions with savepoints, and a connection pool
 - RSA-encrypted passwords, TLS, any ASE character set
 - ESM and CommonJS, with types
 
 > **Status: pre-1.0, not yet on npm.** Everything below works and is tested
-> against live servers; prepared statements and batched execution are still
-> to come ([M9](https://github.com/rathboma/sybase-ase-node/issues/41)). The
+> against live servers; prepared statements are still to come
+> ([M9](https://github.com/rathboma/sybase-ase-node/issues/41)). The
 > API may still change before 1.0. See the
 > [plan](https://github.com/rathboma/sybase-ase-node/blob/main/docs/PLAN.md).
 
 **Contents:** [Install](#install) · [Quick start](#quick-start) ·
 [Connecting](#connecting) · [Queries](#queries) ·
-[Parameters](#parameters) · [Streaming](#streaming) ·
+[Parameters](#parameters) · [Many rows at once](#many-rows-at-once) ·
+[Streaming](#streaming) ·
 [Cancel and timeouts](#cancel-and-timeouts) ·
 [Stored procedures](#stored-procedures) · [Transactions](#transactions) ·
 [Pool](#pool) · [Values](#values) · [Errors](#errors) ·
@@ -209,6 +211,37 @@ ASE doesn't convert a string to a number by itself, so a `numeric`,
 back with its type: `{ type: sql.Decimal(10, 2), value: row.total }`.
 As a bare string it fails with error 257.
 
+## Many rows at once
+
+`executeMany()` runs one `insert`, `update` or `delete` once per row of
+values, sending the rows together (batched parameters, a request per packet):
+many times faster than a loop of `query()`, above all inside a
+transaction ([`docs/benchmarks.md`](https://github.com/rathboma/sybase-ase-node/blob/main/docs/benchmarks.md#inserts)).
+
+```ts
+const result = await conn.executeMany('insert into people (id, name) values (?, ?)', [
+  [1, 'Ann'],
+  [2, 'Bob'],
+  [3, null],
+]);
+result.rowCounts;   // [1, 1, 1]: rows changed, by row
+```
+
+Each row's statement runs and commits on its own, as separate `query()`
+calls would. A row that breaks a constraint (a duplicate key, say) fails
+alone; an error that aborts the batch (a conversion error) stops it at that
+row. Either way the call rejects with a `ServerError` whose `row` is the
+failed row's index and whose `partial` has the counts; `{ errors: 'report'
+}` resolves instead, with the failures in `rowErrors`. Wrap the call in
+`conn.transaction()` for all or nothing. One type describes a parameter in
+every row: integers, untyped numbers, and strings of different sizes are
+widened, but other mixes (a number and a string, numerics of two scales)
+need one type in every row (`{ type, value }`).
+
+On ASE 15.7 (ESD#1 at least) an error that aborts the batch, in the first
+row of one of its requests, makes the server end the session: a server bug
+that SAP's jConnect hits too.
+
 ## Streaming
 
 `execute()` takes what `query()` takes and returns the results as they
@@ -338,8 +371,8 @@ off": statements open a transaction by themselves (on ASE 15.7 any
 
 `createPool()` takes the connect options plus its own, and opens
 connections as requests need them, up to `max`. `pool.query()`,
-`pool.execute()` and `pool.callProcedure()` take a connection for one
-request; `acquire()` or `withConnection()` keeps one for longer (a GUI's
+`pool.execute()`, `pool.callProcedure()` and `pool.executeMany()` take a
+connection for one request; `acquire()` or `withConnection()` keeps one for longer (a GUI's
 editor tab, an export), and `pool.transaction()` for a transaction.
 
 ```ts
@@ -426,7 +459,8 @@ try {
 } catch (error) {
   if (error instanceof ServerError && error.number === 2601) {
     // duplicate key: error.message, error.severity, error.procedure, error.line,
-    // error.messages (everything the batch printed), error.partial (its results)
+    // error.messages (everything the batch printed), error.partial (its results),
+    // error.row (for executeMany(), the row that failed)
   } else if (isAseError(error) && error.code === 'ETIMEOUT') {
     // ...
   } else throw error;
@@ -582,7 +616,7 @@ name, so build it first in a clone (`npm ci && npm run build`):
 
 | Script | Shows |
 |---|---|
-| [`basic-query.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/basic-query.mjs) | connecting, parameters, several result sets, messages, `@@identity` |
+| [`basic-query.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/basic-query.mjs) | connecting, parameters, `executeMany()`, several result sets, messages, `@@identity` |
 | [`stream-to-csv.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stream-to-csv.mjs) | `execute()` streaming to a file with backpressure |
 | [`stored-procedure.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stored-procedure.mjs) | output parameters, return status, errors in a procedure |
 | [`transaction.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/transaction.mjs) | commit, rollback, savepoints, by hand |
