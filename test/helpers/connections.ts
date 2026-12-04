@@ -20,7 +20,7 @@ import { doneBytes, eedBytes, envChangeBytes, loginAckBytes, optionInfoBytes } f
 /**
  * The SQL of a LANGUAGE request, or `undefined` for any other message:
  * of a plain one (status 0) unless `withParams`, which takes one with
- * parameters (status 0x01) too.
+ * parameters (status 0x01) or a batch of them (0x05) too.
  */
 export function sqlOf(
   { payload }: ClientMessage | { payload: Buffer },
@@ -28,7 +28,9 @@ export function sqlOf(
   withParams = false,
 ): string | undefined {
   if (payload[0] !== TokenCode.LANGUAGE) return undefined;
-  if (!(payload[5] === 0 || (withParams && payload[5] === 0x01))) return undefined;
+  if (!(payload[5] === 0 || (withParams && (payload[5] === 0x01 || payload[5] === 0x05)))) {
+    return undefined;
+  }
   const length = order === 'le' ? payload.readUInt32LE(1) : payload.readUInt32BE(1);
   return payload.subarray(6, 5 + length).toString('utf8');
 }
@@ -219,13 +221,15 @@ export function jConnectNames(sql: string): string {
  * A connection over `capture`'s login response, in its byte order. A
  * LANGUAGE request whose text matches one the client sent gets the
  * captured response to it, one with parameters when its text is the
- * client's but for jConnect's names (`@p0` for the driver's `@p1`); the
+ * client's but for jConnect's names (`@p0` for the driver's `@p1`), a
+ * batch (status 0x05) when its bytes are the client's; the
  * setup batch gets a DONE. A procedure call gets the captured response to
  * the client's first call of the same procedure.
  *
  * A request the capture's client cancelled gets no answer until the
  * driver's attention arrives, then the captured one (the acknowledgement).
- * The driver's probe after a cancel and its ping (an OPTIONCMD LIST),
+ * An encrypted login's password exchange gets the captured answer
+ * (pass a `password`). The driver's probe after a cancel and its ping (an OPTIONCMD LIST),
  * which the captures' clients never sent, get what ASE answers them.
  */
 export async function replay(
@@ -245,8 +249,17 @@ export async function replay(
   let cancelled: Buffer[] | undefined;
   /** The dynamic requests received so far, by operation. */
   const dynamics = new Map<number, number>();
+  /** The client's replies in the login's password exchange so far: the setup batch comes after them. */
+  let exchanged = 0;
   const server = new FakeServer((message, index) => {
     if (message.type === PacketType.LOGIN) return { packets: packets(0) };
+    if (message.payload[0] === TokenCode.MSG) {
+      // The password exchange of an encrypted login (01 §7.2): the captured answer to it.
+      exchanged += 1;
+      const reply = c2s.findIndex((m, i) => i > 0 && m.payload[0] === TokenCode.MSG);
+      if (reply > 0) return { packets: packets(reply) };
+      throw new Error(`${file}: no captured password exchange`);
+    }
     if (isAttention(message)) {
       if (cancelled === undefined) throw new Error(`${file}: an attention with nothing to cancel`);
       const held = cancelled;
@@ -279,6 +292,12 @@ export async function replay(
       if (call > 0) return { packets: packets(call) };
       throw new Error(`${file}: no captured response to a call of ${procedure}`);
     }
+    if (message.payload[0] === TokenCode.LANGUAGE && message.payload[5] === 0x05) {
+      // A batch (executeMany): the captured response to the same bytes.
+      const batch = c2s.findIndex((m) => m.payload.equals(message.payload));
+      if (batch > 0) return { packets: packets(batch) };
+      throw new Error(`${file}: no captured batch with the same bytes`);
+    }
     let sql = sqlOf(message, order);
     if (syncVariable(sql) !== undefined) {
       return { packets: serverMessage(syncAnswer(sql as string, order)) };
@@ -293,7 +312,7 @@ export async function replay(
       return undefined;
     }
     if (at > 0) return { packets: packets(at) };
-    if (index === 1) return { packets: serverMessage([doneBytes(order)]) };
+    if (index === 1 + exchanged) return { packets: serverMessage([doneBytes(order)]) };
     throw new Error(`${file}: no captured response to ${JSON.stringify(sql)}`);
   });
   const config = resolveConfig({ host: 'fake', user: 'u', socket: server.socket, ...options });

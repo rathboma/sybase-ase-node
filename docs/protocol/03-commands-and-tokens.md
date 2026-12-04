@@ -70,8 +70,8 @@ cited as `CAP-jconnect`, `CAP-jtds`, `CAP-isql`.
 8. **Streaming.** ASE only flushes when a packet is full or the request ends (LIVE L11), so
    row streaming granularity is one packet; plain language results + socket back-pressure are
    enough for a v1. Cursors (§9) and bulk copy (§10) can wait; for fast multi-row inserts the
-   batched-parameter feature of `TDS_LANGUAGE` (status `0x04`) works and is cheap to implement
-   (LIVE L13).
+   batched-parameter feature of `TDS_LANGUAGE` (status `0x05`) works and is cheap to implement
+   (LIVE L13; `executeMany()`, §2.4).
 
 ---
 
@@ -231,7 +231,9 @@ which is also what FreeTDS does for unknown markers.
 * Status bits: `0x01` = parameters follow as `PARAMFMT|PARAMFMT2` + `PARAMS` (FS p.233);
   `0x04` = `TDS_LANG_BATCH_PARAMS`, several PARAMS rows follow, the batch is executed once per
   row (needs request capability `TDS_REQ_LANG_BATCH` 99; `go-dblib/tds/packageLanguage.go:17`;
-  LIVE L13). `0x00` = plain text.
+  LIVE L13). It goes with `0x01`: the status sent is `0x05`, as jConnect 7's `executeBatch()`
+  sends it (LIVE 2026-12-04). `0x00` = plain text. What a batch may hold and how it is
+  answered: §2.4.
 * The text may contain any number of T-SQL statements; there is no `go` separator at protocol
   level. An empty or whitespace-only text returns a bare `DONE(FINAL)` (LIVE L1).
 
@@ -298,8 +300,60 @@ select 1 as a  select 'two' as b, 3 as c  print 'hello'  select name from sysdat
 * Every executed statement produces a `DONE` — including `print`, `set …`, `if …`, DDL; a
   declaration does not (LIVE L1, L7). So DONE tokens do not map 1:1 to user-visible statements.
 * `set nocount on` clears the `DONE_COUNT` bit but the count field is still filled (LIVE L1).
-* Batched parameters (status `0x04`): one `DONE(MORE|COUNT)` per parameter row, the last without
-  MORE (LIVE L13).
+* Batched parameters (status `0x05`): one `DONE(MORE|COUNT)` per parameter row, the last without
+  MORE (LIVE L13). Errors and the rest: §2.4.
+
+### 2.4 Batched parameters (`executeMany()`, LIVE 2026-12-04, 16.0 SP03 and 15.7 ESD#1)
+
+Request: `LANGUAGE(status 0x05)` + one `PARAMFMT` + one `PARAMS` per row, granted request
+capability 99. One format serves every row, so each column's format must hold every row's value
+(the driver widens only where no value changes: ints to the smallest covering int, untyped
+ints and floats to float, char to the longest varchar, and so on; `src/types/param-batch.ts`,
+D47). Mind what the server does with a value's own format: `numeric(5,3)` 1.239 into a
+`numeric(5,2)` column fails its row (3624, truncation, below), where a float 1.239 is rounded.
+
+What the text may be: **one DML statement** (insert, update, delete).
+Anything else, two statements, a `select`, `exec`, is error 16816 and one `DONE(ERROR)` for the
+whole request. A syntax error (102) is the same. BLOB parameters (text, image, unitext) run
+row 0, then error 16817 stops the batch: the driver refuses them before sending.
+
+Response, per row, all `DONE` (statements of a trigger come inside the row as `DONEINPROC`):
+
+| Row outcome | Tokens | Later rows |
+|---|---|---|
+| ran | `DONE(MORE\|COUNT, n)`; the last row's DONE has no MORE | run |
+| failed, statement-level (2601 duplicate key, 548 check, 546 foreign key, 515 NULL) | `EED(status FOLLOWS)` `DONE(MORE)` (closes the EED's extra data: it ends no row), `EED 3621` "Command has been aborted", `DONE(MORE\|ERROR\|COUNT, 0)` | run |
+| failed, with messages of severity 10 only (3624 numeric truncation under `arithabort numeric_truncation`, 3606 overflow under `arith_overflow off`) | `EED 3624` `EED 3621`, then the row's `DONE(MORE\|COUNT, 0)`, no ERROR bit: the 3621 says it failed | run |
+| failed, batch-aborting (249 conversion, 247/3606 overflow) | `EED` `DONE(ERROR)` final, no COUNT; an open transaction is rolled back | not run |
+| compile error after binding (208 no table, 207 no column, 257 implicit conversion) | `DONE(MORE\|ERROR)` with no COUNT and no 3621, then a final `DONE`, or `EED 16817` `DONE(ERROR)` | not run |
+| a trigger's `raiserror` | the error inside the row, which still ran and counts | run |
+| a trigger's `rollback transaction` | the trigger's `DONEINPROC`s go from TranState 1 to 3, then the row's `DONE` (no COUNT, TranState 3) is final; no message at all | not run |
+| an error inside a trigger's statement (a duplicate key in the table it inserts into) | the EED and 3621 inside the row, then a final `DONE` with no ERROR and no COUNT | not run |
+| syntax error (102), anything but one DML statement (16816) | one `DONE(ERROR)`, as a batch-aborting error in row 0 gives: told apart by the error (severity 15, or 16816) | none ran |
+
+* `set nocount on` drops every COUNT bit: the counts are unknown (the driver reports -1).
+* The DONE's TranState carries over from the request before, so it can't tell a compile
+  error from a row that failed; the missing COUNT and 3621 can. The first statement after a
+  rollback still says 3 (LIVE): a rollback in a trigger shows as 1 (in its `DONEINPROC`s) going
+  to 3 within the row.
+* A row-level failure does not roll back an open transaction; a batch-aborting one does.
+* **ASE 15.7 reads the packets after a stopped batch as new requests.** When a batch that
+  spans several packets stops (an aborting error, a trigger's rollback), 15.7 drops the rest
+  of the packet it was reading and parses each later packet of the request as a request of
+  its own, from its first byte: usually error 1622 "Type '76' not implemented" (that byte in
+  hex) + `DONE(ERROR)`. But if row data at a packet's start reads as a `LANGUAGE` token, its
+  text **runs as SQL** (LIVE: an `insert` laid out in a string value ran). 16.0 SP03 discards
+  the rest. So the driver never lets rows follow a packet boundary: a request fits in one
+  packet, or holds one row (whose own data the server always reads whole, LIVE). A compile
+  error is found before row 0's data is read, but that data is still read: a one-row request
+  of many packets is safe either way (LIVE, 15.7).
+* **ASE 15.7 ESD#1 kills the session when row 0 aborts the batch.** A batch-aborting error in
+  the first row of a request (249, 247, 3606), whatever the request's size, gives `EED 249`, `EED 21` "WARNING -
+  Fatal Error 706", `EED 5702` "ASE is terminating this process" and the server closes the
+  connection part-way through the response. jConnect 7's `executeBatch()` gets the same, so it
+  is a server bug. Row 1 or later aborting, and statement-level failures in row 0, are fine;
+  16.0 is fine throughout. As the driver's requests are one packet each, on 15.7 the first row
+  of any of them can be the one.
 
 ---
 
@@ -510,7 +564,7 @@ DYNAMIC2: 0x62 | Length:u32 | Type:u8 | Status:u8 | IdLen:u8 | id | StmtLen:u32 
   error 201 "expects parameter … Invalid pointer param number 4", RETURNSTATUS -6, then 1622
   "Type '4' not implemented" and DONE(ERROR), the connection fine. The driver suppresses only
   when the statement's previous execution sent exactly the same format bytes and was read to
-  its end without an error or a cancel (D47). Both servers grant 104.
+  its end without an error or a cancel (D48). Both servers grant 104.
 
 ### 4.2 Lifecycle as observed (LIVE L5)
 
@@ -600,7 +654,7 @@ ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
 2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
    the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
    the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
-   *As built (M9.1, D47):* the driver encodes the values by inference (as jConnect does) rather
+   *As built (M9.1, D48):* the driver encodes the values by inference (as jConnect does) rather
    than coercing them to the returned PARAMFMT2, which it exposes as `ps.parameters`; and a
    refused prepare **surfaces** its error rather than falling back.
 3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named or
@@ -1129,7 +1183,8 @@ protocol is identical.
 layout for APL and DOL tables, every datatype's storage form, NULL/variable-column offset
 tables, text pointers and LOB streaming, identity/default handling, and error recovery mid-load.
 **v1 alternative:** batched parameters (`LANGUAGE` status `0x05` + one PARAMFMT + N PARAMS,
-capability 99) — verified LIVE (L13), one round trip for N rows, minimal code.
+capability 99) — verified LIVE (L13), one round trip for N rows, minimal code. Done as
+`executeMany()` (§2.4).
 
 ---
 

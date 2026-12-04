@@ -148,7 +148,7 @@ const RPC_BLOB_USERTYPES: ReadonlyMap<number, number> = new Map([
 ]);
 
 /** A type and data to send: the encoder's result before it's framed. */
-interface Encoded {
+export interface Encoded {
   readonly info: TypeInfo;
   readonly userType?: number;
   /** The value's data, without its length prefix; `null` for NULL. */
@@ -212,6 +212,15 @@ export function encodeParams(params: readonly ParamInput[], ctx: ParamContext): 
  * Anything else is `EPARAM`.
  */
 export function encodeParam(name: string, value: unknown, ctx: ParamContext): EncodedParam {
+  const { encoded, output } = encodeValue(value, ctx);
+  return frameParam(name, encoded, output, ctx);
+}
+
+/** A value's type and data, before it is framed: {@link encodeParam} without the name. */
+export function encodeValue(
+  value: unknown,
+  ctx: ParamContext,
+): { readonly encoded: Encoded; readonly output: boolean } {
   let encoded: Encoded;
   let output = false;
   if (isTypedParam(value)) {
@@ -241,6 +250,20 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
   } else {
     encoded = infer(value, ctx);
   }
+  return { encoded, output };
+}
+
+/**
+ * The PARAMFMT entry and PARAMS bytes of an encoded value: its usertype
+ * fixed for a procedure call's BLOB, checked against what the server
+ * granted.
+ */
+export function frameParam(
+  name: string,
+  encoded: Encoded,
+  output: boolean,
+  ctx: ParamContext,
+): EncodedParam {
   const { info, data } = encoded;
   let { userType = 0 } = encoded;
   if ((ctx.lobUserTypes ?? ctx.rpc) && info.dataType === DataType.BLOB) {
@@ -447,7 +470,8 @@ function inferString(text: string, ctx: ParamContext): Encoded {
   return blob(BlobType.LONG_CHAR, server);
 }
 
-function encodeTyped(value: unknown, type: ResolvedType, ctx: ParamContext): Encoded {
+/** `value` as `type`, whatever type it would be inferred as. */
+export function encodeTyped(value: unknown, type: ResolvedType, ctx: ParamContext): Encoded {
   return ENCODERS[type.type](value === undefined ? null : value, type, ctx);
 }
 

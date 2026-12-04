@@ -32,7 +32,11 @@ import {
   encodeDynamicPrepare,
   encodeExecFormat,
 } from '../protocol/requests/dynamic.ts';
-import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
+import {
+  encodeLanguage,
+  encodeLanguageBatch,
+  encodeLanguageWithParams,
+} from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
@@ -53,13 +57,27 @@ import { SessionOption } from '../protocol/tokens/optioncmd.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
-import type { ErrorMode, ProcedureResult, QueryResult, Row, RowMode } from '../result.ts';
+import type {
+  BatchResult,
+  ErrorMode,
+  ProcedureResult,
+  QueryResult,
+  Row,
+  RowMode,
+} from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream, type SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import type { ColumnMetadata } from '../types/column-metadata.ts';
-import { type EncodedParam, encodeParams, type ParamInput } from '../types/param-encoder.ts';
+import { encodeParamRows } from '../types/param-batch.ts';
+import {
+  type EncodedParam,
+  encodeParams,
+  type ParamContext,
+  type ParamInput,
+} from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
+import { BatchTracker } from './batch.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
@@ -226,6 +244,9 @@ const STATEMENT_PREFIX = 'ase_node_s';
 /** "Prepared statement ... does not exist" (LIVE). */
 const NO_SUCH_STATEMENT = 590;
 
+/** What parameters are encoded for (src/types/param-encoder.ts). */
+type ParamKind = 'language' | 'rpc' | 'dynamic';
+
 /** What {@link Session.stream} does besides streaming a response. */
 interface StreamHooks<R> {
   /** Makes the result `collect()` resolves with (a procedure's output parameters). */
@@ -240,6 +261,24 @@ interface StreamHooks<R> {
    * it (never sent, cancelled, the connection lost).
    */
   readonly settled?: ((error: unknown) => void) | undefined;
+  /** Sends a batch's messages ({@link executeMany}). */
+  readonly batch?: BatchHooks | undefined;
+}
+
+/** A batch: one statement, run once per row of parameters (`executeMany()`). */
+export interface BatchRequest extends ResultOptions {
+  /** The text as sent: placeholders already rewritten to the parameters' names (`@p1`). */
+  readonly sql: string;
+  /** Each row's parameters: the same names, in the same order, in every row. At least one. */
+  readonly rows: readonly (readonly ParamInput[])[];
+}
+
+/** How {@link Session.stream} sends a batch's messages. */
+interface BatchHooks {
+  /** Sees each token of the responses, before the execution. */
+  observe(token: Token): void;
+  /** Before message `index` is sent: false sends no more. */
+  proceed(index: number): boolean;
 }
 
 /** What a SQL request produced, for the requests the driver makes itself. */
@@ -906,6 +945,115 @@ export class Session {
   }
 
   /**
+   * Runs `request.sql`, one DML statement, once per row of parameters, as
+   * a batched language command (03 §2.4): requests of one packet each (or
+   * of one row, when a row needs more), one after the other in the same
+   * turn, the next sent only while every row so far ran. Resolves with each row's count and errors ({@link BatchTracker});
+   * with `errors: 'throw'`, rejects with a `ServerError` for the first
+   * error, its `row` saying which, and the batch's result as `partial`.
+   * Every row is encoded, to one format per parameter, before anything is
+   * sent: a value that can't be is `EPARAM` (src/types/param-batch.ts),
+   * as is a server that didn't grant batched parameters (request
+   * capability 99).
+   */
+  executeMany(request: BatchRequest): Promise<BatchResult> {
+    const { rows, errors = 'throw', types = this.config.types } = request;
+    const tracker = new BatchTracker();
+    let starts: number[] = [];
+    const encode = (): Buffer[] => {
+      if (!this.granted.request.has(RequestCapability.REQ_LANG_BATCH)) {
+        throw new AseError(
+          'EPARAM',
+          `the server can't run a statement once per row: it didn't grant request capability ${RequestCapability.REQ_LANG_BATCH} (REQ_LANG_BATCH). Run the rows one by one`,
+        );
+      }
+      const { byteOrder } = this.config;
+      const charset = this.currentCharset;
+      const text = charset.encode(request.sql);
+      const encoded = encodeParamRows(rows, this.paramContext(types));
+      const options = {
+        byteOrder,
+        encodeText: charset.encode,
+        allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
+      };
+      // A request fits in one packet, or holds one row (D47, 03 §2.4):
+      // ASE 15.7 reads the packets after the one where a row stopped the
+      // batch as requests of their own, so row data there could run as SQL.
+      const room = this.currentPacketSize - HEADER_LENGTH;
+      const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
+      const payloads: Buffer[] = [];
+      starts = [];
+      let first = 0;
+      while (first < encoded.rows.length) {
+        let end = first + 1;
+        let size = header + 1 + (encoded.rows[first] as Buffer).length;
+        while (end < encoded.rows.length) {
+          size += 1 + (encoded.rows[end] as Buffer).length;
+          if (size > room) break;
+          end += 1;
+        }
+        starts.push(first);
+        payloads.push(
+          encodeLanguageBatch(text, encoded.formats, encoded.rows.slice(first, end), options),
+        );
+        first = end;
+      }
+      starts.push(first);
+      return payloads;
+    };
+    const hooks: BatchHooks = {
+      observe: (token) => tracker.push(token),
+      proceed: (index) => {
+        if (tracker.stopped) return false;
+        const first = starts[index] as number;
+        tracker.startRequest(first, (starts[index + 1] as number) - first);
+        return true;
+      },
+    };
+    const execution = this.stream<never>(
+      encode,
+      request.sql,
+      { ...request, errors: 'report' },
+      { batch: hooks },
+    );
+    const resultOf = (collected: QueryResult<never>): BatchResult => ({
+      ...collected,
+      rowCounts: tracker.rowCounts,
+      rowsRun: tracker.rowCounts.length,
+      rowErrors: tracker.rowErrors,
+    });
+    return execution.collect().then(
+      (collected) => {
+        const result = resultOf(collected);
+        const failure = tracker.rowErrors[0];
+        if (errors === 'throw' && failure !== undefined) {
+          throw new ServerError(failure.error, {
+            messages: collected.messages,
+            partial: result,
+            row: failure.row,
+          });
+        }
+        return result;
+      },
+      (error: unknown) => {
+        // Cut short (a cancel, a timeout, the connection lost): the rows
+        // counted so far ran, which the caller needs to know to go on.
+        if (
+          error instanceof AseError &&
+          !(error instanceof ServerError) &&
+          error.partial === undefined
+        ) {
+          Object.defineProperty(error, 'partial', {
+            value: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
+            enumerable: true,
+          });
+        }
+        throw error;
+      },
+    );
+  }
+
+  /**
    * A round trip to the server, after any request before it: asks for a
    * session option (OPTIONCMD LIST), which the server answers without
    * parsing or running SQL, whatever the session's state (03 §7.2).
@@ -942,12 +1090,18 @@ export class Session {
    * is never sent; in flight, an attention stops it ({@link interrupt}),
    * and it fails with the cancel's reason once the connection is back in
    * step.
+   *
+   * `encode` may build several messages (a batch, {@link executeMany}):
+   * they go one after the other in the same turn, each once the response
+   * to the one before has been read, while `batch.proceed(index)` says to
+   * go on; `batch.observe` sees each token before the execution does. The
+   * timeout counts from the first send.
    */
   private stream<R>(
-    encode: () => Uint8Array,
+    encode: () => Uint8Array | readonly Uint8Array[],
     sql: string | undefined,
     options: ResultOptions,
-    { finish, observe, settled }: StreamHooks<R> = {},
+    { finish, observe: watch, settled, batch }: StreamHooks<R> = {},
   ): ExecutionStream<R> {
     const {
       rowMode = this.config.rowMode,
@@ -998,9 +1152,9 @@ export class Session {
       turn.started = true;
       this.current = turn;
       try {
-        await this.perform(encodeChecked, sql, async (payload) => {
-          // Cancelled since its turn began, by the debug hook on hearing of it: not sent after all.
-          if (turn.cancelled !== undefined) throw turn.cancelled;
+        await this.perform(encodeChecked, sql, async (encoded) => {
+          const payloads = encoded instanceof Uint8Array ? [encoded] : encoded;
+          const observe = batch?.observe ?? watch;
           const onToken =
             observe === undefined
               ? (token: Token): void => execution.push(token)
@@ -1008,10 +1162,17 @@ export class Session {
                   observe(token);
                   execution.push(token);
                 };
-          const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
-          const timer = timeoutMs > 0 ? setTimeout(timedOut, timeoutMs) : undefined;
+          let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            await response;
+            for (const [index, payload] of payloads.entries()) {
+              // Cancelled since its turn began (by the debug hook on hearing
+              // of it, or during the message before): not sent after all.
+              if (turn.cancelled !== undefined) throw turn.cancelled;
+              if (batch !== undefined && !batch.proceed(index)) break;
+              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
+              if (timer === undefined && timeoutMs > 0) timer = setTimeout(timedOut, timeoutMs);
+              await response;
+            }
           } finally {
             clearTimeout(timer);
           }
@@ -1096,10 +1257,10 @@ export class Session {
   }
 
   /** The body of {@link request}, run in its turn. */
-  private async perform<T>(
-    encode: () => Uint8Array,
+  private async perform<T, P = Uint8Array>(
+    encode: () => P,
     sql: string | undefined,
-    read: (payload: Uint8Array) => Promise<() => T>,
+    read: (payload: P) => Promise<() => T>,
   ): Promise<T> {
     // A request queued behind the close: it fails as never sent, whatever its values.
     if (this.state === 'closed') throw this.closedError();
@@ -1173,9 +1334,14 @@ export class Session {
   private encodeParams(
     params: readonly ParamInput[],
     types: TypeMapping,
-    kind: 'language' | 'rpc' | 'dynamic' = 'language',
+    kind: ParamKind = 'language',
   ): EncodedParam[] {
-    return encodeParams(params, {
+    return encodeParams(params, this.paramContext(types, kind));
+  }
+
+  /** What the parameter encoder needs to know of the session (src/types/param-encoder.ts). */
+  private paramContext(types: TypeMapping, kind: ParamKind = 'language'): ParamContext {
+    return {
       byteOrder: this.config.byteOrder,
       charset: this.currentCharset,
       serverCharset: this.serverCodecOrUndefined(),
@@ -1183,7 +1349,7 @@ export class Session {
       granted: this.granted.request,
       rpc: kind === 'rpc',
       lobUserTypes: kind !== 'language',
-    });
+    };
   }
 
   /**

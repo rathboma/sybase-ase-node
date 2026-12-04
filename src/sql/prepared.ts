@@ -1,4 +1,4 @@
-// Placeholders of a prepared statement (docs/protocol/03 §4.3, D47). ASE
+// Placeholders of a prepared statement (docs/protocol/03 §4.3, D48). ASE
 // reads `?` in a prepared statement itself, as positional parameters, so
 // unlike a query's (D28) the text keeps its `?`s; `:name`s are rewritten
 // to `?`s, and an execution's values are put in their order.

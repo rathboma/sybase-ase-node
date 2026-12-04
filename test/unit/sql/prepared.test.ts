@@ -1,4 +1,4 @@
-// A prepared statement's placeholders (D47): `?`s kept as ASE reads them,
+// A prepared statement's placeholders (D48): `?`s kept as ASE reads them,
 // `:name`s rewritten to `?`s, and an execution's values put in their order.
 
 import { describe, expect, it } from 'vitest';

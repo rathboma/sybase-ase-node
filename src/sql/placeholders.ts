@@ -253,12 +253,22 @@ export function scanSql(text: string): SqlScan {
  * aren't looked at.
  */
 export function bindParameters(sql: string, params: Params): BoundStatement {
+  return parameterBinder(sql)(params);
+}
+
+/**
+ * {@link bindParameters} for many sets of values for the same SQL: scans
+ * it once, and binds each set as `bindParameters` would.
+ */
+export function parameterBinder(sql: string): (params: Params) => BoundStatement {
   const scan = scanSql(sql);
-  if (Array.isArray(params)) return bindPositional(sql, scan, params);
-  if (!isPlainObject(params)) {
-    throw new TypeError('params must be an array (for ?) or a plain object (for :name)');
-  }
-  return bindNamed(sql, scan, params as Readonly<Record<string, unknown>>);
+  return (params) => {
+    if (Array.isArray(params)) return bindPositional(sql, scan, params);
+    if (!isPlainObject(params)) {
+      throw new TypeError('params must be an array (for ?) or a plain object (for :name)');
+    }
+    return bindNamed(sql, scan, params as Readonly<Record<string, unknown>>);
+  };
 }
 
 /** An object literal or `Object.create(null)`, from this realm or another (`vm`, an iframe). */

@@ -1,4 +1,4 @@
-// Prepared statements (docs/protocol/03 §4, D47): what `conn.prepare()`
+// Prepared statements (docs/protocol/03 §4, D48): what `conn.prepare()`
 // resolves with. A thin face over the session's DYNAMIC requests, made
 // through the connection that prepared it, so a released pooled handle
 // or an ended transaction stops it as it stops that connection.

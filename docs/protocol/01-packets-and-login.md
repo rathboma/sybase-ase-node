@@ -397,7 +397,7 @@ Bit names follow go-dblib (`SAP_go-dblib/tds/packageCapability.go:30-137`). Mean
 | 96 | REQ_INSTID | (?) Cluster Edition instance id | – | ✓ | – | – | ✓ |
 | 97 | REQ_GRID | (?) grid/cluster | – | ✓ | – | – | ✓ |
 | 98 | REQ_DYN_BATCH | batched dynamic parameters | ✓ | ✓ | ✓ | later | ✓ |
-| 99 | REQ_LANG_BATCH | batched language parameters | ✓ | ✓ | ✓ | later | ✓ |
+| 99 | REQ_LANG_BATCH | batched language parameters | ✓ | ✓ | ✓ | ✓ (M9) | ✓ |
 | 100 | REQ_RPC_BATCH | batched RPC parameters | ✓ | ✓ | ✓ | – | **✗** |
 | 101 | DATA_LOBLOCATOR | LOB locators | ✓ | ✓ | – | later | ✓ |
 | 102 | REQ_ROWCOUNT_FOR_SELECT | (?) DONE carries row counts for selects | – | ✓ | – | token doc | ✓ |
@@ -460,9 +460,12 @@ Bits 1-64 come from spec Table 11 (p.100-104). Bits 65-73 follow go-dblib (`SAP_
 > NOEED).
 >
 > - **Request:** {1, 2, 4, 7, 8, 9, 10-32, 40, 45, 46, 49, 50, 51, 52, 55, 57,
->   59, 61-64, 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 104}, mask
->   `010060f98185ea9e6101ffffff96`. Bit 104 (DYNAMIC_SUPPRESS_PARAMFMT) was
->   added in M9.1 for prepared statements (03 §4.1).
+>   59, 61-64, 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 99, 104}, mask
+>   `010860f98185ea9e6101ffffff96`. Bit 99 (LANG_BATCH) came with M9's
+>   `executeMany()`, bit 104 (DYNAMIC_SUPPRESS_PARAMFMT) with prepared
+>   statements (03 §4.1); 16.0 SP03 and 15.7 grant both (echo
+>   `010860f98185ea9a6101ffffff86`, LIVE 2026-12-04), though both ran a
+>   batch without 99 too.
 > - **Response:** {33, 67}, mask `0000000000080000000200000000`.
 >
 > Verified live on ASE 16.0 SP03 (2026-10-12, `tools/tdsprobe`): login

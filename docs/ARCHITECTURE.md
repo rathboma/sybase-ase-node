@@ -171,6 +171,7 @@ messages). Rules:
 | `query(sql, params)` | `TDS_LANGUAGE` with status `0x01` + `TDS_PARAMFMT` (or `PARAMFMT2` when only it can describe the parameters) + `TDS_PARAMS`, with `?` / `:name` rewritten to `@p1...` (see `src/sql/`, D36) |
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for names over 255 bytes, + `PARAMFMT` (or `PARAMFMT2`) + `PARAMS`, named (`@a`) or positional, outputs flagged `TDS_PARAM_RETURN` (`src/protocol/requests/rpc.ts`, D39) |
+| `executeMany(sql, rows)` | `TDS_LANGUAGE` with status `0x05` (params + batch params) + one `PARAMFMT` for every row + a `PARAMS` per row, requests of one packet each (a bigger row alone: ASE 15.7 runs what follows a stopped batch's packet as a request), sent back to back in one turn; values widened to one format per column (`src/types/param-batch.ts`), DONEs attributed to rows by `BatchTracker` (`src/session/batch.ts`); needs request capability 99 (03 §2.4, D47) |
 | `prepare(sql)`, `ps.query(params)`, `ps.close()` | `TDS_DYNAMIC2` (0x62; `TDS_DYNAMIC` 0xE7 without WIDETABLE) PREPARE of `create proc <id> as <sql>`, the only PREPARE `src/protocol/requests/dynamic.ts` can build; EXEC + `PARAMFMT` + `PARAMS`, unnamed, the format left out (`SUPPRESS_PARAMFMT`, capability 104) when the statement's last execution sent the same; DEALLOC (D47) |
 | `cancel()`, an aborted `signal`, a timeout, `break` | attention packet (type 0x06), drain to `DONE` with `DONE_ATTN`, then probes (`select @sybase_ase_node_sync_<n>`, answered with error 137) until the server answers in step (03 §8.4, D41) |
 | `ping()` | `TDS_OPTIONCMD` (0xA6) LIST of one option, answered with its INFO: no SQL is parsed or run (03 §7.2) |
@@ -419,7 +420,7 @@ the held ones once they come back; it resolves when the last one is
 closed. A released `PooledConnection` reports `inTransaction` and
 `database` as they were at release.
 
-`pool.query()`, `callProcedure()` and `withConnection()` are acquire,
+`pool.query()`, `callProcedure()`, `executeMany()` and `withConnection()` are acquire,
 run, release; `pool.execute()` returns a `PooledExecution` that acquires
 when created, becomes the connection's execution, and gives the
 connection back once the session is done with the request
@@ -492,6 +493,9 @@ p.returnStatus; p.outputParams.total; p.resultSets;
 // Prepared statement: compiled once on the server, run with new values; deallocated on close
 await using ps = await conn.prepare('insert t (id, name) values (?, ?)');
 await ps.query([1, 'a']); ps.parameters; ps.columns;
+// Many rows, one round trip: a row count (or error, with its index) per row
+const b = await conn.executeMany('insert t (id, name) values (?, ?)', [[1, 'a'], [2, 'b']]);
+b.rowCounts; b.rowsRun; b.rowErrors;
 
 // Cancel / timeout; the connection stays usable
 const ac = new AbortController();

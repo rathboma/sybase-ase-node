@@ -1,5 +1,5 @@
 // `conn.prepare()` and the PreparedStatement it resolves with
-// (docs/protocol/03 §4, D47): against a scripted server, and against
+// (docs/protocol/03 §4, D48): against a scripted server, and against
 // jConnect's and jTDS's prepared inserts replayed from the `dml` captures.
 
 import { describe, expect, it } from 'vitest';
