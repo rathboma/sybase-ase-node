@@ -11,7 +11,10 @@ import { encodeParamFormat, type ParamFormat } from '../tokens/paramfmt.ts';
 export const LanguageStatus = {
   /** PARAMFMT (or PARAMFMT2) and PARAMS follow in the same message. */
   PARAMS: 0x01,
-  /** Several PARAMS rows follow; the text runs once per row. Needs request capability 99. */
+  /**
+   * Several PARAMS rows follow; the text runs once per row (with PARAMS:
+   * status 0x05). The server grants request capability 99 for it.
+   */
   BATCH_PARAMS: 0x04,
 } as const;
 
@@ -71,4 +74,31 @@ export function encodeLanguageWithParams(
     Uint8Array.of(TokenCode.PARAMS),
     ...params.map((param) => param.data),
   ]);
+}
+
+/**
+ * A language command run once per row of parameters (03 §2.1, LIVE), the
+ * whole message: LANGUAGE with status 0x05 (parameters, batched), one
+ * PARAMFMT (or PARAMFMT2) for every row, then one PARAMS per row. The
+ * text must be a single DML statement (ASE refuses anything else with
+ * error 16816), naming the parameters as {@link encodeLanguageWithParams}'
+ * text does. Each row's data must be encoded to `formats`
+ * (src/types/param-batch.ts): PARAMS has no lengths of its own, so a row
+ * encoded otherwise desyncs the stream. Throws `EPARAM` for a format the
+ * server can't be sent.
+ */
+export function encodeLanguageBatch(
+  text: Uint8Array,
+  formats: readonly ParamFormat[],
+  rows: readonly Uint8Array[],
+  { byteOrder, encodeText, allowWide }: LanguageParamsOptions,
+): Buffer {
+  const format = encodeParamFormat(formats, byteOrder, encodeText, allowWide);
+  const token = Uint8Array.of(TokenCode.PARAMS);
+  const parts: Uint8Array[] = [
+    encodeLanguage(text, byteOrder, LanguageStatus.PARAMS | LanguageStatus.BATCH_PARAMS),
+    format,
+  ];
+  for (const row of rows) parts.push(token, row);
+  return Buffer.concat(parts);
 }

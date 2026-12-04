@@ -128,3 +128,40 @@ export function valueSlices({ formats, valuesBytes }: ParamParts, order: ByteOrd
     return valuesBytes.subarray(start, start + before - reader.available());
   });
 }
+
+export interface BatchRequestParts {
+  /** The LANGUAGE status: 0x05 for batched parameters. */
+  readonly status: number;
+  /** The SQL text, as sent. */
+  readonly text: Buffer;
+  readonly formatType: 'PARAMFMT' | 'PARAMFMT2';
+  readonly formats: readonly ParamFormat[];
+  /** Each PARAMS token's values, as the one format reads them. */
+  readonly rows: readonly (readonly Value[])[];
+}
+
+/**
+ * Splits a batched LANGUAGE message (03 §2.1): LANGUAGE, one PARAMFMT,
+ * then PARAMS tokens, each read by that format, as the server reads them.
+ * Throws when the message holds anything else, or a PARAMS doesn't end
+ * where the next one starts.
+ */
+export function splitBatchRequest(payload: Buffer, order: ByteOrder): BatchRequestParts {
+  const u32 = (at: number) =>
+    order === 'le' ? payload.readUInt32LE(at) : payload.readUInt32BE(at);
+  if (payload[0] !== TokenCode.LANGUAGE) throw new Error(`not a LANGUAGE request: ${payload[0]}`);
+  const formatAt = 5 + u32(1);
+  const tokens = parseMessage([payload.subarray(formatAt)], order);
+  const [format, ...params] = tokens as [ParamFormatToken, ...ParamsToken[]];
+  if (format?.type !== 'PARAMFMT' && format?.type !== 'PARAMFMT2') {
+    throw new Error('no PARAMFMT after the LANGUAGE token');
+  }
+  if (params.some((token) => token.type !== 'PARAMS')) throw new Error('not only PARAMS rows');
+  return {
+    status: payload[5] as number,
+    text: payload.subarray(6, formatAt),
+    formatType: format.type,
+    formats: format.params,
+    rows: params.map((token) => token.values),
+  };
+}

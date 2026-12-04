@@ -11,7 +11,9 @@ bridge and no ODBC/FreeTDS.
 > batch with its parameters and returns its result sets, row counts and
 > messages, `conn.execute(sql, params)` streams them with backpressure,
 > `conn.callProcedure(name, params)` calls a stored procedure and returns
-> its output parameters and return status too, and `close()` logs out.
+> its output parameters and return status too, `conn.executeMany(sql,
+> rows)` runs one insert or update for many rows in one round trip, and
+> `close()` logs out.
 > Any request can be cancelled or timed out, leaving the connection
 > usable. `conn.transaction(fn)` runs a transaction, and `createPool()`
 > shares connections. `tls` connects to a server's SSL port. A `debug`
@@ -49,6 +51,37 @@ server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
 whole. Give a type with `{ type, value }`, the type being one of `sql.Int`,
 `sql.VarChar(20)`, `sql.Decimal(10, 2)`... or an ASE type name. A value
 that can't be sent is an `EPARAM` error, before anything is sent.
+
+## Many rows at once
+
+`executeMany()` runs one `insert`, `update` or `delete` once per row of
+values, sending the rows together (batched parameters, a request per packet):
+many times faster than a loop of `query()`, above all inside a
+transaction ([`docs/benchmarks.md`](docs/benchmarks.md#inserts)).
+
+```ts
+const result = await conn.executeMany('insert into people (id, name) values (?, ?)', [
+  [1, 'Ann'],
+  [2, 'Bob'],
+  [3, null],
+]);
+result.rowCounts;   // [1, 1, 1]: rows changed, by row
+```
+
+Each row's statement runs and commits on its own, as separate `query()`
+calls would. A row that breaks a constraint (a duplicate key, say) fails
+alone; an error that aborts the batch (a conversion error) stops it at that
+row. Either way the call rejects with a `ServerError` whose `row` is the
+failed row's index and whose `partial` has the counts; `{ errors: 'report'
+}` resolves instead, with the failures in `rowErrors`. Wrap the call in
+`conn.transaction()` for all or nothing. One type describes a parameter in
+every row: integers, untyped numbers, and strings of different sizes are
+widened, but other mixes (a number and a string, numerics of two scales)
+need one type in every row (`{ type, value }`).
+
+On ASE 15.7 (ESD#1 at least) an error that aborts the batch, in the first
+row of one of its requests, makes the server end the session: a server bug
+that SAP's jConnect hits too.
 
 ## Streaming
 
@@ -176,7 +209,7 @@ off": statements open a transaction by themselves (on ASE 15.7 any
 
 `createPool()` takes the connect options plus its own, and opens
 connections as requests need them, up to `max`. `pool.query()`,
-`pool.execute()` and `pool.callProcedure()` take a connection for one
+`pool.execute()`, `pool.callProcedure()` and `pool.executeMany()` take a connection for one
 request; `acquire()` or `withConnection()` keeps one for longer (a GUI's
 editor tab, an export), and `pool.transaction()` for a transaction.
 

@@ -111,3 +111,48 @@ What's left in the parser's profile is flat: the token loop's mark/commit
 formatting, then GC. The session adds about 40 % on top (an event and an
 iteration step per row in `for await`, the row object). `Buffer.concat` isn't
 on the receive path: `ByteReader` reads across chunks in place.
+
+## Inserts
+
+`npm run bench:inserts` (`bench/inserts.ts`) inserts 10,000 rows of an
+`int` (the primary key), a `varchar` of 5 to 31 characters, a `datetime` and
+a `numeric(12,2)` into an empty table, one run after another (the table is
+truncated before each), one warm-up and three timed runs, the median shown:
+
+| case | what runs |
+|---|---|
+| `query() loop` | `await conn.query(insert, row)` per row: a request and a round trip each |
+| `executeMany` | `conn.executeMany(insert, rows)`: batched parameter rows, a request per network packet (03 §2.4) |
+| `…, one transaction` | the same inside `conn.transaction()` |
+| `jconnect executeBatch` | jConnect's `addBatch()` + `executeBatch()` (`bench/jconnect/Inserts.java`), which sends the same batched rows; `JCONNECT_JAR`, skipped without one |
+
+There is no prepared-statement case yet: `prepare()` is M9.1 (#42).
+
+### Results
+
+The same machine as above, 2026-12-04. jConnect is 7.0 (the `jconn4.jar`
+of the 15.7 image), against both servers. Packets of 2048 bytes, so a
+request of `executeMany` carries about 40 of these rows.
+
+| case | ASE 16.0 SP03 ms | rows/s | ASE 15.7 ESD#1 ms | rows/s |
+|---|---:|---:|---:|---:|
+| query() loop | 6346 | 1,580 | 7073 | 1,410 |
+| query() loop, one transaction | 1579 | 6,330 | 2026 | 4,940 |
+| executeMany | 1892 | 5,290 | 2248 | 4,450 |
+| **executeMany, one transaction** | **312** | **32,100** | **301** | **33,300** |
+| jconnect executeBatch | 1703 | 5,870 | 2051 | 4,880 |
+
+- In autocommit every row is its own transaction, and the server writes
+  its log at each commit: that, not the round trip, is most of the time,
+  and it varies a lot (the three `executeMany` runs on 15.7 took 2.2 to 3.9
+  s, the `query()` loop's 6.1 to 8.1 s). Batching alone is 3-4 times faster
+  than the loop; in one transaction, 20 times faster than the loop in
+  autocommit and 5-6 times faster than the loop in the same transaction.
+- A request per packet (03 §2.4, D47) costs a round trip per 40 rows here.
+  Requests of 1 MiB, before that was found unsafe on 15.7, did the
+  transaction case in 228 ms (16.0) and 166 ms (15.7). A bigger packet
+  gets some of it back: `packetSize: 4096` (this server's most, `max
+  network packet size`) did it in about 245 ms on 16.0, against 290 ms at
+  2048.
+- jConnect sends the same request, and lands near `executeMany` in
+  autocommit, within the noise of the log writes.

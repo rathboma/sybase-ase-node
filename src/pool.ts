@@ -15,6 +15,8 @@ import {
 import { Connection, type ConnectionState, isolationOf, resultOptionsOf } from './connection.ts';
 import { AseError, type ServerMessage } from './errors.ts';
 import type {
+  BatchOptions,
+  BatchResult,
   Execution,
   ProcedureOptions,
   ProcedureResult,
@@ -410,6 +412,26 @@ export class Pool implements AsyncDisposable {
     }
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
+      acquireOptions(options),
+    );
+  }
+
+  /**
+   * `connection.executeMany()` on a connection taken for it, given back
+   * once the result is in; the options as for {@link query}.
+   */
+  executeMany(sql: string, rows: readonly Params[], options?: BatchOptions): Promise<BatchResult> {
+    try {
+      if (typeof sql !== 'string') throw new TypeError('sql must be a string');
+      if (!Array.isArray(rows)) {
+        throw new TypeError('rows must be an array of rows of values: arrays, or objects');
+      }
+      resultOptionsOf(options, this.config.session.types);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.withConnection(
+      (connection) => connection.executeMany(sql, rows, options),
       acquireOptions(options),
     );
   }
