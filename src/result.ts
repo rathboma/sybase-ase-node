@@ -144,6 +144,40 @@ export interface QueryResult<R = Row> {
   readonly outputParams?: Record<string, unknown>;
 }
 
+/** Options for `executeMany()`. */
+export type BatchOptions = Pick<RequestOptions, 'types' | 'errors' | 'signal' | 'timeoutMs'>;
+
+/** A message about one row of an `executeMany()` batch. */
+export interface BatchRowError {
+  /**
+   * The index of the row in the rows given, or `undefined` when the
+   * statement failed before running any row (it doesn't compile: a
+   * missing table, a syntax error).
+   */
+  readonly row: number | undefined;
+  /** The error (severity above 10), or what the server said when a row failed without one. */
+  readonly error: ServerMessage;
+}
+
+/**
+ * What `executeMany()` returns: the statement's count for each row it
+ * ran. A `QueryResult` whose `rowCounts` are by row, so that a
+ * `ServerError`'s `partial` can carry it; a batch returns no result sets.
+ */
+export interface BatchResult extends QueryResult<never> {
+  /**
+   * For each row the server ran, by its index in the rows given: the rows
+   * its statement changed, 0 when it failed, -1 when the server didn't
+   * count (`set nocount on`). Shorter than the rows given when the server
+   * stopped the batch part-way (`rowsRun` says where).
+   */
+  readonly rowCounts: number[];
+  /** How many of the rows the server ran: `rowCounts.length`. */
+  readonly rowsRun: number;
+  /** The rows that failed, and why, in order: one entry per error message. */
+  readonly rowErrors: BatchRowError[];
+}
+
 /**
  * A result set starts (`resultSet` counts them from 0): its columns, as in
  * {@link ResultSet}. Its rows follow, up to the next `done`.

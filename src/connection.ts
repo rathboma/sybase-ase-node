@@ -15,6 +15,8 @@ import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
+  BatchOptions,
+  BatchResult,
   BeginTransactionOptions,
   Execution,
   PingOptions,
@@ -29,6 +31,7 @@ import type {
 import { ExecutionStream } from './session/execution.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
 import {
+  type BatchRequest,
   openSession,
   type ProcedureRequest,
   type ResultOptions,
@@ -49,7 +52,12 @@ import {
   type TransactionHost,
   type TransactionScope,
 } from './session/transaction.ts';
-import { type BoundParameter, bindParameters, type Params } from './sql/placeholders.ts';
+import {
+  type BoundParameter,
+  bindParameters,
+  type Params,
+  parameterBinder,
+} from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
 import { isTypedParam } from './types/param-types.ts';
@@ -484,6 +492,92 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
+   * Runs `sql`, one `insert`, `update` or `delete` with placeholders, once
+   * for each set of values in `rows`, in one round trip (a batched
+   * language command, docs/protocol/03 §2.1): the fast way to insert or
+   * change many rows, short of bulk copy.
+   *
+   * ```ts
+   * const { rowCounts } = await conn.executeMany(
+   *   'insert into people (id, name) values (?, ?)',
+   *   [[1, 'Ann'], [2, 'Bob'], [3, null]],
+   * );
+   * ```
+   *
+   * Each row is values for the placeholders, as `params` is for
+   * {@link query}: an array for `?`s, or an object for `:name`s, the same
+   * kind in every row. ASE runs only a single DML statement this way, and
+   * refuses anything else (error 16816): no `select`, no second statement,
+   * no variables. One format describes each parameter in every row, so the
+   * values of a parameter must have one: numbers of any size, or strings of
+   * any length, are widened to the widest, but a string in one row and a
+   * number in another is `EPARAM`; give that parameter a type (`{ type:
+   * sql.VarChar, value }`). A `null` takes the other rows' type. Every
+   * value is checked before anything is sent. Many rows go as several
+   * requests, one after the other, without other requests between them.
+   *
+   * Resolves with `rowCounts`, the rows each row's statement changed, by
+   * row: 0 for a row that failed, -1 when the server didn't count (`set
+   * nocount on`). `rowErrors` lists the failed rows by index, with the
+   * error. With `errors: 'throw'` (the default), a batch with an error
+   * rejects with a `ServerError` once the whole response is in: the first
+   * error, `row` its row's index (`undefined` when the statement failed
+   * before any row ran: a missing table, say), and `partial` the result.
+   *
+   * Transactions: each row is a statement of its own. Outside a
+   * transaction (and not in chained mode) each row commits as it runs, so
+   * the rows before a failed one stay. An error that fails its statement
+   * (a duplicate key, a constraint, NULL in a NOT NULL column) fails only
+   * that row: the others run. An error that aborts the batch (a
+   * conversion error, an arithmetic overflow) or a trigger's `rollback
+   * transaction` stops it at that row: no later row runs (`rowsRun` says
+   * how many did), and an open transaction is rolled back. Wrap the call
+   * in {@link transaction} for all or nothing.
+   *
+   * `options.signal` and `options.timeoutMs` cancel it as they do
+   * {@link query}: the rows that ran stay done (and committed, outside a
+   * transaction). Rejects as {@link query} does otherwise; `EPARAM` also
+   * when the server can't batch (it didn't grant request capability 99).
+   *
+   * Traced on the `sybase-ase-node:query` tracing channel.
+   */
+  executeMany(sql: string, rows: readonly Params[], options?: BatchOptions): Promise<BatchResult> {
+    let request: BatchRequest;
+    let session: Session;
+    try {
+      session = this.forRequest();
+      if (typeof sql !== 'string') throw new TypeError('sql must be a string');
+      if (!Array.isArray(rows)) {
+        throw new TypeError('rows must be an array of rows of values: arrays, or objects');
+      }
+      const resultOptions = this.resultOptions(options);
+      if (rows.length === 0) return Promise.resolve(emptyBatch());
+      const bind = parameterBinder(sql);
+      let text = sql;
+      const bound = rows.map((row: Params, index) => {
+        try {
+          const statement = bind(row);
+          if (statement.params.length === 0) {
+            throw new AseError(
+              'EPARAM',
+              'the SQL has no placeholders: executeMany() runs a statement once per set of values for its ? or :name placeholders',
+            );
+          }
+          if (index === 0) text = statement.sql;
+          return statement.params.map(paramInput);
+        } catch (error) {
+          if (!(error instanceof AseError)) throw error;
+          throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
+        }
+      });
+      request = { sql: text, rows: bound, ...resultOptions };
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.traced(sql, undefined, () => session.executeMany(request));
+  }
+
+  /**
    * Runs `run` through the `sybase-ase-node:query` tracing channel when it
    * has subscribers, with `sql` (and `procedure`, for a call) in the context.
    */
@@ -875,6 +969,11 @@ function waitOptions(options: PingOptions | undefined): PingOptions {
  * output parameter is `EPARAM`: a language command returns none, and ASE
  * 16.0 reads a NULL flagged so as 0 (03 §2.2, LIVE).
  */
+/** The result of a batch of no rows: nothing to send. */
+function emptyBatch(): BatchResult {
+  return { resultSets: [], rows: [], rowCounts: [], rowsRun: 0, rowErrors: [], messages: [] };
+}
+
 function paramInput({ name, key, value }: BoundParameter): ParamInput {
   const label = typeof key === 'number' ? `?${key + 1}` : `:${key}`;
   if (isTypedParam(value) && value.output !== undefined && value.output !== false) {

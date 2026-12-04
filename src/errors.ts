@@ -108,6 +108,12 @@ export class ServerError extends AseError {
    * those after. `messages` and `partial.messages` are the same.
    */
   readonly partial: QueryResult<unknown> | undefined;
+  /**
+   * For `executeMany()`: the index of the row whose statement failed, or
+   * `undefined` when the statement failed before running any row.
+   * `partial` is then the batch's `BatchResult`.
+   */
+  readonly row: number | undefined;
 
   /**
    * `error` is the message this error stands for. `code` is `ESERVER`,
@@ -119,6 +125,7 @@ export class ServerError extends AseError {
       code?: AseErrorCode;
       messages?: readonly ServerMessage[];
       partial?: QueryResult<unknown> | undefined;
+      row?: number | undefined;
     },
   ) {
     super(options?.code ?? 'ESERVER', error.message, options);
@@ -131,6 +138,7 @@ export class ServerError extends AseError {
     this.sqlState = error.sqlState;
     this.messages = options?.messages ?? [error];
     this.partial = options?.partial;
+    this.row = options?.row;
   }
 }
 
