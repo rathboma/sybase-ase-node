@@ -782,7 +782,8 @@ RUN_DIFFERENTIAL=1 npm run test:differential
 Releases: bump the version and push the tag (`npm version 1.2.3 && git
 push --follow-tags`, from `main`).
 [`release.yml`](https://github.com/rathboma/sybase-ase-node/blob/main/.github/workflows/release.yml)
-runs CI, checks the tag matches `package.json`, and publishes to npm
+checks the tag matches `package.json`, builds and checks the
+package, and publishes (tests run before you cut the release, not here) to npm
 (`next` for a prerelease such as `1.3.0-beta.1`, else `latest`).
 
 Contributors (human or AI) should start with
