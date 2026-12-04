@@ -1,0 +1,21 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "name": "sybase-ase-node",
+  "entryPoints": ["src/index.ts", "src/debug.ts"],
+  "out": "api-docs",
+  "readme": "README.md",
+  "includeVersion": true,
+  "excludePrivate": true,
+  "excludeProtected": true,
+  "excludeInternal": true,
+  "excludeExternals": true,
+  "sort": ["kind", "instance-first", "source-order"],
+  "treatWarningsAsErrors": true,
+  "validation": { "notExported": true, "invalidLink": true, "notDocumented": false },
+  "externalSymbolLinkMappings": {
+    "@types/node": {
+      "EventEmitter.defaultMaxListeners": "https://nodejs.org/api/events.html#eventsdefaultmaxlisteners"
+    }
+  },
+  "sourceLinkTemplate": "https://github.com/rathboma/sybase-ase-node/blob/{gitRevision}/{path}#L{line}"
+}

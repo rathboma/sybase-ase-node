@@ -20,6 +20,8 @@ Close the issue from the PR (`Closes #N`).
 | `docs/PLAN.md` | milestones, tasks, acceptance criteria, status. **Update it as you go.** |
 | `docs/ARCHITECTURE.md` | layering, design decisions, public API sketch |
 | `docs/TESTING.md` | test layers, fixtures, server matrix, debugging tips |
+| `examples/` | runnable scripts the README lists; `test/integration/examples.test.ts` runs them. Keep them working when the API changes |
+| `typedoc.json`, `tools/typedoc/` | the API reference (`npm run docs:api`, warnings fail it); TypeDoc lives in its own package because it doesn't support TypeScript 7 |
 | `docs/benchmarks.md`, `bench/` | row-decoding benchmarks vs jConnect (`npm run bench`); re-run `parser` when touching the hot path |
 | `docs/protocol/*.md` | implementer-ready TDS 5.0 reference (packets/login, datatypes, tokens/commands) |
 | `docs/research/*.md` | due-diligence notes: what SAP's clients send, ecosystem/API/toolchain research |

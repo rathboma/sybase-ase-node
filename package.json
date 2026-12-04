@@ -71,6 +71,7 @@
     "test:fuzz": "vitest run --project unit test/unit/fuzz",
     "test:watch": "vitest --project unit",
     "check:package": "npm run build && publint && attw --pack .",
+    "docs:api": "npm ci --prefix tools/typedoc --no-audit --no-fund && node tools/typedoc/node_modules/typedoc/bin/typedoc",
     "bench": "node bench/run.ts",
     "bench:inserts": "node bench/inserts.ts",
     "bench:record": "node bench/record-fixture.ts"

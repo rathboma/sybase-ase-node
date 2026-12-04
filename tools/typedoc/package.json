@@ -1,0 +1,9 @@
+{
+  "name": "sybase-ase-node-typedoc",
+  "private": true,
+  "description": "TypeDoc for the API reference (npm run docs:api). Apart from the root package because TypeDoc supports TypeScript up to 6, and the root type-checks with 7.",
+  "devDependencies": {
+    "typedoc": "0.28.20",
+    "typescript": "6.0.3"
+  }
+}

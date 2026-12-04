@@ -91,7 +91,7 @@ export const ICONV_LITE_MISMATCHES: ReadonlyMap<string, string> = new Map([
 
 /**
  * Codecs from iconv-lite for the ASE charsets it covers
- * ({@link ICONV_LITE_ENCODINGS}). The driver loads iconv-lite itself
+ * (`ICONV_LITE_ENCODINGS`). The driver loads iconv-lite itself
  * when a charset needs it; pass this as the `codec` option where it
  * can't (a bundled app): `codec: iconvLiteCodecs(iconv)`.
  */

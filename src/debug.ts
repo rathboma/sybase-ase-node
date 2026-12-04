@@ -3,6 +3,12 @@
 // tools/capture-dump.mjs, tools/capture-to-pcap.mjs and the test helpers
 // read our own traffic as they read jConnect's.
 
+/**
+ * Records a connection's traffic as a capture file: {@link captureTraffic}.
+ *
+ * @module sybase-ase-node/debug
+ */
+
 import { createWriteStream } from 'node:fs';
 import type { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';

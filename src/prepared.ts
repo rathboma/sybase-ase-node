@@ -4,7 +4,7 @@
 // or an ended transaction stops it as it stops that connection.
 
 import { AseError } from './errors.ts';
-import type { PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
+import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
 import { ExecutionStream } from './session/execution.ts';
 import type { Prepared, ResultOptions, Session } from './session/session.ts';
 import type { Params } from './sql/placeholders.ts';
@@ -163,9 +163,9 @@ export class PreparedStatement implements AsyncDisposable {
   execute<R = unknown[]>(
     params: Params | undefined,
     options: RequestOptions & { readonly rowMode: 'array' },
-  ): ExecutionStream<R>;
-  execute<R = Row>(params?: Params, options?: RequestOptions): ExecutionStream<R>;
-  execute<R>(params?: Params, options?: RequestOptions): ExecutionStream<R> {
+  ): Execution<R>;
+  execute<R = Row>(params?: Params, options?: RequestOptions): Execution<R>;
+  execute<R>(params?: Params, options?: RequestOptions): Execution<R> {
     try {
       return this.start<R>(params, options);
     } catch (error) {
