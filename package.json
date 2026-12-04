@@ -72,6 +72,7 @@
     "test:watch": "vitest --project unit",
     "check:package": "npm run build && publint && attw --pack .",
     "bench": "node bench/run.ts",
+    "bench:inserts": "node bench/inserts.ts",
     "bench:record": "node bench/record-fixture.ts"
   },
   "devDependencies": {

@@ -494,7 +494,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   /**
    * Runs `sql`, one `insert`, `update` or `delete` with placeholders, once
    * for each set of values in `rows`, in one round trip (a batched
-   * language command, docs/protocol/03 §2.1): the fast way to insert or
+   * language command, docs/protocol/03 §2.4): the fast way to insert or
    * change many rows, short of bulk copy.
    *
    * ```ts
@@ -538,6 +538,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * {@link query}: the rows that ran stay done (and committed, outside a
    * transaction). Rejects as {@link query} does otherwise; `EPARAM` also
    * when the server can't batch (it didn't grant request capability 99).
+   *
+   * ASE 15.7 (ESD#1 at least) ends the session when the first row aborts
+   * the batch: a conversion error in row 0 closes the connection (error
+   * 21, "Fatal Error 706"), as it does for jConnect. Later rows, and ASE
+   * 16, are not affected.
    *
    * Traced on the `sybase-ase-node:query` tracing channel.
    */

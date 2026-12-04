@@ -111,3 +111,42 @@ What's left in the parser's profile is flat: the token loop's mark/commit
 formatting, then GC. The session adds about 40 % on top (an event and an
 iteration step per row in `for await`, the row object). `Buffer.concat` isn't
 on the receive path: `ByteReader` reads across chunks in place.
+
+## Inserts
+
+`npm run bench:inserts` (`bench/inserts.ts`) inserts 10,000 rows of an
+`int` (the primary key), a `varchar` of 5 to 31 characters, a `datetime` and
+a `numeric(12,2)` into an empty table, one run after another (the table is
+truncated before each), one warm-up and three timed runs, the median shown:
+
+| case | what runs |
+|---|---|
+| `query() loop` | `await conn.query(insert, row)` per row: a request and a round trip each |
+| `executeMany` | `conn.executeMany(insert, rows)`: batched parameter rows, a request per MiB (03 §2.4) |
+| `…, one transaction` | the same inside `conn.transaction()` |
+| `jconnect executeBatch` | jConnect's `addBatch()` + `executeBatch()` (`bench/jconnect/Inserts.java`), which sends the same batched rows; `JCONNECT_JAR`, skipped without one |
+
+There is no prepared-statement case yet: `prepare()` is M9.1 (#42).
+
+### Results
+
+The same machine as above, 2026-12-04. jConnect is 7.0 (the `jconn4.jar`
+of the 15.7 image), against both servers.
+
+| case | ASE 16.0 SP03 ms | rows/s | ASE 15.7 ESD#1 ms | rows/s |
+|---|---:|---:|---:|---:|
+| query() loop | 7323 | 1,370 | 7338 | 1,360 |
+| query() loop, one transaction | 1718 | 5,820 | 1701 | 5,880 |
+| executeMany | 1989 | 5,030 | 2532 | 3,950 |
+| **executeMany, one transaction** | **228** | **43,900** | **166** | **60,200** |
+| jconnect executeBatch | 2694 | 3,710 | 3407 | 2,940 |
+
+- In autocommit every row is its own transaction, and the server writes
+  its log at each commit: that, not the round trip, is most of the time,
+  and it varies a lot (the three `executeMany` runs on 15.7 took 1.9 to 3.6
+  s, the `query()` loop's 5.8 to 7.9 s). Batching alone is 3-4 times faster
+  than the loop; in one transaction, 30-40 times.
+- In a transaction the loop is bound by round trips (about 0.17 ms each on
+  loopback; more on a real network), and `executeMany` by the server.
+- jConnect sends the same request, and lands near `executeMany` in
+  autocommit, within the noise of the log writes.

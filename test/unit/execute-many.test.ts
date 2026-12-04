@@ -23,6 +23,7 @@ import {
   type ScriptedLogin,
   scripted,
   sent,
+  syncAnswer,
 } from '../helpers/connections.ts';
 import type { ClientMessage, FakeServer } from '../helpers/fake-server.ts';
 import { splitBatchRequest } from '../helpers/params.ts';
@@ -250,6 +251,73 @@ describe('executeMany()', () => {
     expect(result.rowErrors.map((e) => [e.row, e.error.number])).toEqual([[1, 249]]);
     // And the connection goes on.
     expect(conn.state).toBe('ready');
+    await conn.close();
+  });
+
+  it('a request of many packets that stops short: the rest of it may be answered, so it resyncs (15.7)', async () => {
+    // ASE 15.7 reads what follows the row that stopped the batch as a new
+    // request and answers it (3805 "Type '76' not implemented"): a probe goes
+    // out, and that answer is dropped up to the probe's.
+    const stop = (): Buffer[] => [
+      doneBytes('le', MORE | COUNT, 1),
+      eedBytes('le', { number: 249, severity: 16, message: 'bad' }),
+      doneBytes('le', ERROR, 0, { tranState: 3 }),
+    ];
+    const server = scripted(
+      (sql, message) =>
+        message.payload[5] === 0x05
+          ? stop()
+          : sql === 'select 1'
+            ? [doneBytes('le', COUNT, 1)]
+            : [doneBytes('le')],
+      {
+        ...granted,
+        // That answer comes before the probe's, so a second probe goes out,
+        // as after any stray response (cancel.test.ts); both are answered.
+        probe: (n, sql) => [
+          ...(n === 0
+            ? [
+                [
+                  eedBytes('le', {
+                    number: 3805,
+                    severity: 16,
+                    message: "Type '76' not implemented.",
+                  }),
+                  doneBytes('le', ERROR),
+                ],
+              ]
+            : []),
+          syncAnswer(sql),
+        ],
+      },
+    );
+    const conn = await open(server);
+    const rows = Array.from({ length: 10 }, (_, i) => [i, 'x'.repeat(1000)]);
+    const result = await conn.executeMany('insert t values (?, ?)', rows, { errors: 'report' });
+    expect(result).toMatchObject({ rowCounts: [1, 0], rowsRun: 2 });
+    expect(result.rowErrors.map((e) => [e.row, e.error.number])).toEqual([[1, 249]]);
+    expect(result.messages.map((m) => m.number)).toEqual([249]);
+    expect((await conn.query('select 1')).rowCounts).toEqual([1]);
+    expect(sent(server)).toEqual(['insert t values (@p1, @p2)', 'SYNC 1', 'SYNC 2', 'select 1']);
+    expect(conn.state).toBe('ready');
+    await conn.close();
+  });
+
+  it('a request of one packet that stops short: no probe', async () => {
+    const server = scripted(
+      (_, message) =>
+        message.payload[5] === 0x05
+          ? [
+              eedBytes('le', { number: 249, severity: 16, message: 'bad' }),
+              doneBytes('le', ERROR, 0, { tranState: 3 }),
+            ]
+          : [doneBytes('le')],
+      granted,
+    );
+    const conn = await open(server);
+    const result = await conn.executeMany('insert t values (?)', [[1], [2]], { errors: 'report' });
+    expect(result).toMatchObject({ rowCounts: [0], rowsRun: 1 });
+    expect(sent(server)).toEqual(['insert t values (@p1)']);
     await conn.close();
   });
 

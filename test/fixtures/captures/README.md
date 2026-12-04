@@ -75,6 +75,20 @@ try, until one showed (a password is in none: the logins encrypt it).
 | `driver/cancel-language-discarded-ase157.jsonl` | the same | 15.7 cuts the request short (a lone `DONE(ATTN)` 90 ms later) and throws the next language command away |
 | `driver/cancel-stray-done-ase157.jsonl` | the same | 15.7 sends a `DONE` nobody asked for after the `DONE(ATTN)`; both probes are then answered |
 
+The driver's `executeMany()` (M9.2, 03 §2.4): `execute-many-ase160.jsonl`
+and `execute-many-ase157.jsonl`, one connection each running the same 14
+batches (`{ errors: 'report' }`) into `#t (id int primary key, v
+varchar(20) null)` and a table `batch_trig` whose insert trigger raises
+error 20001 for id 2 and rolls back for id 12: rows that all run; a
+duplicate key in row 1; a conversion error in row 1 (`convert(int, ?)`); a
+missing table (208) and column (207); a syntax error (102); a `select`
+(16816); an `update` counting 3 and 0 rows; the trigger's `raiserror` and
+its `rollback transaction`; under `set nocount on`, the missing table and
+the duplicate key again; and inside `begin tran`, the duplicate key (the
+transaction stays open) and the conversion error (it is rolled back).
+`test/unit/session/batch.test.ts` checks the row counts and errors read
+from each, and `test/unit/execute-many.test.ts` replays them.
+
 Notes:
 - Each file holds one connection (`conn: 1`) from login to logout. jConnect
   runs `sp_mda` and other bootstrap RPCs after login, so its files are

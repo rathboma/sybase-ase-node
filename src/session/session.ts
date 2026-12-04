@@ -194,6 +194,8 @@ interface BatchHooks {
   observe(token: Token): void;
   /** Before message `index` is sent: false sends no more. */
   proceed(index: number): boolean;
+  /** The server stopped the batch before its last row. */
+  stopped(): boolean;
 }
 
 /**
@@ -332,6 +334,11 @@ interface PendingResponse {
   readonly inTransaction: boolean;
   /** The cancel under way, once an attention has been sent for it. */
   attention: Attention | undefined;
+  /**
+   * Asked when the response has ended: true to get back in step before
+   * the request is over, as after a cancel ({@link Session.resync}).
+   */
+  readonly resync: (() => boolean) | undefined;
 }
 
 /** A streamed request's place in the queue. */
@@ -353,8 +360,12 @@ interface Turn {
  * step whatever the server made of the attention (03 §8.4).
  */
 interface Attention {
-  /** What the request fails with once the cancel is over. */
-  readonly reason: AseError;
+  /**
+   * What the request fails with once the cancel is over; `undefined` for
+   * no cancel, but a request after which the server may say more unasked
+   * ({@link Session.resync}): it then succeeds.
+   */
+  readonly reason: AseError | undefined;
   /** Closes the connection if the cancel takes too long. */
   readonly timer: NodeJS.Timeout | undefined;
   /** The acknowledgement is in: a DONE with ATTN, or a packet with ATTNACK. */
@@ -750,6 +761,7 @@ export class Session {
     };
     const hooks: BatchHooks = {
       observe: (token) => tracker.push(token),
+      stopped: () => tracker.stopped,
       proceed: (index) => {
         if (tracker.stopped) return false;
         const first = starts[index] as number;
@@ -900,7 +912,13 @@ export class Session {
               // of it, or during the message before): not sent after all.
               if (turn.cancelled !== undefined) throw turn.cancelled;
               if (batch !== undefined && !batch.proceed(index)) break;
-              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
+              // A batch the server stops part-way, it may not have read to
+              // its end: what it reads after may be answered (15.7).
+              const resync =
+                batch !== undefined && payload.length > this.currentPacketSize - HEADER_LENGTH
+                  ? () => batch.stopped()
+                  : undefined;
+              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn, resync);
               if (timer === undefined && timeoutMs > 0) timer = setTimeout(timedOut, timeoutMs);
               await response;
             }
@@ -1199,6 +1217,7 @@ export class Session {
     onToken: (token: Token) => void,
     types: TypeMapping = DEFAULT_TYPE_MAPPING,
     turn?: Turn,
+    resync?: () => boolean,
   ): Promise<void> {
     if (this.currentState === 'closed') return Promise.reject(this.closedError());
     const stray = this.transport.buffered;
@@ -1220,6 +1239,7 @@ export class Session {
         turn,
         inTransaction: this.transactionOpen,
         attention: undefined,
+        resync,
       };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
@@ -1289,6 +1309,9 @@ export class Session {
       // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
       const what = last === undefined ? 'no token' : last.type;
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
+    } else if (pending.resync?.() === true) {
+      this.resync(pending);
+      return;
     }
     // Nothing may follow a response until the next request is sent (Rule
     // 2): bytes already here would be read as the start of its answer.
@@ -1319,7 +1342,38 @@ export class Session {
       pending.inTransaction &&
       !this.transactionOpen &&
       attention.ack?.tranState === TranState.ABORTED;
-    pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
+    if (attention.reason === undefined) pending.resolve();
+    else pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
+  }
+
+  /**
+   * `pending`'s response is in, but the server may say more unasked: it
+   * stopped a batch part-way, and ASE 15.7 then reads the rest of the
+   * request as a request of its own and answers it (error 3805 "Type '76'
+   * not implemented", the first byte it read in hex; LIVE, 03 §2.3), as
+   * after a cut request (§8.4). So the
+   * probes of a cancel go out, and the request is over once one is
+   * answered, what came before it dropped ({@link cancelStep}).
+   */
+  private resync(pending: PendingResponse): void {
+    const { cancelTimeoutMs } = this.config;
+    const giveUp = (): void => {
+      const late = `the server did not answer within ${cancelTimeoutMs} ms after a batch it stopped part-way, so the connection was closed`;
+      this.destroy(new AseError('ECANCEL_TIMEOUT', late));
+    };
+    const attention: Attention = {
+      reason: undefined,
+      timer: cancelTimeoutMs > 0 ? setTimeout(giveUp, cancelTimeoutMs) : undefined,
+      acked: true,
+      ack: undefined,
+      unreadable: undefined,
+      probes: [],
+      answer: undefined,
+      remaining: undefined,
+    };
+    pending.attention = attention;
+    this.probe(attention);
+    this.transport.resume();
   }
 
   /** Takes the tokens that are complete so far: to the request, or dropped once it is being cancelled. */

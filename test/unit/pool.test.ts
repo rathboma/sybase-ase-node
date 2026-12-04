@@ -513,6 +513,8 @@ describe('what the review found (M8)', () => {
     const { pool, made } = fakePool();
     await expect(pool.query(123 as never)).rejects.toBeInstanceOf(TypeError);
     await expect(pool.callProcedure('')).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.executeMany(1 as never, [])).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.executeMany('x', {} as never)).rejects.toBeInstanceOf(TypeError);
     await expect(pool.execute({} as never).collect()).rejects.toBeInstanceOf(TypeError);
     await expect(pool.transaction('x' as never)).rejects.toBeInstanceOf(TypeError);
     expect(made).toHaveLength(0);
@@ -540,6 +542,9 @@ describe('what the review found (M8)', () => {
     ).rejects.toBeInstanceOf(RangeError);
     await expect(
       pool.callProcedure('p', [], { types: { bigint: 'x' as never } }),
+    ).rejects.toBeInstanceOf(RangeError);
+    await expect(
+      pool.executeMany('insert t values (?)', [[1]], { errors: 'x' as never }),
     ).rejects.toBeInstanceOf(RangeError);
     expect(made).toHaveLength(0);
     await pool.end();
