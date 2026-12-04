@@ -99,6 +99,13 @@ export interface ParamContext {
    * named one of another size than the procedure's (03 §3.2).
    */
   readonly rpc?: boolean | undefined;
+  /**
+   * A BLOB takes the usertype of the LOB type it stands for, as in a
+   * procedure call, without `rpc`'s precision rule: a prepared statement's
+   * execution, whose parameters are positional and need the usertypes as
+   * a call's do (LIVE, 03 §4.3). Default: `rpc`.
+   */
+  readonly lobUserTypes?: boolean | undefined;
 }
 
 /** A parameter, encoded: its PARAMFMT entry and its value as PARAMS carries it. */
@@ -259,7 +266,7 @@ export function frameParam(
 ): EncodedParam {
   const { info, data } = encoded;
   let { userType = 0 } = encoded;
-  if (ctx.rpc && info.dataType === DataType.BLOB) {
+  if ((ctx.lobUserTypes ?? ctx.rpc) && info.dataType === DataType.BLOB) {
     userType = RPC_BLOB_USERTYPES.get(info.blobType ?? 0) ?? userType;
   }
   if (ctx.granted !== undefined) checkGranted(info, userType, ctx.granted);

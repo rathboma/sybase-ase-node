@@ -37,7 +37,7 @@ const token = (request: string, response: string): CapabilityToken => ({
 describe('the canonical capability set (01 §5.4)', () => {
   it('has the documented masks', () => {
     expect(encodeCapabilityMask(CANONICAL_CAPABILITIES.request).toString('hex')).toBe(
-      '000860f98185ea9e6101ffffff96',
+      '010860f98185ea9e6101ffffff96',
     );
     expect(encodeCapabilityMask(CANONICAL_CAPABILITIES.response).toString('hex')).toBe(
       '0000000000080000000200000000',
@@ -47,7 +47,7 @@ describe('the canonical capability set (01 §5.4)', () => {
   it('is the documented bits', () => {
     expect(sorted(CANONICAL_CAPABILITIES.request)).toEqual([
       ...[1, 2, 4, 7, 8, 9, ...range(10, 32), 40, 45, 46, 49, 50, 51, 52, 55, 57, 59],
-      ...[...range(61, 64), 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 99],
+      ...[...range(61, 64), 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 99, 104],
     ]);
     expect(sorted(CANONICAL_CAPABILITIES.response)).toEqual([33, 67]);
   });
@@ -75,11 +75,12 @@ describe('the canonical capability set (01 §5.4)', () => {
     expect(CANONICAL_CAPABILITIES.response.has(ResponseCapability.RES_NOXNLDATA)).toBe(false);
   });
 
-  it('is what ASE 16 granted, less MSTMT and BITN (01 §5.4)', () => {
-    // The echo recorded with tools/tdsprobe on 2026-10-12, and with bit 99
-    // (REQ_LANG_BATCH) on 2026-12-04 (16.0 SP03 and 15.7 alike).
+  it('is what ASE 16.0 and 15.7 granted, less MSTMT and BITN (01 §5.4)', () => {
+    // The echo recorded with tools/tdsprobe on 2026-10-12, and with bits 99
+    // (REQ_LANG_BATCH) and 104 (DYNAMIC_SUPPRESS_PARAMFMT) by the driver on
+    // both servers on 2026-12-04.
     const echo = capabilitiesFromToken(
-      token('000860f98185ea9a6101ffffff86', '0000000000080000000200000000'),
+      token('010860f98185ea9a6101ffffff86', '0000000000080000000200000000'),
     );
     const R = RequestCapability;
     expect(sorted(echo.request)).toEqual(

@@ -40,6 +40,8 @@ import { isStatement, type Statement } from './sql/statement.ts';
  * left open and goes back to the pool's database after a `use`; `none`
  * leaves the session as it is; a function does `rollback`'s work and then
  * its own, with the connection (to drop temp tables, set options back).
+ * Whatever the mode, the statements the holder prepared and didn't close
+ * are deallocated first.
  */
 export type ReleaseMode = 'rollback' | 'none' | ((connection: PooledConnection) => Promise<void>);
 
@@ -658,6 +660,9 @@ export class Pool implements AsyncDisposable {
     }
     const onRelease = fresh ? 'rollback' : this.config.onRelease;
     try {
+      // Whatever onRelease: the holder's statements are no one else's, and
+      // would pile up on the server for the session's life (03 §4.3).
+      await session.deallocateAll();
       if (onRelease !== 'none') {
         await resetSession(session, member.database);
         if (typeof onRelease === 'function') {
@@ -671,6 +676,8 @@ export class Pool implements AsyncDisposable {
             void resetter.release();
           }
           await session.drain();
+          // Its own statements too: the next holder inherits none.
+          await session.deallocateAll();
         }
         if (!isClosed(session) && session.inTransaction) {
           throw new AseError('ETRANSACTION', 'a transaction was still open after the reset');
