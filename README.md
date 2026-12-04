@@ -236,6 +236,26 @@ then `EPOOL_TIMEOUT`). Idle connections beyond `min` close after
 `idleTimeoutMs`; `maxLifetimeMs` retires old ones; `validate: 'onAcquire'`
 pings an idle connection before handing it out.
 
+## COMPUTE rows
+
+A `select` with a `compute` clause returns its totals as result sets of
+their own, in the order the server sends them, as jConnect does: the rows
+of a group, a result set holding its totals, the next group's rows, and
+so on. A totals result set has `compute` set, its columns named as the
+clause wrote them:
+
+```ts
+const r = await conn.query('select type, price from titles order by type compute sum(price) by type');
+for (const set of r.resultSets) {
+  if (set.compute) console.log('subtotal by', set.compute.by, set.rows[0]); // { 'sum(price)': '...' }
+  else console.log(set.rows);
+}
+```
+
+`result.rows` still holds every row of the first select, its groups
+together. `execute()` gives each result set a `columns` event with the
+same `compute`.
+
 ## Values
 
 Values come back exact by default: `bigint` for 64-bit integers, strings

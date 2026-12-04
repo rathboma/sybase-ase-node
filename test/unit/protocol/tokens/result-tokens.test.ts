@@ -466,6 +466,53 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
       ]);
     });
 
+    // `compute max(u), count(u)` over a unichar(5) u: the unichar's 4-byte
+    // length is counted as one byte, so the declared length is 3 short (LIVE).
+    const unicharBody = (w: ByteWriter) => {
+      w.u16(1).u8(2);
+      w.u8(AltOperator.MAX).u8(1).i32(34).u8(DataType.LONGBINARY).u32(10).u8(0);
+      w.u8(AltOperator.COUNT_BIG).u8(1).i32(34).u8(DataType.INT8).u8(0);
+      w.u8(0);
+    };
+    const withLength = (delta: number, padding = 0) => {
+      const whole = token(TokenCode.ALTFMT, (w) => {
+        unicharBody(w);
+        for (let i = 0; i < padding; i++) w.u8(0xee);
+      });
+      const length = whole.length - 3 + delta;
+      if (order === 'le') whole.writeUInt16LE(length, 1);
+      else whole.writeUInt16BE(length, 1);
+      return whole;
+    };
+    const unicharFmt = rowFmt({
+      name: 'u',
+      userType: 34,
+      dataType: DataType.LONGBINARY,
+      info: (w) => w.u32(10),
+    });
+    const afterIt = [row((w) => w.u32(0)), altRow(1, (w) => w.u32(0).i64(3n))];
+
+    it('reads an ALTFMT whose length falls short, as ASE sends one with a 4-byte length field', () => {
+      const tokens = parse(unicharFmt, withLength(-3), ...afterIt);
+      expect(tokens[1]).toMatchObject({
+        type: 'ALTFMT',
+        columns: [
+          { operator: AltOperator.MAX, userType: 34, dataType: DataType.LONGBINARY, length: 10 },
+          { operator: AltOperator.COUNT_BIG, dataType: DataType.INT8 },
+        ],
+        by: [],
+      });
+      expect(tokens.slice(2)).toEqual([
+        { type: 'ROW', values: [null] },
+        { type: 'ALTROW', id: 1, values: [null, 3n] },
+      ]);
+    });
+
+    it('skips what an ALTFMT declares past its content', () => {
+      const tokens = parse(unicharFmt, withLength(0, 3), ...afterIt);
+      expect(tokens.map((t) => t.type)).toEqual(['ROWFMT', 'ALTFMT', 'ROW', 'ALTROW']);
+    });
+
     it('rejects an ALTROW whose compute id has no ALTFMT', () => {
       expectProtocolError(
         () =>
