@@ -747,7 +747,7 @@ npm run build              # tsdown: dual ESM + CJS with .d.mts/.d.cts in dist/
 npm run lint               # Biome lint + format check (npm run format to fix)
 npm run typecheck          # TypeScript 7, no emit
 npm test                   # unit tests (Vitest), no server needed
-npm run check:package      # build, then publint and arethetypeswrong
+npm run check:package      # build, publint, arethetypeswrong, then pack, install and load it
 npm run docs:api           # the API reference, into api-docs/ (warnings fail it)
 ```
 
@@ -778,6 +778,12 @@ corpus of queries (Java 17+; see [`docs/TESTING.md`](https://github.com/rathboma
 tools/dev-setup.sh --jconnect                  # extracts jConnect once (a 3.3 GB pull)
 RUN_DIFFERENTIAL=1 npm run test:differential
 ```
+
+Releases: bump the version and push the tag (`npm version 1.2.3 && git
+push --follow-tags`, from `main`).
+[`release.yml`](https://github.com/rathboma/sybase-ase-node/blob/main/.github/workflows/release.yml)
+runs CI, checks the tag matches `package.json`, and publishes to npm
+(`next` for a prerelease such as `1.3.0-beta.1`, else `latest`).
 
 Contributors (human or AI) should start with
 [`CLAUDE.md`](https://github.com/rathboma/sybase-ase-node/blob/main/CLAUDE.md).

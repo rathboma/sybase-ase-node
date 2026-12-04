@@ -46,7 +46,9 @@
   "types": "./dist/index.d.cts",
   "files": [
     "dist",
-    "debug"
+    "debug",
+    "NOTICE",
+    "CHANGELOG.md"
   ],
   "sideEffects": false,
   "engines": {
@@ -70,7 +72,7 @@
     "test:differential": "vitest run --project differential",
     "test:fuzz": "vitest run --project unit test/unit/fuzz",
     "test:watch": "vitest --project unit",
-    "check:package": "npm run build && publint && attw --pack .",
+    "check:package": "npm run build && publint && attw --pack . && node tools/check-pack.mjs",
     "docs:api": "npm ci --prefix tools/typedoc --no-audit --no-fund && node tools/typedoc/node_modules/typedoc/bin/typedoc",
     "bench": "node bench/run.ts",
     "bench:inserts": "node bench/inserts.ts",

@@ -1,0 +1,79 @@
+# Publishes to npm when a version tag (v1.2.3, v1.3.0-beta.1) is pushed:
+#
+#   npm version 1.2.3 && git push --follow-tags   (or tag a commit on main)
+#
+# Runs every CI job first (ci.yml: lint, types, package checks, unit and
+# integration tests), checks that the tag matches package.json and is on
+# main, then publishes. A prerelease version (anything with a `-`) goes to
+# the `next` dist-tag, everything else to `latest`.
+#
+# Authentication: npm trusted publishing (OIDC), no secret. Configured on
+# npmjs.com under the package's Settings > Trusted publisher: GitHub Actions,
+# user `rathboma`, repository `sybase-ase-node`, workflow `release.yml`, no
+# environment, with direct `npm publish` allowed. If that isn't set up, npm
+# falls back to an `NPM_TOKEN` repository secret, when there is one.
+# npm adds a provenance statement by itself with trusted publishing, but only while this
+# repository is public: npm refuses provenance from a private repository.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish to npm
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - name: Check the tag
+        id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json version $version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points at a commit that isn't on main"
+            exit 1
+          fi
+          case "$version" in
+            *-*) echo "dist_tag=next" >> "$GITHUB_OUTPUT" ;;
+            *) echo "dist_tag=latest" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - run: npm ci
+      - name: Build and check the package
+        run: npm run check:package
+      - name: Publish ${{ github.ref_name }} (dist-tag ${{ steps.version.outputs.dist_tag }})
+        run: npm publish --access public --tag "${{ steps.version.outputs.dist_tag }}"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # A token publish (no OIDC) only gets provenance when asked; npm
+          # refuses it from a private repository, so only ask when public.
+          NPM_CONFIG_PROVENANCE: ${{ !github.event.repository.private }}

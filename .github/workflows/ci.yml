@@ -8,6 +8,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # release.yml runs every job here before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
