@@ -15,8 +15,9 @@ bridge and no ODBC/FreeTDS.
 > Any request can be cancelled or timed out, leaving the connection
 > usable. `conn.transaction(fn)` runs a transaction, and `createPool()`
 > shares connections. `tls` connects to a server's SSL port. A `debug`
-> hook and diagnostics_channel tracing show what goes on. Prepared
-> statements come in a later milestone. Nothing is published yet. See
+> hook and diagnostics_channel tracing show what goes on.
+> `conn.prepare(sql)` prepares a statement on the server for repeated
+> execution. Nothing is published yet. See
 > [`docs/PLAN.md`](docs/PLAN.md) for the milestones.
 
 ## Why
@@ -131,6 +132,34 @@ procedure's precision and scale (ASE 16.0 misreads a named one of another
 size). Leave a named parameter out, or `undefined`, for its default. An
 error inside the procedure rejects with a `ServerError` naming the
 procedure and line, once the whole response is in.
+
+## Prepared statements
+
+`prepare()` compiles a statement on the server once (ASE makes it a
+temporary procedure), then each execution sends only its values: for a
+statement run many times, such as an insert in a loop.
+
+```ts
+await using insert = await conn.prepare('insert orders (customer, total) values (?, ?)');
+for (const order of orders) {
+  await insert.query([order.customer, { type: sql.Decimal(10, 2), value: order.total }]);
+}
+// close()d at the end of the scope: the statement is deallocated
+
+const byId = await conn.prepare('select * from orders where id = :id');
+const { rows } = await byId.query({ id: 42 });
+```
+
+Placeholders are `?` or `:name`, but ASE takes them only where it can tell
+their type: in a WHERE clause, an UPDATE's SET and an INSERT's VALUES.
+Anywhere else (`select ? as a`) the prepare is refused (error 7332) and
+rejects with that `ServerError`; use `query()`, whose parameters go
+anywhere. The tables a statement names, temp tables too, must exist when
+it is prepared. `ps.parameters` has the type the server inferred for each
+placeholder and `ps.columns` the result set it describes; `ps.execute()`
+streams as `conn.execute()` does. A statement belongs to its connection:
+it is deallocated by `close()`, when the connection closes, and when a
+pooled connection is released.
 
 ## Transactions
 

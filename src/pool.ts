@@ -38,6 +38,8 @@ import { isStatement, type Statement } from './sql/statement.ts';
  * left open and goes back to the pool's database after a `use`; `none`
  * leaves the session as it is; a function does `rollback`'s work and then
  * its own, with the connection (to drop temp tables, set options back).
+ * Whatever the mode, the statements the holder prepared and didn't close
+ * are deallocated first.
  */
 export type ReleaseMode = 'rollback' | 'none' | ((connection: PooledConnection) => Promise<void>);
 

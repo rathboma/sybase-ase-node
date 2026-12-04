@@ -498,7 +498,19 @@ DYNAMIC2: 0x62 | Length:u32 | Type:u8 | Status:u8 | IdLen:u8 | id | StmtLen:u32 
   it for non-prepare types (`go-dblib/tds/packageDynamic.go:108`, `:169`); ASE accepted both
   (LIVE L5). Send it.
 * The ACK from ASE carries no StmtLen field at all (`DYNAMIC type=0x20 status=0 id='s1'` and
-  nothing else, LIVE L5).
+  nothing else, LIVE L5). It is a DYNAMIC2 when the request was one. When the client asked for
+  request capability 104, the ACK of a PREPARE and of an EXEC has status `0x08`
+  (SUPPRESS_PARAMFMT); a DEALLOC's has 0 (LIVE, 16.0 and 15.7, M9.1; jConnect's `dml` capture
+  shows the same).
+* **SUPPRESS_PARAMFMT (status 0x08, capability 104)** leaves the PARAMFMT out of an EXEC: the
+  server reads the PARAMS by the last format sent **for that statement**, not the last one on
+  the connection (LIVE, M9.1: statement A executed with its format, then B with another, then
+  A suppressed, inserted A's values right; a language request in between changes nothing).
+  An EXEC suppressed before any execution of the statement sent a format is refused cleanly:
+  error 201 "expects parameter … Invalid pointer param number 4", RETURNSTATUS -6, then 1622
+  "Type '4' not implemented" and DONE(ERROR), the connection fine. The driver suppresses only
+  when the statement's previous execution sent exactly the same format bytes and was read to
+  its end without an error or a cancel (D47). Both servers grant 104.
 
 ### 4.2 Lifecycle as observed (LIVE L5)
 
@@ -530,6 +542,17 @@ prepare returns only the first ROWFMT at prepare time; execution returns all res
   parameterized language command, CAP-jconnect).
 * Parameters of `DYN_EXEC` **must be unnamed** — a named `@x` gave error 201 "expects
   parameter … not supplied" (the spec says names are not supported, FS p.208).
+* EXEC parameters are converted as a procedure call's **positional** ones (LIVE, M9.1, 16.0 and
+  15.7): into a `numeric(10,2)` parameter DECN(10,2), (2,1), (12,4), (38,2), (38,4) and (5,0),
+  a float and an int all stored right, in a statement that inserts and reads back by
+  `@@identity` (the shape that broke named RPC numerics on 16.0, §3.2); a varchar for a number
+  is 257. A **BLOB** parameter needs the LOB usertype (19/20/36) as in a call: with usertype 0,
+  16.0 answers 3805 "token datastream length was not correct"; with them, 30 000-character text,
+  70 000-byte image and 80 000-byte unitext values went in on both servers.
+* Prepared statements are **not transactional**: one prepared inside `begin tran` survives the
+  `rollback`, and a DEALLOC inside one isn't undone by it (LIVE, M9.1). A statement runs in the
+  database it was prepared in (prepared after `use master`, it read `master..sysdatabases`
+  after `use` back). DEALLOC of an id the server doesn't have is error 590, `DONE(ERROR)`.
 * Statement ids: up to 255 bytes accepted (200 tested, with `TDS_REQ_LARGEIDENT` 83 granted;
   the spec says 30 is "widely supported", FS p.206). Reusing a live id fails with 2010 "A
   procedure by that name already exists"; reusing after DEALLOC is fine. Ids are per
@@ -577,6 +600,9 @@ ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
 2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
    the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
    the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
+   *As built (M9.1, D47):* the driver encodes the values by inference (as jConnect does) rather
+   than coercing them to the returned PARAMFMT2, which it exposes as `ps.parameters`; and a
+   refused prepare **surfaces** its error rather than falling back.
 3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named or
    positional parameters, returning rows, return status and output parameters (M5.4, D39).
 4. Array inserts → LANGUAGE with status `0x05` (batch params) when capability 99 is granted.
