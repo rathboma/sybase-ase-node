@@ -128,3 +128,79 @@ export function valueSlices({ formats, valuesBytes }: ParamParts, order: ByteOrd
     return valuesBytes.subarray(start, start + before - reader.available());
   });
 }
+
+export interface DynamicRequestParts {
+  /** DYNAMIC2 rather than DYNAMIC. */
+  readonly wide: boolean;
+  readonly operation: number;
+  readonly status: number;
+  readonly id: string;
+  /** The statement text, as sent; empty for EXEC and DEALLOC. */
+  readonly statement: Buffer;
+  /** The DYNAMIC or DYNAMIC2 token, whole. */
+  readonly dynamicBytes: Buffer;
+  /** The PARAMFMT (or PARAMFMT2) token, whole; empty when there is none (no arguments, or suppressed). */
+  readonly formatBytes: Buffer;
+  /** The PARAMS token, whole; empty without arguments. */
+  readonly valuesBytes: Buffer;
+  /** As the format says; empty when the format was suppressed. */
+  readonly formats: readonly ParamFormat[];
+  readonly values: readonly Value[];
+}
+
+/** Splits a DYNAMIC or DYNAMIC2 message into its tokens; `undefined` for any other message. */
+export function splitDynamicRequest(
+  payload: Buffer,
+  order: ByteOrder,
+): DynamicRequestParts | undefined {
+  const u32 = (at: number) =>
+    order === 'le' ? payload.readUInt32LE(at) : payload.readUInt32BE(at);
+  const u16 = (at: number) =>
+    order === 'le' ? payload.readUInt16LE(at) : payload.readUInt16BE(at);
+  const code = payload[0];
+  if (code !== TokenCode.DYNAMIC && code !== TokenCode.DYNAMIC2) return undefined;
+  const wide = code === TokenCode.DYNAMIC2;
+  const bodyAt = wide ? 5 : 3;
+  const end = bodyAt + (wide ? u32(1) : u16(1));
+  const operation = payload[bodyAt] as number;
+  const status = payload[bodyAt + 1] as number;
+  const idLength = payload[bodyAt + 2] as number;
+  const id = payload.subarray(bodyAt + 3, bodyAt + 3 + idLength).toString('latin1');
+  const lengthAt = bodyAt + 3 + idLength;
+  const statementLength = wide ? u32(lengthAt) : u16(lengthAt);
+  const statementAt = lengthAt + (wide ? 4 : 2);
+  const statement = payload.subarray(statementAt, statementAt + statementLength);
+  if (statementAt + statementLength !== end) throw new Error('the DYNAMIC length is off');
+  const dynamicBytes = payload.subarray(0, end);
+  const rest = payload.subarray(end);
+  if (rest.length === 0) {
+    return {
+      wide,
+      operation,
+      status,
+      id,
+      statement,
+      dynamicBytes,
+      formatBytes: rest,
+      valuesBytes: rest,
+      formats: [],
+      values: [],
+    };
+  }
+  if (rest[0] === TokenCode.PARAMS) {
+    return {
+      wide,
+      operation,
+      status,
+      id,
+      statement,
+      dynamicBytes,
+      formatBytes: rest.subarray(0, 0),
+      valuesBytes: rest,
+      formats: [],
+      values: [],
+    };
+  }
+  const params = splitParams(payload, end, order);
+  return { wide, operation, status, id, statement, dynamicBytes, ...params };
+}

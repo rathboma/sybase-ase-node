@@ -14,6 +14,7 @@ import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
 import { openSession, type Session } from '../../src/session/session.ts';
 import { type Capture, loadCapture } from './captures.ts';
 import { type ClientMessage, FakeServer, serverMessage } from './fake-server.ts';
+import { splitDynamicRequest } from './params.ts';
 import { doneBytes, eedBytes, envChangeBytes, loginAckBytes, optionInfoBytes } from './tokens.ts';
 
 /**
@@ -155,11 +156,18 @@ export function openWith(
   return connect({ host: 'fake', user: 'u', socket: server.socket, ...options });
 }
 
+const DYNAMIC_OPERATIONS: Readonly<Record<number, string>> = {
+  1: 'PREPARE',
+  2: 'EXEC',
+  4: 'DEALLOC',
+};
+
 /**
  * What the client sent after the login and the setup batch, in order:
  * `ATTN` for an attention, `SYNC <n>` for the probe numbered n after a
  * cancel, `LIST <option>` for an OPTIONCMD LIST, `LOGOUT`, the SQL of a
- * LANGUAGE request, `exec <procedure>` for a call.
+ * LANGUAGE request, `exec <procedure>` for a call, `PREPARE <id>`,
+ * `EXEC <id>` and `DEALLOC <id>` for dynamic requests.
  */
 export function sent(server: FakeServer): string[] {
   return server.received.slice(2).map((message) => {
@@ -169,6 +177,11 @@ export function sent(server: FakeServer): string[] {
     if (message.payload[0] === TokenCode.LOGOUT) return 'LOGOUT';
     const procedure = procedureOf(message);
     if (procedure !== undefined) return `exec ${procedure}`;
+    const dynamic = splitDynamicRequest(message.payload, 'le');
+    if (dynamic !== undefined) {
+      const what = DYNAMIC_OPERATIONS[dynamic.operation] ?? `DYNAMIC ${dynamic.operation}`;
+      return `${what} ${dynamic.id}`;
+    }
     const sql = sqlOf(message, 'le', true);
     const variable = syncVariable(sql);
     if (variable !== undefined) return `SYNC ${variable.slice(variable.lastIndexOf('_') + 1)}`;
@@ -230,6 +243,8 @@ export async function replay(
   };
   /** Held until the attention: the response to a request the capture's client cancelled. */
   let cancelled: Buffer[] | undefined;
+  /** The dynamic requests received so far, by operation. */
+  const dynamics = new Map<number, number>();
   const server = new FakeServer((message, index) => {
     if (message.type === PacketType.LOGIN) return { packets: packets(0) };
     if (isAttention(message)) {
@@ -242,6 +257,21 @@ export async function replay(
     if (option !== undefined) return { packets: serverMessage(optionInfo(option, order)) };
     if (message.payload[0] === TokenCode.LOGOUT) {
       return { packets: serverMessage([doneBytes(order)]), close: true };
+    }
+    const dynamic = splitDynamicRequest(message.payload, order);
+    if (dynamic !== undefined) {
+      // The nth request of an operation (PREPARE, EXEC, DEALLOC) gets the
+      // response to the capture's nth of it, whatever the ids.
+      const nth = dynamics.get(dynamic.operation) ?? 0;
+      dynamics.set(dynamic.operation, nth + 1);
+      const theirs = c2s
+        .map((m, at) => [splitDynamicRequest(m.payload, order)?.operation, at] as const)
+        .filter(([operation]) => operation === dynamic.operation);
+      const at = theirs[nth]?.[1];
+      if (at !== undefined) return { packets: packets(at) };
+      throw new Error(
+        `${file}: no captured response to dynamic request ${nth} of type ${dynamic.operation}`,
+      );
     }
     const procedure = procedureOf(message, order);
     if (procedure !== undefined) {

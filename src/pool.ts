@@ -636,6 +636,9 @@ export class Pool implements AsyncDisposable {
     }
     const onRelease = fresh ? 'rollback' : this.config.onRelease;
     try {
+      // Whatever onRelease: the holder's statements are no one else's, and
+      // would pile up on the server for the session's life (03 §4.3).
+      await session.deallocateAll();
       if (onRelease !== 'none') {
         await resetSession(session, member.database);
         if (typeof onRelease === 'function') {

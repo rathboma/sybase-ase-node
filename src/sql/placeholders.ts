@@ -301,7 +301,7 @@ function bindPositional(sql: string, scan: SqlScan, values: readonly unknown[]):
     names.push(name);
     params.push({ name, key: k, value: values[k] });
   }
-  return { sql: replace(sql, placeholders, names), params };
+  return { sql: replacePlaceholders(sql, placeholders, names), params };
 }
 
 function bindNamed(
@@ -351,7 +351,7 @@ function bindNamed(
     params.push({ name, key, value: values[key] });
   }
   const names = scan.named.map((placeholder) => nameOf.get(placeholder.name as string) as string);
-  return { sql: replace(sql, scan.named, names), params };
+  return { sql: replacePlaceholders(sql, scan.named, names), params };
 }
 
 /** Why the value for `key` isn't used, as precisely as we can tell. */
@@ -430,7 +430,7 @@ function collides(variables: ReadonlySet<string>, prefix: string, count: number)
 }
 
 /** `sql` with each placeholder replaced by its name, spaced off any word it touches. */
-function replace(
+export function replacePlaceholders(
   sql: string,
   placeholders: readonly Placeholder[],
   names: readonly string[],

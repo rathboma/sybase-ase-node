@@ -35,6 +35,7 @@ export {
   type ReleaseMode,
   type ValidateMode,
 } from './pool.ts';
+export type { ParameterMetadata, PreparedStatement } from './prepared.ts';
 export type { Capabilities } from './protocol/capabilities.ts';
 export type {
   BeginTransactionOptions,
