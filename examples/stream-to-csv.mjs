@@ -21,19 +21,16 @@ const conn = await connect({
   user: process.env.ASE_USER || 'ase_test',
   password: process.env.ASE_PASSWORD || 'ase_test_pw1',
   database: process.env.ASE_DATABASE || 'ase_node_test',
-  // Dates as JS Dates rather than strings, read as UTC.
-  types: { dateTime: 'date' },
 });
 
-/** One CSV field: quoted when it has to be, per RFC 4180. */
+/**
+ * One CSV field: quoted when it has to be, per RFC 4180. Dates and
+ * decimals arrive as exact strings (the server's wall-clock time, with no
+ * zone), so they go out as they came.
+ */
 function field(value) {
   if (value === null) return '';
-  const text =
-    value instanceof Date
-      ? value.toISOString()
-      : Buffer.isBuffer(value)
-        ? value.toString('hex')
-        : String(value);
+  const text = Buffer.isBuffer(value) ? value.toString('hex') : String(value);
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 

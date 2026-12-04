@@ -3,6 +3,10 @@
 // the system tables and ASE's sp_* procedures.
 //
 //   node examples/catalog.mjs [table]
+//
+// Given no table, it creates a demo table and procedure in the database
+// (ASE_DATABASE), describes them and drops them again; that needs
+// `create table` and `create procedure` rights there.
 
 import { connect } from 'sybase-ase-node';
 
@@ -14,11 +18,14 @@ const conn = await connect({
   database: process.env.ASE_DATABASE || 'ase_node_test',
 });
 
+// A table to describe, unless one was named. The demo objects' names
+// carry the process id, so two runs at once don't collide.
+const demo = process.argv[2] === undefined;
+const table = demo ? `example_catalog_orders_${process.pid}` : process.argv[2];
+const demoProc = `example_catalog_place_${process.pid}`;
+
 try {
-  // A table to describe, unless one was named.
-  let table = process.argv[2];
-  if (table === undefined) {
-    table = 'example_catalog_orders';
+  if (demo) {
     await conn.query(`if object_id('${table}') is not null drop table ${table}`);
     await conn.query(`
       create table ${table} (
@@ -29,11 +36,9 @@ try {
         note univarchar(200) null
       )
       create index ${table}_customer on ${table} (customer, placed desc)`);
-    await conn.query(
-      `if object_id('example_catalog_place') is not null drop procedure example_catalog_place`,
-    );
+    await conn.query(`if object_id('${demoProc}') is not null drop procedure ${demoProc}`);
     await conn.query(`
-      create procedure example_catalog_place @customer varchar(40), @total money = null
+      create procedure ${demoProc} @customer varchar(40), @total money = null
       as insert ${table} (customer, total) values (@customer, @total)`);
   }
 
@@ -80,11 +85,11 @@ try {
   // indid 0 is the table itself (no clustered index), 255 its text/image.
   const keys = await conn.query(
     `select i.name, i.indid, k.number as key_position,
-            index_col(object_name(i.id), i.indid, k.number) as column_name
-       from sysindexes i, master..spt_values k
-      where i.id = object_id(?) and i.indid between 1 and 254
+            index_col(o.name, i.indid, k.number, o.uid) as column_name
+       from sysobjects o, sysindexes i, master..spt_values k
+      where o.id = object_id(?) and i.id = o.id and i.indid between 1 and 254
         and k.type = 'P' and k.number between 1 and i.keycnt
-        and index_col(object_name(i.id), i.indid, k.number) is not null
+        and index_col(o.name, i.indid, k.number, o.uid) is not null
       order by i.indid, k.number`,
     [table],
   );
@@ -111,8 +116,8 @@ try {
 
   // A procedure's or view's source, from syscomments in pieces. The object
   // has to be in the current database.
-  if (procedures.rows.length > 0) {
-    const name = procedures.rows[0].name;
+  const name = demo ? demoProc : procedures.rows[0]?.name;
+  if (name !== undefined) {
     const text = await conn.callProcedure('sp_helptext', [name]);
     const source =
       text.resultSets
@@ -126,9 +131,9 @@ try {
   const help = await conn.callProcedure('sp_help', [table]);
   console.log(`sp_help ${table}: ${help.resultSets.length} result sets`);
 } finally {
-  if (process.argv[2] === undefined) {
-    await conn.query('drop procedure example_catalog_place').catch(() => {});
-    await conn.query('drop table example_catalog_orders').catch(() => {});
+  if (demo) {
+    await conn.query(`drop procedure ${demoProc}`).catch(() => {});
+    await conn.query(`drop table ${table}`).catch(() => {});
   }
   await conn.close();
 }

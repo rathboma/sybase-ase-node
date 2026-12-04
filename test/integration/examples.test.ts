@@ -15,7 +15,7 @@ import { describeIntegration, serverConfig } from '../helpers/server.ts';
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const examples = readdirSync(join(root, 'examples')).filter((name) => name.endsWith('.mjs'));
-const scratch = mkdtempSync(join(tmpdir(), 'ase-examples-'));
+let scratch = '';
 
 const env = {
   ...process.env,
@@ -30,7 +30,7 @@ async function example(name: string, ...args: string[]): Promise<string> {
   const { stdout } = await run(process.execPath, [join('examples', name), ...args], {
     cwd: root,
     env,
-    timeout: 60_000,
+    timeout: 25_000, // under the project's 30 s testTimeout, so the child's error shows
   });
   return stdout;
 }
@@ -39,9 +39,12 @@ describeIntegration('examples/', () => {
   beforeAll(async () => {
     // Shell out through npm so Windows finds npm.cmd.
     await run('npm', ['run', 'build'], { cwd: root, shell: process.platform === 'win32' });
+    scratch = mkdtempSync(join(tmpdir(), 'ase-examples-'));
   }, 120_000);
 
-  afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+  afterAll(() => {
+    if (scratch !== '') rmSync(scratch, { recursive: true, force: true });
+  });
 
   it('has the examples the README lists', () => {
     expect(examples.sort()).toEqual([
@@ -74,7 +77,7 @@ describeIntegration('examples/', () => {
     const out = await example('stored-procedure.mjs');
     expect(out).toContain("total: '179.91'");
     expect(out).toContain("'2': '199.90'");
-    expect(out).toContain('error 20001 in example_order_total');
+    expect(out).toMatch(/error 20001 in example_order_total_\d+ line \d+/);
   });
 
   it('transaction.mjs', async () => {
@@ -92,8 +95,9 @@ describeIntegration('examples/', () => {
 
   it('catalog.mjs', async () => {
     const out = await example('catalog.mjs');
-    expect(out).toContain('example_catalog_orders_customer: customer, placed DESC');
-    expect(out).toContain('example_catalog_place(@customer varchar, @total money)');
-    expect(out).toMatch(/sp_help example_catalog_orders: \d+ result sets/);
+    expect(out).toMatch(/example_catalog_orders_\d+_customer: customer, placed DESC/);
+    expect(out).toMatch(/example_catalog_place_\d+\(@customer varchar, @total money\)/);
+    expect(out).toMatch(/source of example_catalog_place_\d+:\ncreate procedure/);
+    expect(out).toMatch(/sp_help example_catalog_orders_\d+: \d+ result sets/);
   });
 });

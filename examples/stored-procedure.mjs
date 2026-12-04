@@ -13,13 +13,14 @@ const conn = await connect({
   database: process.env.ASE_DATABASE || 'ase_node_test',
 });
 
+// A name of its own per run, so two runs at once don't collide.
+const proc = `example_order_total_${process.pid}`;
+
 try {
   // `create procedure` takes the rest of its batch as its body: send it alone.
-  await conn.query(
-    `if object_id('example_order_total') is not null drop procedure example_order_total`,
-  );
+  await conn.query(`if object_id('${proc}') is not null drop procedure ${proc}`);
   await conn.query(`
-    create procedure example_order_total
+    create procedure ${proc}
       @order_id int,
       @discount numeric(5, 2) = 0,
       @total numeric(10, 2) output,
@@ -37,7 +38,7 @@ try {
   // Named parameters, as an object. sql.Output(type) marks an output; its
   // value comes back in outputParams under the same name. Give a numeric
   // the procedure's own precision and scale.
-  const result = await conn.callProcedure('example_order_total', {
+  const result = await conn.callProcedure(proc, {
     order_id: 42,
     discount: { type: sql.Numeric(5, 2), value: '10.00' },
     total: sql.Output(sql.Numeric(10, 2)),
@@ -49,7 +50,7 @@ try {
 
   // Positional parameters, as an array (an undefined there is NULL, not
   // the default). Outputs come back keyed by position.
-  const positional = await conn.callProcedure('example_order_total', [
+  const positional = await conn.callProcedure(proc, [
     7,
     { type: sql.Numeric(5, 2), value: '0' },
     sql.Output(sql.Numeric(10, 2)),
@@ -58,13 +59,13 @@ try {
   console.log('positional outputs:', positional.outputParams); // { '2': '199.90', '3': 2 }
 
   // System procedures return several result sets.
-  const help = await conn.callProcedure('sp_help', ['example_order_total']);
+  const help = await conn.callProcedure('sp_help', [proc]);
   console.log(`sp_help returned ${help.resultSets.length} result sets`);
 
   // An error inside the procedure rejects with a ServerError once the whole
   // response is in; the connection stays usable.
   try {
-    await conn.callProcedure('example_order_total', {
+    await conn.callProcedure(proc, {
       order_id: -1,
       total: sql.Output(sql.Numeric(10, 2)),
       lines: sql.Output(sql.Int),
@@ -75,6 +76,6 @@ try {
     console.log('return status anyway:', error.partial?.returnStatus);
   }
 } finally {
-  await conn.query('drop procedure example_order_total').catch(() => {});
+  await conn.query(`drop procedure ${proc}`).catch(() => {});
   await conn.close();
 }

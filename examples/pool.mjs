@@ -24,18 +24,26 @@ try {
       pool.query('select @@spid as spid, ? as n', [i]).then((r) => r.rows[0].spid),
     ),
   );
-  console.log('served by sessions', [...new Set(spids)].sort(), pool.stats);
+  console.log(
+    'served by sessions',
+    [...new Set(spids)].sort((a, b) => a - b),
+    pool.stats,
+  );
 
   // Hold one connection for several requests: a temp table lives on it.
   await pool.withConnection(async (conn) => {
     await conn.query('create table #scratch (n int)');
-    await conn.query(
-      'insert #scratch select number from master..spt_values where type = ? and number < 5',
-      ['P'],
-    );
-    const { rows } = await conn.query('select sum(n) as total from #scratch');
-    console.log('sum on one connection:', rows[0].total);
-    await conn.query('drop table #scratch');
+    try {
+      await conn.query(
+        'insert #scratch select number from master..spt_values where type = ? and number < 5',
+        ['P'],
+      );
+      const { rows } = await conn.query('select sum(n) as total from #scratch');
+      console.log('sum on one connection:', rows[0].total);
+    } finally {
+      // The pool doesn't drop temp tables: the next holder would find it.
+      await conn.query('drop table #scratch');
+    }
   });
 
   // `await using` gives it back at the end of the scope (Node 24+). On

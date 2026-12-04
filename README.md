@@ -124,7 +124,11 @@ most:
 in the API reference has them all.
 
 A connection runs one request at a time and queues the rest in order, so
-it is safe to share between callers. It tells you about the session:
+several callers can share one for reads. Transactions, temp tables, `use`
+and `set` belong to the connection, though: a request another caller makes
+during a `transaction()` runs inside it, and is rolled back with it. Give
+each unit of work its own connection, from a [pool](#pool). The connection
+tells you about the session:
 
 ```ts
 conn.serverInfo;     // { name: 'ASE', version: '16.0.3.2', tdsVersion: '5.0.0.0' }
@@ -190,7 +194,7 @@ await conn.query('update users set name = :name where id = :id', { id: 42, name:
 await conn.query(sql`select * from orders where total > ${{ type: sql.Decimal(10, 2), value: '99.95' }}`);
 ```
 
-The driver picks each value's type: a number as `int` or `float`, a
+The driver picks each value's type: a number as `int`, `bigint` or `float`, a
 `bigint` as `bigint`, a string as `varchar` (as `univarchar` when the
 server's charset can't hold it), a `Buffer` as `varbinary`, a `Date` as
 `bigdatetime`, a boolean as `bit`, `null` as NULL; strings and buffers of
@@ -199,6 +203,11 @@ of `sql.Int`, `sql.VarChar(20)`, `sql.Decimal(10, 2)`, `sql.Date`... or an
 ASE type name (`'univarchar'`). A value that can't be sent is an `EPARAM`
 error, before anything is sent. Parameters name values, not identifiers:
 a table or column name has to be in the SQL text.
+
+ASE doesn't convert a string to a number by itself, so a `numeric`,
+`decimal` or money value read back as a string (the default) has to go
+back with its type: `{ type: sql.Decimal(10, 2), value: row.total }`.
+As a bare string it fails with error 257.
 
 ## Streaming
 
@@ -297,7 +306,7 @@ import { IsolationLevel } from 'sybase-ase-node';
 
 const orderId = await conn.transaction(async (tx) => {
   await tx.query('insert orders (customer) values (?)', [42]);
-  const { rows } = await tx.query('select @@identity as id');   // a numeric: '1017'
+  const { rows } = await tx.query('select convert(int, @@identity) as id');
   await tx.query('insert order_lines (order_id, sku) values (?, ?)', [rows[0].id, 'A-1']);
   return rows[0].id;
 }, { isolationLevel: IsolationLevel.SERIALIZABLE });   // optional, 0-3
@@ -341,7 +350,11 @@ const { rows } = await pool.query('select * from users where id = ?', [42]);
 
 await pool.withConnection(async (conn) => {
   await conn.query('create table #work (id int)');   // a temp table lives on one connection
-  // ...
+  try {
+    // ...
+  } finally {
+    await conn.query('drop table #work');            // or the next holder finds it there
+  }
 });
 
 await using conn = await pool.acquire();      // given back at the end of the scope
@@ -400,9 +413,10 @@ local ones under `timeZone: 'local'`.
 
 ## Errors
 
-Every error the driver throws or rejects with is an `AseError` with a
-`code` to switch on. Errors the server reports are a `ServerError`, its
-subclass, with the server's fields.
+Every error from the server, the network or the data is an `AseError`
+with a `code` to switch on. Errors the server reports are a `ServerError`,
+its subclass, with the server's fields. Misuse, such as an unknown option
+or a query that isn't a string, is a plain `TypeError` or `RangeError`.
 
 ```ts
 import { isAseError, ServerError } from 'sybase-ase-node';
@@ -421,7 +435,7 @@ try {
 
 | Code | Means | The connection |
 |---|---|---|
-| `ESERVER` | the server reported an error (severity above 10): a `ServerError` | usable |
+| `ESERVER` | the server reported an error (severity above 10): a `ServerError` | usable, unless the server ended the session (severity 20 and up) |
 | `ELOGIN` | the server refused the login: a `ServerError` (4002 for a wrong password) | never opened |
 | `ECONNECT` | the TCP connection couldn't be opened | never opened |
 | `ETLS` | the TLS handshake or options failed, or a TLS port was reached without `tls` | never opened, or closed |
@@ -457,7 +471,11 @@ ASE 16.0 SP03 and 15.7:
   literal or a parameter. Trim, or store NULL, if the difference matters.
 - **No `RETURNING` or `OUTPUT`.** Read the new identity with `select
   @@identity` in the same batch or transaction, on the same connection.
-  It's a `numeric`, so it comes back as a string.
+  It's a `numeric`, so it comes back as a string; `select convert(int,
+  @@identity)` gives a number.
+- **Strings don't convert to numbers implicitly.** A string parameter
+  compared with or stored in a numeric column fails with error 257: send a
+  number, or the string with its type (`sql.Decimal(10, 2)`).
 - **No multi-row `values`.** `insert t values (1), (2)` fails: insert
   one row per statement, or `insert ... select`.
 - **`print` output is a message**, in `result.messages`, not a result set.
@@ -559,7 +577,8 @@ every `conn.query()`.
 
 [`examples/`](https://github.com/rathboma/sybase-ase-node/tree/main/examples)
 holds scripts that run against a server (the docker one by default, see
-[Development](#development)), and run in CI:
+[Development](#development)), and run in CI. They import the package by
+name, so build it first in a clone (`npm ci && npm run build`):
 
 | Script | Shows |
 |---|---|
@@ -568,10 +587,10 @@ holds scripts that run against a server (the docker one by default, see
 | [`stored-procedure.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/stored-procedure.mjs) | output parameters, return status, errors in a procedure |
 | [`transaction.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/transaction.mjs) | commit, rollback, savepoints, by hand |
 | [`pool.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/pool.mjs) | pooled queries, a held connection, a pooled transaction |
-| [`catalog.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/catalog.mjs) | what a database GUI reads: databases, tables, columns, indexes, keys, procedures and their source |
+| [`catalog.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/catalog.mjs) | what a database GUI reads: databases, tables, columns, indexes, keys, procedures and their source (given no table, it creates and drops demo objects) |
 
 ```sh
-ASE_HOST=db.example.com ASE_USER=me ASE_PASSWORD=... ASE_DATABASE=mydb node examples/catalog.mjs
+ASE_HOST=db.example.com ASE_USER=me ASE_PASSWORD=... ASE_DATABASE=mydb node examples/catalog.mjs my_table
 ```
 
 ## API reference
