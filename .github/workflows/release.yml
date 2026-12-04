@@ -12,7 +12,7 @@
 # user `rathboma`, repository `sybase-ase-node`, workflow `release.yml`, no
 # environment, with direct `npm publish` allowed. If that isn't set up, npm
 # falls back to an `NPM_TOKEN` repository secret, when there is one.
-# npm adds a provenance statement by itself under 1., but only while this
+# npm adds a provenance statement by itself with trusted publishing, but only while this
 # repository is public: npm refuses provenance from a private repository.
 name: Release
 
