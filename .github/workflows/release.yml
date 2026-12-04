@@ -1,6 +1,6 @@
 # Publishes to npm when a version tag (v1.2.3, v1.3.0-beta.1) is pushed:
 #
-#   npm version 1.2.3 && git push --follow-tags   (or tag a commit on main)
+#   bin/make-release.sh   (bumps package.json, pushes main and the tag)
 #
 # Tests aren't run here: they run before a release is cut. This checks that
 # the tag matches package.json and is on main, builds and checks the package
