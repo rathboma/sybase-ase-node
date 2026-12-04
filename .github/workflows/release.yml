@@ -7,13 +7,11 @@
 # main, then publishes. A prerelease version (anything with a `-`) goes to
 # the `next` dist-tag, everything else to `latest`.
 #
-# Authentication, in order (npm tries the first and falls back to the second):
-#   1. npm trusted publishing (OIDC): no secret. Configure it on npmjs.com
-#      under the package's Settings > Trusted publisher: GitHub Actions,
-#      user `rathboma`, repository `sybase-ase-node`, workflow `release.yml`,
-#      no environment. Only possible once the package exists on npm.
-#   2. The `NPM_TOKEN` repository secret (a granular token with publish
-#      rights), for the first release; delete it once 1. works.
+# Authentication: npm trusted publishing (OIDC), no secret. Configured on
+# npmjs.com under the package's Settings > Trusted publisher: GitHub Actions,
+# user `rathboma`, repository `sybase-ase-node`, workflow `release.yml`, no
+# environment, with direct `npm publish` allowed. If that isn't set up, npm
+# falls back to an `NPM_TOKEN` repository secret, when there is one.
 # npm adds a provenance statement by itself under 1., but only while this
 # repository is public: npm refuses provenance from a private repository.
 name: Release
