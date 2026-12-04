@@ -497,9 +497,10 @@ ASE 16.0 SP03 and 15.7:
 - **`;` is not a statement separator.** `select 1; select 2` fails with
   error 102. Separate statements in a batch with whitespace or a newline.
   `go` is an isql command, not SQL: split scripts on it yourself.
-- **Pagination** is `select top 10 ...`, or on ASE 16.0 `... order by x
-  rows limit 10 offset 20` (15.7 doesn't have it). ANSI `offset ... fetch`
-  and a bare `limit` are syntax errors.
+- **Pagination** is `select top 10 ...`, or from ASE 16.0 SP02 PL05
+  `... order by x rows limit 10 offset 20`. ANSI `offset ... fetch`, a
+  bare `limit` and `row_number() over` are syntax errors. See
+  [Paging a table](#paging-a-table).
 - **An empty string comes back as one space.** ASE stores `''` in a
   `varchar` as `' '` (and `datalength('')` is 1), whether it came as a
   literal or a parameter. Trim, or store NULL, if the difference matters.
@@ -522,6 +523,47 @@ ASE 16.0 SP03 and 15.7:
 - **Quoted identifiers are on** (`session.quotedIdentifier`), so
   `"Order Date"` is a name and strings take single quotes; `[Order Date]`
   works too.
+
+## Paging a table
+
+ASE has no paging syntax that works on every version. Checked on 16.0
+SP03, 16.0 SP02 PL02 and 15.7 ESD#1:
+
+- **`rows limit n offset m`** works from ASE 16.0 SP02 PL05. Older servers,
+  15.7 and earlier 16.0 patch levels included, reject it with error 156.
+  `@@version` doesn't always show the patch level, so try it once per
+  connection and remember the answer.
+- **`select top N`** works everywhere, but N must be a literal number (not a
+  variable or parameter), and `top` can't skip rows. For page N, ask for
+  `top (offset + limit)` and drop the first `offset` rows on the client.
+  Deep pages transfer every row before them, so stream with `execute()`.
+- **Keyset paging** (`where id > @lastId order by id` with `top`, or with
+  `set rowcount n`) is the fastest on big tables with a unique key. `set
+  rowcount` lasts for the rest of the session, so reset it with `set
+  rowcount 0`, or a pooled connection will cut short the next query too.
+- **Cursors** (`fetch absolute`) work, but `declare cursor` has to be alone
+  in its batch, so each page takes several round trips.
+
+```ts
+import { ServerError } from 'sybase-ase-node';
+
+const noRowsLimit = new WeakSet(); // connections whose server lacks it
+
+// from and orderBy are SQL text: pass only names you trust, never user input.
+async function page(conn, from, orderBy, offset, limit) {
+  if (!noRowsLimit.has(conn)) {
+    try {
+      const sql = `select * from ${from} order by ${orderBy} rows limit :limit offset :offset`;
+      return (await conn.query(sql, { limit, offset })).rows;
+    } catch (error) {
+      if (!(error instanceof ServerError) || error.number !== 156) throw error;
+      noRowsLimit.add(conn);
+    }
+  }
+  const top = Number(offset) + Number(limit); // top takes only a literal
+  return (await conn.query(`select top ${top} * from ${from} order by ${orderBy}`)).rows.slice(offset);
+}
+```
 
 ## Character sets
 
