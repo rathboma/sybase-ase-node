@@ -274,7 +274,7 @@ to add with its reason. The runner's own logic has unit tests
 |---|---|---|
 | ASE 16.0 SP03, iso_1 | `docker/docker-compose.yml` (blieusong image) | every PR (CI) |
 | ASE 16.0 SP03, utf8 | derived image (see M4 in PLAN.md) | every PR once built |
-| ASE 16.0 SP02, iso_1 | `datagrip/sybase:16.0` (3.3 GB) | nightly / manual |
+| ASE 16.0 SP02 PL02, iso_1 | `datagrip/sybase:16.0` (3.3 GB; `docker run -p 5016:5000`, server `MYSYBASE`, `sa`/`myPassword`, no test login: run with `ASE_USER=sa ASE_PASSWORD=myPassword ASE_DATABASE=tempdb`) | nightly / manual |
 | ASE 15.7 ESD#1, **utf8** | compose profile `ase157` (`datagrip/sybase:15.7`, port 5015, ~35 s boot) | every PR (CI) |
 | TLS: ASE 15.7's SSL listener (TLS 1.0) | the same container, port 5443 (profile `tls` starts it too; `docker/tls/`). Native SSL, not a proxy: the 16.0 SP03 image is Express Edition, whose license lacks SSL (docs/protocol/01 §8.1) | every PR (CI, in the 15.7 job) |
 | `net password encryption reqd = 1` | `sp_configure` in a serial integration test | every PR |
