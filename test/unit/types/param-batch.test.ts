@@ -177,33 +177,54 @@ describe('encodeParamRows: one format for every row', () => {
     );
   });
 
-  it('integers, floats and numerics: one NUMN with the most whole digits and decimals', () => {
-    const typed = { type: sql.Decimal(10, 2), value: '3.25' };
-    const decimal = sent([1, typed]);
-    // int: 10 whole digits; decimal(10, 2): 2 decimals. DECN, as every numeric was a decimal.
-    expect(decimal.format).toMatchObject({ dataType: DataType.DECN, precision: 12, scale: 2 });
-    expect(decimal.values).toEqual(['1.00', '3.25']);
-    const mixed = sent([1.5, { type: sql.Numeric(6, 3), value: '-2.125' }, 7]);
-    expect(mixed.format).toMatchObject({ dataType: DataType.NUMN, precision: 13, scale: 3 });
-    expect(mixed.values).toEqual(['1.500', '-2.125', '7.000']);
-    // A value that doesn't fit the widest type is still refused.
-    const precise = [{ type: sql.Numeric(38, 30), value: '1' }, 2 ** 40];
-    expect(eparam(column(precise))).toMatch(/^row \d, parameter \?1: .*too many digits/);
+  it('integers too big for 64 bits, with other integers: one NUMN(p, 0)', () => {
+    const { format, values } = sent([1, 2n ** 70n, -(2n ** 100n)]);
+    expect(format).toMatchObject({ dataType: DataType.NUMN, scale: 0 });
+    expect(values).toEqual(['1', String(2n ** 70n), String(-(2n ** 100n))]);
   });
 
-  it('money and smallmoney: MONEYN(8); datetime and smalldatetime: DATETIMN(8)', () => {
+  it("refuses mixes that would change a value: ASE would get what query() wouldn't send", () => {
+    // A float next to a numeric: numeric(…, 3) 0.125 into a numeric(10, 2)
+    // column is a truncation error where the float would be rounded.
+    expect(eparam(column([0.125, { type: sql.Numeric(10, 2), value: '1' }]))).toMatch(
+      /^parameter \?1: row 0 sends it as FLTN\(8\) and row 1 as NUMN\(10, 2\).*give the parameter a type/,
+    );
+    // Numerics of other scales: each is rounded to its own type when encoded.
+    expect(
+      eparam(
+        column([
+          { type: sql.Numeric(10, 2), value: '1.239' },
+          { type: sql.Numeric(5, 3), value: '1.5' },
+        ]),
+      ),
+    ).toMatch(/row 0 sends it as NUMN\(10, 2\) and row 1 as NUMN\(5, 3\)/);
+    expect(eparam(column([1, { type: sql.Decimal(10, 2), value: '3.25' }]))).toMatch(/DECN/);
+    // A typed real is rounded to single precision; smalldatetime to the minute.
+    expect(eparam(column([{ type: sql.Real, value: 0.1 }, 2.5]))).toMatch(/FLTN\(4\)/);
+    expect(
+      eparam(
+        column([
+          { type: sql.SmallDateTime, value: '2026-01-02 03:04:31' },
+          { type: sql.DateTime, value: '2026-01-02 03:04:05.5' },
+        ]),
+      ),
+    ).toMatch(/DATETIMN\(4\)/);
+    // The same type in every row is fine.
+    const same = sent([
+      { type: sql.Numeric(10, 2), value: '1.239' },
+      { type: sql.Numeric(10, 2), value: 7 },
+    ]);
+    expect(same.format).toMatchObject({ dataType: DataType.NUMN, precision: 10, scale: 2 });
+    expect(same.values).toEqual(['1.24', '7.00']);
+  });
+
+  it('money and smallmoney: MONEYN(8)', () => {
     const money = sent([
       { type: sql.SmallMoney, value: 1.5 },
       { type: sql.Money, value: '12345678.1234' },
     ]);
     expect(money.format).toMatchObject({ dataType: DataType.MONEYN, length: 8 });
     expect(money.values).toEqual(['1.5000', '12345678.1234']);
-    const dates = sent([
-      { type: sql.SmallDateTime, value: '2026-01-02 03:04' },
-      { type: sql.DateTime, value: '2026-01-02 03:04:05.5' },
-    ]);
-    expect(dates.format).toMatchObject({ dataType: DataType.DATETIMN, length: 8 });
-    expect(dates.values).toEqual(['2026-01-02 03:04:00.000', '2026-01-02 03:04:05.500']);
   });
 
   it('strings: VARCHAR at the longest length, else LONGCHAR', () => {

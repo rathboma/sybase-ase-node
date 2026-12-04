@@ -7,7 +7,7 @@
 // - query loop: `await conn.query(insert, row)` per row, each its own
 //   request and round trip.
 // - executeMany: `conn.executeMany(insert, rows)`, batched parameter rows
-//   (LANGUAGE status 0x05, 03 §2.4): a request per MiB of rows.
+//   (LANGUAGE status 0x05, 03 §2.4): a request per network packet.
 // - each again in one transaction: in autocommit ASE writes the log at
 //   every statement's commit, which can cost more than the round trip.
 // - jconnect: SAP's jConnect `PreparedStatement.addBatch()` and

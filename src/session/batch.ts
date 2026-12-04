@@ -1,9 +1,9 @@
 // Reading the response to a batched language command (`executeMany()`,
-// docs/protocol/03 §2.3): which DONE ends which row, each row's count, and
+// docs/protocol/03 §2.4): which DONE ends which row, each row's count, and
 // which row each error belongs to. The batch may go as several requests,
 // one after the other; the tracker is told where each one starts.
 //
-// What ASE 16.0 and 15.7 send (LIVE, 03 §2.3):
+// What ASE 16.0 and 15.7 send (LIVE, 03 §2.4):
 //
 // - A row that runs: `DONE(MORE|COUNT)`, the last row's without MORE.
 //   Under `set nocount on`, no COUNT.
@@ -11,19 +11,23 @@
 //   NOT NULL column): the error's EED, its extra data ended by a
 //   `DONE(MORE)` that ends no row, `EED 3621` "Command has been aborted",
 //   then the row's `DONE(ERROR|COUNT)` with count 0. The next rows run.
+//   A row aborted with severity-10 messages only (3624 truncation) has the
+//   3621 but no ERROR bit: it failed too.
 // - An error that aborts the batch (a conversion error, an arithmetic
 //   overflow): the EED, then `DONE(ERROR)` without MORE, ending the row
 //   that failed. No later row runs; a transaction open is rolled back.
 // - A trigger's statements: DONEINPROC tokens, inside the row.
-// - `rollback transaction` in a trigger: the row ends with a final DONE,
-//   no error, and no later row runs.
+// - `rollback transaction` in a trigger: the trigger's DONEINPROCs go
+//   from TranState 1 to 3, the row ends with a final DONE, no message, and
+//   no later row runs. An error in a trigger's statement ends the row the
+//   same way, its message in the row.
 // - A statement that doesn't compile (a missing table or column, a
 //   varchar for an int column): the error, then `DONE(MORE|ERROR)`
 //   without COUNT and without the 3621 a failed row has, then a final
 //   DONE, or error 16817 and `DONE(ERROR)`. No row runs. Some (a syntax
 //   error, error 16816 for anything but one DML statement) end with one
 //   `DONE(ERROR)`, as an error that aborts the batch in its first row
-//   does: those are taken for the first row's. The transaction state in
+//   does: told apart by the error (severity 15, or 16816). The transaction state in
 //   these DONEs is the one before the request, so it can't tell them
 //   apart.
 
@@ -35,6 +39,7 @@ import {
   hasMore,
   isAttentionAck,
   rowCount,
+  TranState,
 } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { BatchRowError } from '../result.ts';
@@ -42,6 +47,20 @@ import { isErrorMessage, serverMessage } from './messages.ts';
 
 /** "Command has been aborted": the server ran the row's statement and it failed. */
 const COMMAND_ABORTED = 3621;
+
+/** Error 16816: anything but a single DML statement can't take batched parameters. */
+const NOT_SINGLE_DML = 16816;
+/** Severity 15: a syntax error, found before anything runs. */
+const SYNTAX_SEVERITY = 15;
+
+const ROLLED_BACK: ServerMessage = {
+  number: 0,
+  severity: 16,
+  state: 0,
+  message:
+    "a trigger rolled the transaction back: this row's statement was undone, and no later row ran",
+  line: 0,
+};
 
 const NO_MESSAGE: ServerMessage = {
   number: 0,
@@ -70,6 +89,11 @@ export class BatchTracker {
   private last: ServerMessage | undefined;
   /** The current row's statement ran, and was aborted (message 3621). */
   private aborted = false;
+  /** The current row's first message other than 3621: what aborted it. */
+  private cause: ServerMessage | undefined;
+  /** A trigger of the current row ran in a transaction, then rolled it back. */
+  private inTrigger = false;
+  private rolledBack = false;
 
   /** A request with rows `first` to `first + count - 1` is about to be sent. */
   startRequest(first: number, count: number): void {
@@ -78,8 +102,16 @@ export class BatchTracker {
     this.ended = 0;
     this.eedData = false;
     this.rowErrorCount = 0;
+    this.resetRow();
+  }
+
+  private resetRow(): void {
+    this.rowErrorCount = 0;
     this.last = undefined;
     this.aborted = false;
+    this.cause = undefined;
+    this.inTrigger = false;
+    this.rolledBack = false;
   }
 
   /** The row being run: the index of the next row to end. */
@@ -93,11 +125,18 @@ export class BatchTracker {
       return;
     }
     if (this.stopped) return;
+    if (token.type === 'DONEINPROC' || token.type === 'DONEPROC') {
+      // A trigger's statements: in the row's transaction, unless it rolled it back.
+      if (token.tranState === TranState.IN_PROGRESS) this.inTrigger = true;
+      else if (token.tranState === TranState.ABORTED && this.inTrigger) this.rolledBack = true;
+      return;
+    }
     const message = serverMessage(token);
     if (message === undefined) return;
     if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.eedData = true;
     this.last = message;
     if (message.number === COMMAND_ABORTED) this.aborted = true;
+    else this.cause ??= message;
     if (isErrorMessage(message)) {
       this.rowErrors.push({ row: this.row, error: message });
       this.rowErrorCount += 1;
@@ -110,9 +149,9 @@ export class BatchTracker {
       return;
     }
     if (this.stopped || isAttentionAck(token)) return;
-    const failed = hasError(token);
-    const compileError = failed && hasMore(token) && rowCount(token) === undefined && !this.aborted;
-    if (compileError && this.ended === 0) {
+    const flagged = hasError(token);
+    const counted = rowCount(token) !== undefined;
+    if (this.ended === 0 && flagged && !counted && !this.aborted && this.notCompiled(token)) {
       // It never compiled: its errors are the statement's, not a row's.
       for (let i = this.rowErrors.length - this.rowErrorCount; i < this.rowErrors.length; i++) {
         this.rowErrors[i] = { row: undefined, error: (this.rowErrors[i] as BatchRowError).error };
@@ -122,21 +161,49 @@ export class BatchTracker {
       this.stopped = true;
       return;
     }
-    if (this.ended < this.count) {
-      if (failed && this.rowErrorCount === 0) {
-        this.rowErrors.push({ row: this.row, error: this.last ?? NO_MESSAGE });
-      }
-      this.rowCounts[this.row] = countOf(token, failed);
-      this.ended += 1;
-      this.rowErrorCount = 0;
-      this.last = undefined;
-      this.aborted = false;
+    if (this.ended >= this.count) return;
+    if (token.tranState === TranState.ABORTED && this.inTrigger) this.rolledBack = true;
+    const failed = flagged || this.aborted || this.rolledBack;
+    if (failed && this.rowErrorCount === 0) {
+      const error = this.aborted
+        ? (this.cause ?? this.last)
+        : this.rolledBack
+          ? ROLLED_BACK
+          : this.last;
+      this.rowErrors.push({ row: this.row, error: error ?? NO_MESSAGE });
     }
-    if (!hasMore(token) && this.ended < this.count) this.stopped = true;
+    this.rowCounts[this.row] = failed ? 0 : countOf(token);
+    this.ended += 1;
+    // The batch stopped here: before its last row, or at it with an error
+    // that aborts the batch (no 3621, no count) or a trigger's rollback,
+    // which the next request mustn't run past.
+    const stops =
+      this.ended < this.count
+        ? !hasMore(token)
+        : this.rolledBack || (!counted && !this.aborted && (flagged || this.rowErrorCount > 0));
+    this.resetRow();
+    if (stops) this.stopped = true;
+  }
+
+  /**
+   * The request failed before running a row: `DONE(MORE|ERROR)` (a
+   * missing table, a column), or one final `DONE(ERROR)` after a syntax
+   * error or 16816, which a batch-aborting error in the first row would
+   * also give but for its number.
+   */
+  private notCompiled(token: DoneToken): boolean {
+    if (hasMore(token)) return true;
+    const errors = this.rowErrors.slice(this.rowErrors.length - this.rowErrorCount);
+    return (
+      errors.length > 0 &&
+      errors.every(
+        ({ error }) => error.severity === SYNTAX_SEVERITY || error.number === NOT_SINGLE_DML,
+      )
+    );
   }
 }
 
-/** The row's count: as counted, else 0 for a failed row, -1 when the server didn't count. */
-function countOf(done: DoneToken, failed: boolean): number {
-  return rowCount(done) ?? (failed ? 0 : -1);
+/** The row's count: as counted, else -1 (the server didn't count: `set nocount on`). */
+function countOf(done: DoneToken): number {
+  return rowCount(done) ?? -1;
 }

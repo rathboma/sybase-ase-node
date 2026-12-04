@@ -10,7 +10,6 @@ import { type Connection, connect } from '../../src/connection.ts';
 import { AseError, ServerError } from '../../src/errors.ts';
 import { createPool } from '../../src/pool.ts';
 import type { BatchResult } from '../../src/result.ts';
-import { BATCH_REQUEST_BYTES } from '../../src/session/session.ts';
 import { sql } from '../../src/sql/statement.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
 
@@ -230,14 +229,16 @@ describeIntegration('executeMany()', () => {
   it('many rows go as several requests; an aborting error in one stops the ones after it', async () => {
     const conn = await connection();
     const name = await table(conn, 'id int, v varchar(1000) null');
-    const value = 'v'.repeat(1000);
-    const count = Math.ceil((2.2 * BATCH_REQUEST_BYTES) / 1000);
+    // About 18 rows to a request. (Not 1 000-byte rows, a request each: on
+    // 15.7 an abort in a request's first row ends the session, 03 §2.4.)
+    const value = 'v'.repeat(100);
+    const count = 500;
     const rows = Array.from({ length: count }, (_, i) => [String(i), value]);
     const result = await conn.executeMany(`insert ${name} values (convert(int, ?), ?)`, rows);
     expect(result.rowsRun).toBe(count);
     expect(result.rowCounts.every((c) => c === 1)).toBe(true);
     expect((await conn.query(`select count(*) as n from ${name}`)).rows).toEqual([{ n: count }]);
-    // A bad value in the first request: the second and third are never sent.
+    // A bad value in the first request: the later ones are never sent.
     await conn.query(`truncate table ${name}`);
     rows[10] = ['x', value];
     const stopped = await conn.executeMany(`insert ${name} values (convert(int, ?), ?)`, rows, {
@@ -246,6 +247,36 @@ describeIntegration('executeMany()', () => {
     expect(stopped.rowsRun).toBe(11);
     expect(errorsOf(stopped)).toEqual([[10, 249]]);
     expect((await conn.query(`select count(*) as n from ${name}`)).rows).toEqual([{ n: 10 }]);
+  });
+
+  it('row data after a row that stops the batch is never run as a request (15.7)', async () => {
+    // 15.7 reads the packets after the one where the batch stopped as
+    // requests of their own: a value laid out as a LANGUAGE token at a
+    // packet's start ran as SQL when a request spanned packets (03 §2.4).
+    const admin = await connection();
+    const target = await table(admin, 'id int');
+    const conn = await connection();
+    const name = await table(conn, 'id int, s varchar(255)');
+    const rows: string[][] = Array.from({ length: 60 }, (_, i) => [
+      i === 1 ? 'xx' : '00',
+      'a'.repeat(200),
+    ]);
+    // Row 9's value, at its 114th character: the start of the second
+    // 2048-byte packet when all 60 rows went as one request.
+    const text = Buffer.from(`insert ${target} values (42) --`);
+    const token = Buffer.alloc(6 + text.length);
+    token[0] = 0x21;
+    token.writeUInt32LE(76 + 60 * 205 - 2045, 1);
+    text.copy(token, 6);
+    const value = Buffer.from(rows[9]?.[1] as string, 'latin1');
+    token.copy(value, 114);
+    (rows[9] as string[])[1] = value.toString('latin1');
+    const result = await conn.executeMany(`insert ${name} values (convert(int, ?), ?)`, rows, {
+      errors: 'report',
+    });
+    expect(errorsOf(result)).toEqual([[1, 249]]);
+    expect(await ids(admin, target)).toEqual([]);
+    expect(conn.state).toBe('ready');
   });
 
   it("a trigger's error belongs to its row, which ran; its rollback stops the batch", async () => {
@@ -264,9 +295,32 @@ describeIntegration('executeMany()', () => {
     const rolledBack = await conn.executeMany(`insert ${name} values (?)`, [[11], [12], [13]], {
       errors: 'report',
     });
+    // The server says nothing, but the row was undone: count 0, an error.
     expect(rolledBack.rowsRun).toBe(2);
-    expect(rolledBack.rowErrors).toEqual([]);
+    expect(rolledBack.rowCounts).toEqual([1, 0]);
+    expect(errorsOf(rolledBack)).toEqual([[1, 0]]);
+    expect(rolledBack.rowErrors[0]?.error.message).toMatch(/trigger rolled the transaction back/);
     expect(await ids(conn, name)).toEqual([1, 2, 3, 11]);
+    // The state the rollback left doesn't make the next batch's rows look rolled back.
+    const after = await conn.executeMany(`insert ${name} values (?)`, [[21], [22]]);
+    expect(after.rowCounts).toEqual([1, 1]);
+    // Thrown by default; as the last row of a request too, so the next isn't sent.
+    const wide = await table(conn, 'id int, v varchar(1900)');
+    await conn.query(
+      `create trigger ${wide}_t on ${wide} for insert as
+         if exists (select 1 from inserted where id = 12) rollback transaction`,
+    );
+    const error = await conn
+      .executeMany(`insert ${wide} values (?, ?)`, [
+        [11, 'a'],
+        [12, 'a'],
+        [13, 'x'.repeat(1900)],
+      ])
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ServerError);
+    expect((error as ServerError).row).toBe(1);
+    expect(((error as ServerError).partial as BatchResult).rowsRun).toBe(2);
+    expect(await ids(conn, wide)).toEqual([11]);
   });
 
   it('under set nocount on: -1 for the rows that ran, 0 for a failed one', async () => {

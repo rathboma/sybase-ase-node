@@ -7,13 +7,12 @@ import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { describe, expect, expectTypeOf, it, onTestFinished } from 'vitest';
 import type { Connection } from '../../src/connection.ts';
 import type { QueryTraceContext } from '../../src/diagnostics.ts';
-import { ServerError } from '../../src/errors.ts';
+import { type AseError, ServerError } from '../../src/errors.ts';
 import { CANONICAL_CAPABILITIES, RequestCapability } from '../../src/protocol/capabilities.ts';
 import { PacketType } from '../../src/protocol/packet.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../src/protocol/tokens/eed.ts';
 import type { BatchResult } from '../../src/result.ts';
-import { BATCH_REQUEST_BYTES } from '../../src/session/session.ts';
 import { DataType } from '../../src/types/datatypes.ts';
 import { sqlTypes as sql } from '../../src/types/param-types.ts';
 import {
@@ -23,7 +22,6 @@ import {
   type ScriptedLogin,
   scripted,
   sent,
-  syncAnswer,
 } from '../helpers/connections.ts';
 import type { ClientMessage, FakeServer } from '../helpers/fake-server.ts';
 import { splitBatchRequest } from '../helpers/params.ts';
@@ -158,9 +156,9 @@ describe('executeMany()', () => {
     );
     expect(await failure(conn.executeMany('x', 'nope' as never))).toBeInstanceOf(TypeError);
     expect(await failure(conn.executeMany(5 as never, []))).toBeInstanceOf(TypeError);
-    expect(await failure(conn.executeMany('insert t values (?)', [5 as never]))).toBeInstanceOf(
-      TypeError,
-    );
+    const notARow = await failure(conn.executeMany('insert t values (?)', [[1], 5 as never]));
+    expect(notARow).toBeInstanceOf(TypeError);
+    expect(notARow.message).toMatch(/^row 1: /);
     expect(sent(server)).toEqual([]);
     expect((await conn.executeMany('insert t values (?)', [[1]])).rowCounts).toEqual([1]);
     await conn.close();
@@ -211,23 +209,27 @@ describe('executeMany()', () => {
     await conn.close();
   });
 
-  it('many rows go as several requests, one after the other; row indexes run on', async () => {
+  it('many rows go as requests of one packet each, one after the other; row indexes run on', async () => {
     const server = batchServer();
     const conn = await open(server);
-    const value = 'x'.repeat(1000);
-    const count = Math.ceil((2.5 * BATCH_REQUEST_BYTES) / 1000);
-    const rows = Array.from({ length: count }, (_, i) => [i, value]);
+    const rows: unknown[][] = Array.from({ length: 300 }, (_, i) => [i, 'x'.repeat(i % 90)]);
+    // A row bigger than a packet goes alone.
+    rows[150] = [150, 'y'.repeat(5000)];
     const result = await conn.executeMany('insert t values (?, ?)', rows);
-    expect(result.rowCounts).toHaveLength(count);
-    expect(result.rowsRun).toBe(count);
+    expect(result.rowCounts).toHaveLength(300);
+    expect(result.rowsRun).toBe(300);
     const requests = batchRequests(server);
-    expect(requests).toHaveLength(3);
+    expect(requests.length).toBeGreaterThan(5);
     // One format for all of them, each request's rows under it, in order.
     expect(new Set(requests.map((r) => JSON.stringify(r.formats))).size).toBe(1);
     expect(requests.flatMap((r) => r.rows.map((row) => row[0]))).toEqual(rows.map(([i]) => i));
-    for (const r of server.received.filter((m) => m.payload[5] === 0x05)) {
-      expect(r.payload.length).toBeLessThan(BATCH_REQUEST_BYTES + 1000);
+    // Each fits in one packet (2048 bytes, the header 8), but the big row's, alone.
+    const messages = server.received.filter((m) => m.payload[5] === 0x05);
+    for (const [k, m] of messages.entries()) {
+      const alone = requests[k]?.rows.length === 1 && requests[k]?.rows[0]?.[0] === 150;
+      if (!alone) expect(m.payload.length).toBeLessThanOrEqual(2048 - 8);
     }
+    expect(requests.some((r) => r.rows.length === 1 && r.rows[0]?.[0] === 150)).toBe(true);
     await conn.close();
   });
 
@@ -244,7 +246,7 @@ describe('executeMany()', () => {
       ];
     }, granted);
     const conn = await open(server);
-    const rows = Array.from({ length: 2500 }, (_, i) => [i, 'x'.repeat(1000)]);
+    const rows = Array.from({ length: 200 }, (_, i) => [i, 'x'.repeat(100)]);
     const result = await conn.executeMany('insert t values (?, ?)', rows, { errors: 'report' });
     expect(batches).toBe(1);
     expect(result).toMatchObject({ rowCounts: [1, 0], rowsRun: 2 });
@@ -254,52 +256,26 @@ describe('executeMany()', () => {
     await conn.close();
   });
 
-  it('a request of many packets that stops short: the rest of it may be answered, so it resyncs (15.7)', async () => {
-    // ASE 15.7 reads what follows the row that stopped the batch as a new
-    // request and answers it (3805 "Type '76' not implemented"): a probe goes
-    // out, and that answer is dropped up to the probe's.
-    const stop = (): Buffer[] => [
-      doneBytes('le', MORE | COUNT, 1),
-      eedBytes('le', { number: 249, severity: 16, message: 'bad' }),
-      doneBytes('le', ERROR, 0, { tranState: 3 }),
-    ];
-    const server = scripted(
-      (sql, message) =>
-        message.payload[5] === 0x05
-          ? stop()
-          : sql === 'select 1'
-            ? [doneBytes('le', COUNT, 1)]
-            : [doneBytes('le')],
-      {
-        ...granted,
-        // That answer comes before the probe's, so a second probe goes out,
-        // as after any stray response (cancel.test.ts); both are answered.
-        probe: (n, sql) => [
-          ...(n === 0
-            ? [
-                [
-                  eedBytes('le', {
-                    number: 3805,
-                    severity: 16,
-                    message: "Type '76' not implemented.",
-                  }),
-                  doneBytes('le', ERROR),
-                ],
-              ]
-            : []),
-          syncAnswer(sql),
-        ],
-      },
-    );
+  it("a request whose last row aborts the batch: the next isn't sent", async () => {
+    let batches = 0;
+    const server = scripted((_, message) => {
+      if (message.payload[5] !== 0x05) return [doneBytes('le')];
+      batches += 1;
+      const rows = splitBatchRequest(message.payload, 'le').rows.length;
+      return [
+        ...Array.from({ length: rows - 1 }, () => doneBytes('le', MORE | COUNT, 1)),
+        eedBytes('le', { number: 249, severity: 16, message: 'bad' }),
+        doneBytes('le', ERROR, 0, { tranState: 3 }),
+      ];
+    }, granted);
     const conn = await open(server);
-    const rows = Array.from({ length: 10 }, (_, i) => [i, 'x'.repeat(1000)]);
+    const rows = Array.from({ length: 200 }, (_, i) => [i, 'x'.repeat(100)]);
     const result = await conn.executeMany('insert t values (?, ?)', rows, { errors: 'report' });
-    expect(result).toMatchObject({ rowCounts: [1, 0], rowsRun: 2 });
-    expect(result.rowErrors.map((e) => [e.row, e.error.number])).toEqual([[1, 249]]);
-    expect(result.messages.map((m) => m.number)).toEqual([249]);
-    expect((await conn.query('select 1')).rowCounts).toEqual([1]);
-    expect(sent(server)).toEqual(['insert t values (@p1, @p2)', 'SYNC 1', 'SYNC 2', 'select 1']);
-    expect(conn.state).toBe('ready');
+    expect(batches).toBe(1);
+    const run = result.rowsRun;
+    expect(run).toBeLessThan(200);
+    expect(result.rowErrors.map((e) => [e.row, e.error.number])).toEqual([[run - 1, 249]]);
+    expect(result.rowCounts.at(-1)).toBe(0);
     await conn.close();
   });
 
@@ -329,7 +305,8 @@ describe('executeMany()', () => {
     const after = conn.query('select 1');
     await Promise.all([batch, after]);
     const kinds = server.received.slice(2).map((m) => (m.payload[5] === 0x05 ? 'batch' : 'other'));
-    expect(kinds).toEqual(['batch', 'batch', 'batch', 'other']);
+    expect(kinds.length).toBeGreaterThan(3);
+    expect(kinds.indexOf('other')).toBe(kinds.length - 1);
     await conn.close();
   });
 
@@ -339,7 +316,7 @@ describe('executeMany()', () => {
     const server = scripted((_, message) => {
       if (message.payload[5] !== 0x05) return [doneBytes('le')];
       batches += 1;
-      if (batches === 1) setImmediate(() => controller.abort());
+      if (batches === 3) setImmediate(() => controller.abort());
       return allRun(message);
     }, granted);
     const conn = await open(server);
@@ -348,7 +325,11 @@ describe('executeMany()', () => {
       conn.executeMany('insert t values (?, ?)', rows, { signal: controller.signal }),
     );
     expect(error).toMatchObject({ code: 'ECANCEL' });
-    expect(batches).toBeLessThan(3);
+    expect(batches).toBeLessThan(5);
+    // What ran before the cancel: the first requests' rows, at least.
+    const partial = (error as AseError).partial as BatchResult;
+    expect(partial.rowsRun).toBeGreaterThanOrEqual(2);
+    expect(partial.rowCounts.every((c) => c === 1)).toBe(true);
     expect(conn.state).toBe('ready');
     expect((await conn.executeMany('insert t values (?)', [[1]])).rowCounts).toEqual([1]);
     await conn.close();

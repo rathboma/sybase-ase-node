@@ -194,15 +194,7 @@ interface BatchHooks {
   observe(token: Token): void;
   /** Before message `index` is sent: false sends no more. */
   proceed(index: number): boolean;
-  /** The server stopped the batch before its last row. */
-  stopped(): boolean;
 }
-
-/**
- * The most bytes of rows one request of a batch carries: more go in the
- * next request. A row bigger than that goes alone.
- */
-export const BATCH_REQUEST_BYTES: number = 1 << 20;
 
 /** What a SQL request produced, for the requests the driver makes itself. */
 export interface SqlResponse {
@@ -334,11 +326,6 @@ interface PendingResponse {
   readonly inTransaction: boolean;
   /** The cancel under way, once an attention has been sent for it. */
   attention: Attention | undefined;
-  /**
-   * Asked when the response has ended: true to get back in step before
-   * the request is over, as after a cancel ({@link Session.resync}).
-   */
-  readonly resync: (() => boolean) | undefined;
 }
 
 /** A streamed request's place in the queue. */
@@ -360,12 +347,8 @@ interface Turn {
  * step whatever the server made of the attention (03 §8.4).
  */
 interface Attention {
-  /**
-   * What the request fails with once the cancel is over; `undefined` for
-   * no cancel, but a request after which the server may say more unasked
-   * ({@link Session.resync}): it then succeeds.
-   */
-  readonly reason: AseError | undefined;
+  /** What the request fails with once the cancel is over. */
+  readonly reason: AseError;
   /** Closes the connection if the cancel takes too long. */
   readonly timer: NodeJS.Timeout | undefined;
   /** The acknowledgement is in: a DONE with ATTN, or a packet with ATTNACK. */
@@ -708,10 +691,9 @@ export class Session {
 
   /**
    * Runs `request.sql`, one DML statement, once per row of parameters, as
-   * a batched language command (03 §2.1): one request, or several one
-   * after the other in the same turn when the rows are many
-   * ({@link BATCH_REQUEST_BYTES}), the next sent only while every row so
-   * far ran. Resolves with each row's count and errors ({@link BatchTracker});
+   * a batched language command (03 §2.4): requests of one packet each (or
+   * of one row, when a row needs more), one after the other in the same
+   * turn, the next sent only while every row so far ran. Resolves with each row's count and errors ({@link BatchTracker});
    * with `errors: 'throw'`, rejects with a `ServerError` for the first
    * error, its `row` saying which, and the batch's result as `partial`.
    * Every row is encoded, to one format per parameter, before anything is
@@ -739,15 +721,20 @@ export class Session {
         encodeText: charset.encode,
         allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
       };
+      // A request fits in one packet, or holds one row (D47, 03 §2.4):
+      // ASE 15.7 reads the packets after the one where a row stopped the
+      // batch as requests of their own, so row data there could run as SQL.
+      const room = this.currentPacketSize - HEADER_LENGTH;
+      const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
       const payloads: Buffer[] = [];
       starts = [];
       let first = 0;
       while (first < encoded.rows.length) {
         let end = first + 1;
-        let size = (encoded.rows[first] as Buffer).length;
+        let size = header + 1 + (encoded.rows[first] as Buffer).length;
         while (end < encoded.rows.length) {
-          size += (encoded.rows[end] as Buffer).length + 1;
-          if (size > BATCH_REQUEST_BYTES) break;
+          size += 1 + (encoded.rows[end] as Buffer).length;
+          if (size > room) break;
           end += 1;
         }
         starts.push(first);
@@ -761,7 +748,6 @@ export class Session {
     };
     const hooks: BatchHooks = {
       observe: (token) => tracker.push(token),
-      stopped: () => tracker.stopped,
       proceed: (index) => {
         if (tracker.stopped) return false;
         const first = starts[index] as number;
@@ -776,23 +762,41 @@ export class Session {
       undefined,
       hooks,
     );
-    return execution.collect().then((collected) => {
-      const result: BatchResult = {
-        ...collected,
-        rowCounts: tracker.rowCounts,
-        rowsRun: tracker.rowCounts.length,
-        rowErrors: tracker.rowErrors,
-      };
-      const failure = tracker.rowErrors[0];
-      if (errors === 'throw' && failure !== undefined) {
-        throw new ServerError(failure.error, {
-          messages: collected.messages,
-          partial: result,
-          row: failure.row,
-        });
-      }
-      return result;
+    const resultOf = (collected: QueryResult<never>): BatchResult => ({
+      ...collected,
+      rowCounts: tracker.rowCounts,
+      rowsRun: tracker.rowCounts.length,
+      rowErrors: tracker.rowErrors,
     });
+    return execution.collect().then(
+      (collected) => {
+        const result = resultOf(collected);
+        const failure = tracker.rowErrors[0];
+        if (errors === 'throw' && failure !== undefined) {
+          throw new ServerError(failure.error, {
+            messages: collected.messages,
+            partial: result,
+            row: failure.row,
+          });
+        }
+        return result;
+      },
+      (error: unknown) => {
+        // Cut short (a cancel, a timeout, the connection lost): the rows
+        // counted so far ran, which the caller needs to know to go on.
+        if (
+          error instanceof AseError &&
+          !(error instanceof ServerError) &&
+          error.partial === undefined
+        ) {
+          Object.defineProperty(error, 'partial', {
+            value: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
+            enumerable: true,
+          });
+        }
+        throw error;
+      },
+    );
   }
 
   /**
@@ -912,13 +916,7 @@ export class Session {
               // of it, or during the message before): not sent after all.
               if (turn.cancelled !== undefined) throw turn.cancelled;
               if (batch !== undefined && !batch.proceed(index)) break;
-              // A batch the server stops part-way, it may not have read to
-              // its end: what it reads after may be answered (15.7).
-              const resync =
-                batch !== undefined && payload.length > this.currentPacketSize - HEADER_LENGTH
-                  ? () => batch.stopped()
-                  : undefined;
-              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn, resync);
+              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
               if (timer === undefined && timeoutMs > 0) timer = setTimeout(timedOut, timeoutMs);
               await response;
             }
@@ -1217,7 +1215,6 @@ export class Session {
     onToken: (token: Token) => void,
     types: TypeMapping = DEFAULT_TYPE_MAPPING,
     turn?: Turn,
-    resync?: () => boolean,
   ): Promise<void> {
     if (this.currentState === 'closed') return Promise.reject(this.closedError());
     const stray = this.transport.buffered;
@@ -1239,7 +1236,6 @@ export class Session {
         turn,
         inTransaction: this.transactionOpen,
         attention: undefined,
-        resync,
       };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
@@ -1309,9 +1305,6 @@ export class Session {
       // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
       const what = last === undefined ? 'no token' : last.type;
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
-    } else if (pending.resync?.() === true) {
-      this.resync(pending);
-      return;
     }
     // Nothing may follow a response until the next request is sent (Rule
     // 2): bytes already here would be read as the start of its answer.
@@ -1342,38 +1335,7 @@ export class Session {
       pending.inTransaction &&
       !this.transactionOpen &&
       attention.ack?.tranState === TranState.ABORTED;
-    if (attention.reason === undefined) pending.resolve();
-    else pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
-  }
-
-  /**
-   * `pending`'s response is in, but the server may say more unasked: it
-   * stopped a batch part-way, and ASE 15.7 then reads the rest of the
-   * request as a request of its own and answers it (error 3805 "Type '76'
-   * not implemented", the first byte it read in hex; LIVE, 03 §2.3), as
-   * after a cut request (§8.4). So the
-   * probes of a cancel go out, and the request is over once one is
-   * answered, what came before it dropped ({@link cancelStep}).
-   */
-  private resync(pending: PendingResponse): void {
-    const { cancelTimeoutMs } = this.config;
-    const giveUp = (): void => {
-      const late = `the server did not answer within ${cancelTimeoutMs} ms after a batch it stopped part-way, so the connection was closed`;
-      this.destroy(new AseError('ECANCEL_TIMEOUT', late));
-    };
-    const attention: Attention = {
-      reason: undefined,
-      timer: cancelTimeoutMs > 0 ? setTimeout(giveUp, cancelTimeoutMs) : undefined,
-      acked: true,
-      ack: undefined,
-      unreadable: undefined,
-      probes: [],
-      answer: undefined,
-      remaining: undefined,
-    };
-    pending.attention = attention;
-    this.probe(attention);
-    this.transport.resume();
+    pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
   }
 
   /** Takes the tokens that are complete so far: to the request, or dropped once it is being cancelled. */

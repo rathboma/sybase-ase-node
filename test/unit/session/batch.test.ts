@@ -50,9 +50,9 @@ const SCENARIOS: readonly Expected[] = [
     errors: [[undefined, 207]],
     stopped: true,
   },
-  // One DONE(ERROR): taken for the first row's, as an abort there looks the same.
-  { sql: 'insert #t (id) valuesx (@p1)', rowCounts: [0], errors: [[0, 102]], stopped: true },
-  { sql: 'select @p1', rowCounts: [0], errors: [[0, 16816]], stopped: true },
+  // One DONE(ERROR), as an abort in the first row gives: told apart by the error.
+  { sql: 'insert #t (id) valuesx (@p1)', rowCounts: [], errors: [[undefined, 102]], stopped: true },
+  { sql: 'select @p1', rowCounts: [], errors: [[undefined, 16816]], stopped: true },
   { sql: 'update #t set v = @p1 where id >= @p2', rowCounts: [6, 0], errors: [], stopped: false },
   // A trigger's raiserror: an error in row 1, which ran (DONEINPROC tokens inside rows).
   {
@@ -61,8 +61,9 @@ const SCENARIOS: readonly Expected[] = [
     errors: [[1, 20001]],
     stopped: false,
   },
-  // A trigger's rollback transaction stops the batch in row 1, without an error.
-  { sql: 'insert batch_trig values (@p1)', rowCounts: [1, -1], errors: [], stopped: true },
+  // A trigger's rollback transaction stops the batch in row 1, without an
+  // error from the server: the row is undone, and reported failed.
+  { sql: 'insert batch_trig values (@p1)', rowCounts: [1, 0], errors: [[1, 0]], stopped: true },
   // Under set nocount on: no COUNT bits.
   { sql: 'insert #nosuch values (@p1)', rowCounts: [], errors: [[undefined, 208]], stopped: true },
   {
@@ -138,6 +139,11 @@ const done = (status: number, count = 0, tranState = 2) =>
   doneBytes('le', status, count, { tranState });
 const error = (number: number, status = 0) =>
   eedBytes('le', { number, severity: 16, message: `error ${number}`, status });
+/** The count a scripted DONE carries, -1 without COUNT. */
+const rowCountOf = (bytes: Buffer): number => {
+  const [token] = response(bytes);
+  return token?.type === 'DONE' && (token.status & COUNT) !== 0 ? token.count : -1;
+};
 const aborted = () =>
   eedBytes('le', { number: 3621, severity: 10, message: 'Command has been aborted.' });
 
@@ -211,6 +217,53 @@ describe('BatchTracker', () => {
     ]);
     expect(tracker.rowCounts).toEqual([1]);
     expect(tracker.stopped).toBe(false);
+  });
+
+  it('a row the server aborted with only messages of severity 10 (3624, then 3621) failed', () => {
+    const truncated = eedBytes('le', { number: 3624, severity: 10, message: 'Truncation error' });
+    for (const [first, last] of [
+      [done(MORE | COUNT, 0), done(COUNT, 1)],
+      // Under nocount: -1 for the row that ran, 0 for the one that didn't.
+      [done(MORE), done(0)],
+    ]) {
+      const tracker = track([
+        { rows: 2, tokens: response(truncated, aborted(), first as Buffer, last as Buffer) },
+      ]);
+      expect(tracker.rowCounts).toEqual([0, rowCountOf(last as Buffer)]);
+      expect(errorsOf(tracker)).toEqual([[0, 3624]]);
+      expect(tracker.stopped).toBe(false);
+    }
+  });
+
+  it("a request's last row can stop the batch: an aborting error, an error in a trigger, a rollback", () => {
+    const inproc = (tranState: number) =>
+      doneBytes('le', MORE | 0x40, 0, { tranState, code: TokenCode.DONEINPROC });
+    const cases: [Buffer[], Errors][] = [
+      // A conversion error: no 3621, no count.
+      [[error(249), done(ERROR, 0, 3)], [[1, 249]]],
+      // A duplicate key in a trigger's insert: the final DONE has no count.
+      [[inproc(1), error(2601), aborted(), inproc(4), done(0, 0, 3)], [[1, 2601]]],
+      // The trigger's rollback transaction: no message at all.
+      [[inproc(1), inproc(3), done(0, 0, 3)], [[1, 0]]],
+    ];
+    for (const [tokens, errors] of cases) {
+      const tracker = track([{ rows: 2, tokens: response(done(MORE | COUNT, 1), ...tokens) }]);
+      expect(tracker.rowCounts).toEqual([1, 0]);
+      expect(errorsOf(tracker)).toEqual(errors);
+      expect(tracker.stopped).toBe(true);
+    }
+    // A DONE still in the aborted state of the request before, with no
+    // trigger rolling back in the row, is a row that ran.
+    const after = track([{ rows: 1, tokens: response(done(COUNT, 1, 3)) }]);
+    expect(after.rowCounts).toEqual([1]);
+    expect(after.stopped).toBe(false);
+    // So is a trigger's raiserror: its row ran and counted.
+    const raised = track([
+      { rows: 1, tokens: response(inproc(1), error(20001), inproc(1), done(COUNT, 1)) },
+    ]);
+    expect(raised.rowCounts).toEqual([1]);
+    expect(errorsOf(raised)).toEqual([[0, 20001]]);
+    expect(raised.stopped).toBe(false);
   });
 
   it('tokens after the batch stopped are left alone', () => {

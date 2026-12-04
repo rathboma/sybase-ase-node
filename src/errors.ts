@@ -79,6 +79,13 @@ function brandOf(value: unknown): unknown {
  */
 export class AseError extends Error {
   readonly code: AseErrorCode;
+  /**
+   * What came back before the error. On a {@link ServerError}, see there.
+   * When `executeMany()` is cut short (a cancel, a timeout, the connection
+   * lost), its `BatchResult` so far: the rows it counts ran (and, outside
+   * a transaction, committed); rows after them may have run too, unseen.
+   */
+  declare readonly partial?: QueryResult<unknown> | undefined;
 
   constructor(code: AseErrorCode, message: string, options?: ErrorOptions) {
     super(message, options);
@@ -107,7 +114,7 @@ export class ServerError extends AseError {
    * statements before the error and, when the batch went on after it,
    * those after. `messages` and `partial.messages` are the same.
    */
-  readonly partial: QueryResult<unknown> | undefined;
+  override readonly partial: QueryResult<unknown> | undefined;
   /**
    * For `executeMany()`: the index of the row whose statement failed, or
    * `undefined` when the statement failed before running any row.

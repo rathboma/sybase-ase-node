@@ -257,11 +257,19 @@ function describeFormat({ info, userType = 0 }: Encoded): string {
  * | Values | Sent as |
  * |---|---|
  * | integers (and booleans) of several sizes | the smallest integer type that holds every size; NUMN(20, 0) for signed and unsigned 64-bit |
- * | integers and floats | FLTN(8), if each integer is exact as a double |
- * | integers, floats and numerics | NUMN (DECN if all were) with the most whole digits and the most decimals; a float as the decimal it prints as |
- * | money and smallmoney | MONEYN(8); datetime and smalldatetime: DATETIMN(8) |
+ * | integers and floats, none of them typed | FLTN(8), if each integer is exact as a double |
+ * | integers and integers too big for 64 bits (NUMN(p, 0)), none of those typed | NUMN with the most digits |
+ * | money and smallmoney | MONEYN(8): both keep 4 decimals |
  * | strings | VARCHAR at the longest length, else LONGCHAR; UTF-16 (LONGBINARY usertype 35) if any one is |
  * | binaries | VARBINARY at the longest length, else LONGBINARY |
+ *
+ * Every value keeps the value it would have had on its own: no other mix
+ * is widened. A typed float, numeric or date is rounded to its type when
+ * encoded (a real to single precision, a numeric to its scale, a
+ * smalldatetime to the minute), so re-encoding it to a wider type would
+ * send a value `query()` wouldn't; a float next to a numeric would reach
+ * the column as a numeric of the float's own decimals, which ASE refuses
+ * for a narrower column (3624, truncation) where it would round a float.
  *
  * A BLOB (a string or binary over 16 384 bytes), which a batch can't
  * carry, is left for {@link refuseBlob}.
@@ -279,27 +287,22 @@ function widen(
   const has = (...names: Family[]): boolean => names.some((name) => families.has(name));
   const only = (...names: Family[]): boolean => [...families].every((f) => names.includes(f));
   let values: Encoded[] | undefined;
+  // Typed values of these kinds are rounded to their type: they are not re-encoded.
+  const pinned = rows.some(
+    ({ r, family }) => (family === 'float' || family === 'exact') && isTypedParam(params[r]?.value),
+  );
   if (only('integer')) {
     values = reencode(params, column, integerType(rows.map((row) => row.encoded)), ctx, firstRow);
-  } else if (only('integer', 'float')) {
+  } else if (only('integer', 'float') && !pinned) {
     values = reencode(params, column, { type: 'float' }, ctx, firstRow, exactAsDouble);
-  } else if (only('integer', 'float', 'exact')) {
-    // A float as the decimal it prints as, at its own precision, to size the type.
-    const formats = rows.map(({ r, encoded, family }) =>
-      family === 'float'
-        ? labelled(firstRow + r, params[r] as ParamInput, () =>
-            encodeTyped(rawValue(params[r]?.value), { type: 'numeric' }, ctx),
-          )
-        : encoded,
-    );
-    const decimal = rows.every(
-      ({ encoded, family }) => family !== 'exact' || encoded.info.dataType === DataType.DECN,
-    );
-    values = reencode(params, column, exactType(formats, decimal), ctx, firstRow);
+  } else if (
+    only('integer', 'exact') &&
+    !pinned &&
+    rows.every(({ encoded }) => (encoded.info.scale ?? 0) === 0)
+  ) {
+    values = reencode(params, column, exactType(rows.map((row) => row.encoded)), ctx, firstRow);
   } else if (only('money')) {
     values = reencode(params, column, { type: 'money' }, ctx, firstRow);
-  } else if (only('datetime')) {
-    values = reencode(params, column, { type: 'datetime' }, ctx, firstRow);
   } else if (only('char')) {
     values = widenChar(column);
   } else if (only('char', 'unichar') && has('unichar')) {
@@ -394,27 +397,20 @@ function integerType(formats: readonly Encoded[]): ResolvedType {
   return fits === undefined ? { type: 'numeric', precision: 20, scale: 0 } : { type: fits[0] };
 }
 
-/**
- * Whole digits and decimals enough for every format, integers counting
- * their range's digits: `decimal` or `numeric`, as `decimal` says.
- */
-function exactType(formats: readonly Encoded[], decimal: boolean): ResolvedType {
-  let whole = 0;
-  let scale = 0;
+/** Digits enough for every format (all of scale 0), integers counting their range's digits. */
+function exactType(formats: readonly Encoded[]): ResolvedType {
+  let digits = 1;
   for (const format of formats) {
     const { info } = format;
     if (info.dataType === DataType.NUMN || info.dataType === DataType.DECN) {
-      const s = info.scale ?? 0;
-      whole = Math.max(whole, (info.precision ?? MAX_PRECISION) - s);
-      scale = Math.max(scale, s);
+      digits = Math.max(digits, info.precision ?? MAX_PRECISION);
     } else {
       const [lo, hi] = integerRange(format);
       const widest = -lo > hi ? -lo : hi;
-      whole = Math.max(whole, widest.toString().length);
+      digits = Math.max(digits, widest.toString().length);
     }
   }
-  const precision = Math.min(MAX_PRECISION, Math.max(1, whole + scale));
-  return { type: decimal ? 'decimal' : 'numeric', precision, scale: Math.min(scale, precision) };
+  return { type: 'numeric', precision: Math.min(MAX_PRECISION, digits), scale: 0 };
 }
 
 /** BLOB, after LONGCHAR and LONGBINARY, after the short types: how far a string or binary format has grown. */

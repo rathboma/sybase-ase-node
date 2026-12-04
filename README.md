@@ -55,7 +55,7 @@ that can't be sent is an `EPARAM` error, before anything is sent.
 ## Many rows at once
 
 `executeMany()` runs one `insert`, `update` or `delete` once per row of
-values, sending the rows together (batched parameters, a request per MiB):
+values, sending the rows together (batched parameters, a request per packet):
 many times faster than a loop of `query()`, above all inside a
 transaction ([`docs/benchmarks.md`](docs/benchmarks.md#inserts)).
 
@@ -75,8 +75,13 @@ row. Either way the call rejects with a `ServerError` whose `row` is the
 failed row's index and whose `partial` has the counts; `{ errors: 'report'
 }` resolves instead, with the failures in `rowErrors`. Wrap the call in
 `conn.transaction()` for all or nothing. One type describes a parameter in
-every row: numbers or strings of different sizes are widened, but a number
-in one row and a string in another needs a type (`{ type, value }`).
+every row: integers, untyped numbers, and strings of different sizes are
+widened, but other mixes (a number and a string, numerics of two scales)
+need one type in every row (`{ type, value }`).
+
+On ASE 15.7 (ESD#1 at least) an error that aborts the batch, in the first
+row of one of its requests, makes the server end the session: a server bug
+that SAP's jConnect hits too.
 
 ## Streaming
 

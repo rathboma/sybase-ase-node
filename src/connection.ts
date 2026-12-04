@@ -509,20 +509,26 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * kind in every row. ASE runs only a single DML statement this way, and
    * refuses anything else (error 16816): no `select`, no second statement,
    * no variables. One format describes each parameter in every row, so the
-   * values of a parameter must have one: numbers of any size, or strings of
-   * any length, are widened to the widest, but a string in one row and a
-   * number in another is `EPARAM`; give that parameter a type (`{ type:
-   * sql.VarChar, value }`). A `null` takes the other rows' type. Every
-   * value is checked before anything is sent. Many rows go as several
-   * requests, one after the other, without other requests between them.
+   * values of a parameter must have one. Integers of any size, untyped
+   * numbers, and strings or buffers of any length are widened to the
+   * widest, as no value changes; any other mix is `EPARAM` (a string in
+   * one row and a number in another, a float and a typed numeric, two
+   * numerics of other scales): give that parameter one type in every row
+   * (`{ type: sql.Numeric(10, 2), value }`). A `null` takes the other rows'
+   * type. Every value is checked before anything is sent. The rows go as
+   * requests of one network packet each (a row bigger than that alone),
+   * one after the other, without other requests between them.
    *
    * Resolves with `rowCounts`, the rows each row's statement changed, by
    * row: 0 for a row that failed, -1 when the server didn't count (`set
    * nocount on`). `rowErrors` lists the failed rows by index, with the
-   * error. With `errors: 'throw'` (the default), a batch with an error
-   * rejects with a `ServerError` once the whole response is in: the first
-   * error, `row` its row's index (`undefined` when the statement failed
-   * before any row ran: a missing table, say), and `partial` the result.
+   * error: a row the server aborted with a warning only (3624, a numeric
+   * truncated) is there with that warning, and a row a trigger rolled
+   * back with a message of the driver's (number 0). With `errors: 'throw'`
+   * (the default), a batch with an error rejects with a `ServerError`
+   * once the whole response is in: the first error, `row` its row's index
+   * (`undefined` when the statement failed before any row ran: a missing
+   * table, a syntax error), and `partial` the result.
    *
    * Transactions: each row is a statement of its own. Outside a
    * transaction (and not in chained mode) each row commits as it runs, so
@@ -536,13 +542,16 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    *
    * `options.signal` and `options.timeoutMs` cancel it as they do
    * {@link query}: the rows that ran stay done (and committed, outside a
-   * transaction). Rejects as {@link query} does otherwise; `EPARAM` also
-   * when the server can't batch (it didn't grant request capability 99).
+   * transaction). The error's `partial` is then the result so far: the
+   * rows it counts ran; rows after them may have run too, unseen. Rejects
+   * as {@link query} does otherwise; `EPARAM` also when the server can't
+   * batch (it didn't grant request capability 99).
    *
-   * ASE 15.7 (ESD#1 at least) ends the session when the first row aborts
-   * the batch: a conversion error in row 0 closes the connection (error
-   * 21, "Fatal Error 706"), as it does for jConnect. Later rows, and ASE
-   * 16, are not affected.
+   * ASE 15.7 (ESD#1 at least) ends the session when the first row of a
+   * request aborts the batch: a conversion error or an overflow there
+   * closes the connection (error 21, "Fatal Error 706"), as it does for
+   * jConnect. Rows the server fails without aborting the batch (a
+   * duplicate key), and ASE 16, are not affected.
    *
    * Traced on the `sybase-ase-node:query` tracing channel.
    */
@@ -571,8 +580,13 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           if (index === 0) text = statement.sql;
           return statement.params.map(paramInput);
         } catch (error) {
-          if (!(error instanceof AseError)) throw error;
-          throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
+          if (error instanceof AseError) {
+            throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
+          }
+          if (error instanceof TypeError) {
+            throw new TypeError(`row ${index}: ${error.message}`, { cause: error });
+          }
+          throw error;
         }
       });
       request = { sql: text, rows: bound, ...resultOptions };
