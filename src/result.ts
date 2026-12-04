@@ -109,26 +109,61 @@ export interface ProcedureOptions extends RequestOptions {
   readonly recompile?: boolean | undefined;
 }
 
-/** The rows of one `select` (or other statement that returns rows). */
+/**
+ * What a result set of COMPUTE rows summarizes: a `compute` clause of the
+ * `select` whose rows come before it (03 §5.3).
+ */
+export interface ComputeInfo {
+  /** The clause's id, the same in each of its result sets. */
+  readonly id: number;
+  /**
+   * The names of the `select`'s columns in the clause's `by` list, in
+   * order: the group it sums up is the rows just before it, which share
+   * their values. Empty for a `compute` without `by`, which sums up every
+   * row.
+   */
+  readonly by: readonly string[];
+}
+
+/**
+ * The rows of one `select` (or other statement that returns rows).
+ *
+ * A `select` with a `compute` clause gives several, in the order the
+ * server sends them, as jConnect does: its rows up to a COMPUTE row, a
+ * result set of that one row with {@link compute} set, then a result set
+ * with the next rows, and so on. A `compute ... by` clause so gives a
+ * result set of rows and one of totals for each group; one without `by`,
+ * one result set of totals at the end.
+ */
 export interface ResultSet<R = Row> {
   /** The columns, without the hidden ones the server adds in browse mode. */
   readonly columns: readonly ColumnMetadata[];
   readonly rows: R[];
+  /**
+   * Set when its rows are COMPUTE rows: the totals of a `compute` clause.
+   * Its columns are the clause's aggregates, named as written (`sum(price)`).
+   */
+  readonly compute?: ComputeInfo;
 }
 
 export interface QueryResult<R = Row> {
   /**
-   * One per statement that returned rows, even none, in order. Statements
-   * that return no rows (DML, `set`, `print`...) have none.
+   * One per statement that returned rows, even none, in order, and more
+   * for a `select` with a `compute` clause (see {@link ResultSet}).
+   * Statements that return no rows (DML, `set`, `print`...) have none.
    */
   readonly resultSets: ResultSet<R>[];
-  /** The first result set's rows, or none. */
+  /**
+   * The first statement's rows, or none: its result set's, and when its
+   * `compute ... by` split them, those of every group (its COMPUTE rows
+   * aside).
+   */
   readonly rows: R[];
   /**
    * A count for each statement the server reported one for, in order,
    * statements inside procedures included: the rows changed by DML, the
-   * rows a `select` returned (its COMPUTE rows too, which `resultSets`
-   * leaves out) or assigned (`select @v = ...`), and inside a procedure
+   * rows a `select` returned (its COMPUTE rows included, in one count) or
+   * assigned (`select @v = ...`), and inside a procedure
    * statements such as `return`. Not one per statement: DDL, `set`,
    * `print` and everything under `set nocount on` give none.
    */
@@ -180,12 +215,16 @@ export interface BatchResult extends QueryResult<never> {
 
 /**
  * A result set starts (`resultSet` counts them from 0): its columns, as in
- * {@link ResultSet}. Its rows follow, up to the next `done`.
+ * {@link ResultSet}. Its rows follow, up to the next `columns` or `done`:
+ * a `select` with a `compute` clause gives several result sets before its
+ * one `done`, whose count includes every one of their rows.
  */
 export interface ColumnsEvent {
   readonly kind: 'columns';
   readonly resultSet: number;
   readonly columns: readonly ColumnMetadata[];
+  /** Set when its rows are COMPUTE rows, as in {@link ResultSet.compute}. */
+  readonly compute?: ComputeInfo;
 }
 
 /** A row of the result set `resultSet`. */
@@ -197,7 +236,7 @@ export interface RowEvent<R = Row> {
 
 /**
  * A statement, or a procedure the batch ran, ended (a DONE, DONEPROC or
- * DONEINPROC, 03 §5.5), and with it the result set it returned, if any.
+ * DONEINPROC, 03 §5.5), and with it the result sets it returned, if any.
  * Not one per statement: DDL and `set` may give none, and a statement
  * whose error carries extra data gives two.
  */

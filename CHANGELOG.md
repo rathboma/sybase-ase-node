@@ -33,6 +33,9 @@ Nothing is published to npm yet. What the first release will hold:
 - `conn.executeMany()` and `pool.executeMany()`: one `insert`, `update` or
   `delete` for many rows of values in one round trip, with per-row counts
   and errors.
+- `conn.prepare()`: prepared statements (TDS dynamic SQL), executed with
+  `query()` or `execute()` and deallocated on `close()`.
+- COMPUTE rows as result sets of their own, marked with `compute`.
 - Character sets: `utf8` by default, ASE's own single-byte charsets built
   in, multi-byte ones through `iconv-lite` or a `codec`.
 - TLS for a server's SSL port (`tls`).

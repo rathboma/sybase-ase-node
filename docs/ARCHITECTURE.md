@@ -143,7 +143,10 @@ messages). Rules:
 - A decoder for a token with a length gets a reader holding exactly the
   body, so `reader.available()` is what's left of the token, reading past
   the end is `EPROTOCOL`, and unread trailing bytes are skipped: the parser
-  always advances by the declared length.
+  always advances by the declared length. The one exception is `ALTFMT`,
+  whose length ASE undercounts for a unichar operand (03 §5.3): it is read
+  from the stream like a no-length token, then advanced to the declared
+  length if that is longer.
 - For length-prefixed tokens the parser waits until the whole body is
   buffered, so a huge token is decoded once, not re-parsed for every
   incoming packet. No-length tokens (`ROW`, `PARAMS`...) are read straight
@@ -172,7 +175,7 @@ messages). Rules:
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for names over 255 bytes, + `PARAMFMT` (or `PARAMFMT2`) + `PARAMS`, named (`@a`) or positional, outputs flagged `TDS_PARAM_RETURN` (`src/protocol/requests/rpc.ts`, D39) |
 | `executeMany(sql, rows)` | `TDS_LANGUAGE` with status `0x05` (params + batch params) + one `PARAMFMT` for every row + a `PARAMS` per row, requests of one packet each (a bigger row alone: ASE 15.7 runs what follows a stopped batch's packet as a request), sent back to back in one turn; values widened to one format per column (`src/types/param-batch.ts`), DONEs attributed to rows by `BatchTracker` (`src/session/batch.ts`); needs request capability 99 (03 §2.4, D47) |
-| `prepare(sql)` | `TDS_DYNAMIC` (0xE7 / 0x62 DYNAMIC2) prepare / execute / deallocate |
+| `prepare(sql)`, `ps.query(params)`, `ps.close()` | `TDS_DYNAMIC2` (0x62; `TDS_DYNAMIC` 0xE7 without WIDETABLE) PREPARE of `create proc <id> as <sql>`, the only PREPARE `src/protocol/requests/dynamic.ts` can build; EXEC + `PARAMFMT` + `PARAMS`, unnamed, the format left out (`SUPPRESS_PARAMFMT`, capability 104) when the statement's last execution sent the same; DEALLOC (D47) |
 | `cancel()`, an aborted `signal`, a timeout, `break` | attention packet (type 0x06), drain to `DONE` with `DONE_ATTN`, then probes (`select @sybase_ase_node_sync_<n>`, answered with error 137) until the server answers in step (03 §8.4, D41) |
 | `ping()` | `TDS_OPTIONCMD` (0xA6) LIST of one option, answered with its INFO: no SQL is parsed or run (03 §7.2) |
 | `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE` (2 s at most), then socket end |
@@ -370,6 +373,14 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   of a nested `transaction()`, the pool's reset). Objects that make
   requests (M9's prepared statements too) hold the `Connection` and reach
   the session through `live()`, so a released pooled handle stops them.
+  A `PreparedStatement` (`src/prepared.ts`) runs its executions through
+  the connection's `forRequest()` (so a `transaction()`'s connection
+  stops them with the transaction) and deallocates through its
+  `owner()`, which for a transaction's connection is the connection it
+  was given for: the statement outlives the transaction on the server.
+  The session keeps the ids it prepared and the format each last sent,
+  forgets them when it closes, and `deallocateAll()` drops them for the
+  pool's reset.
 ## Pool
 
 `src/pool.ts` (M8.2, D46). `createPool(options)` checks the connect
@@ -482,6 +493,9 @@ for await (const ev of conn.execute('select * from big', [], { highWaterMark: 50
 const p = await conn.callProcedure('order_total', { id: 42, total: sql.Output(sql.Decimal(10, 2)) });
 p.returnStatus; p.outputParams.total; p.resultSets;
 
+// Prepared statement: compiled once on the server, run with new values; deallocated on close
+await using ps = await conn.prepare('insert t (id, name) values (?, ?)');
+await ps.query([1, 'a']); ps.parameters; ps.columns;
 // Many rows, one round trip: a row count (or error, with its index) per row
 const b = await conn.executeMany('insert t (id, name) values (?, ?)', [[1, 'a'], [2, 'b']]);
 b.rowCounts; b.rowsRun; b.rowErrors;

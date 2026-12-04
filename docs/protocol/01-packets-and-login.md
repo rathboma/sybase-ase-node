@@ -402,7 +402,7 @@ Bit names follow go-dblib (`SAP_go-dblib/tds/packageCapability.go:30-137`). Mean
 | 101 | DATA_LOBLOCATOR | LOB locators | ✓ | ✓ | – | later | ✓ |
 | 102 | REQ_ROWCOUNT_FOR_SELECT | (?) DONE carries row counts for selects | – | ✓ | – | token doc | ✓ |
 | 103 | REQ_LOGPARAMS | (?) `TDS_MSG_LOGINPARAMS` (MSG 25) | – | ✓ | – | – | ✓ |
-| 104 | REQ_DYNAMIC_SUPPRESS_PARAMFMT | server may omit PARAMFMT on dynamic exec | ✓ | ✓ | – | dynamic doc | ✓ |
+| 104 | REQ_DYNAMIC_SUPPRESS_PARAMFMT | the client may omit PARAMFMT on a dynamic exec (03 §4.1) | ✓ | ✓ | – | ✓ (M9.1) | ✓ |
 | 105 | REQ_READONLY | (?) read-only connection intent (HADR) | – | – | – | – | – |
 | 106 | REQ_COMMAND_ENCRYPTION | on-demand command encryption: turns ENCRYPT3 into ENCRYPT4 (§7.2) | ✓ | – | ✓ | **no** | ✓ |
 
@@ -460,15 +460,17 @@ Bits 1-64 come from spec Table 11 (p.100-104). Bits 65-73 follow go-dblib (`SAP_
 > NOEED).
 >
 > - **Request:** {1, 2, 4, 7, 8, 9, 10-32, 40, 45, 46, 49, 50, 51, 52, 55, 57,
->   59, 61-64, 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 99}, mask
->   `000860f98185ea9e6101ffffff96`. Bit 99 (LANG_BATCH) came with M9's
->   `executeMany()`; 16.0 SP03 and 15.7 grant it (echo
->   `000860f98185ea9a6101ffffff86`, LIVE 2026-12-04), though both ran a
->   batch without it too.
+>   59, 61-64, 66, 71, 72, 79, 80, 83, 84, 85, 86, 87, 93, 94, 99, 104}, mask
+>   `010860f98185ea9e6101ffffff96`. Bit 99 (LANG_BATCH) came with M9's
+>   `executeMany()`, bit 104 (DYNAMIC_SUPPRESS_PARAMFMT) with prepared
+>   statements (03 §4.1); 16.0 SP03 and 15.7 grant both (echo
+>   `010860f98185ea9a6101ffffff86`, LIVE 2026-12-04), though both ran a
+>   batch without 99 too.
 > - **Response:** {33, 67}, mask `0000000000080000000200000000`.
 >
 > Verified live on ASE 16.0 SP03 (2026-10-12, `tools/tdsprobe`): login
-> succeeds; the server echoes request mask `000060f98185ea9a6101ffffff86`;
+> succeeds; the server echoes request mask `000060f98185ea9a6101ffffff86`
+> (`010060f98185ea9a6101ffffff86` with bit 104, on 16.0 and 15.7, 2026-12-04);
 > with client charset utf8, `bigint`, `unsigned int`, `date`, `time`,
 > `bigdatetime` and `bigtime` arrive as their native tokens (0xBF, 0x42, 0x31,
 > 0x33, 0xBB, 0xBC); and a `varchar(300)` is not truncated. Add 95/101 only

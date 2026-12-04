@@ -14,6 +14,7 @@ import { type ColInfoToken, decodeColInfo, decodeTabName, type TabNameToken } fr
 import { type CapabilityToken, decodeCapability } from './capability.ts';
 import { type ControlToken, decodeControl } from './control.ts';
 import { type DoneToken, decodeDone, decodeDoneInProc, decodeDoneProc } from './done.ts';
+import { type DynamicToken, decodeDynamic, decodeDynamic2 } from './dynamic.ts';
 import { decodeEed, type EedToken } from './eed.ts';
 import { decodeEnvChange, type EnvChangeToken } from './envchange.ts';
 import { decodeError, decodeInfo, type ErrorInfoToken } from './error-info.ts';
@@ -39,6 +40,7 @@ export type Token =
   | ColInfoToken
   | ControlToken
   | DoneToken
+  | DynamicToken
   | EedToken
   | EnvChangeToken
   | ErrorInfoToken
@@ -67,6 +69,8 @@ export const TOKEN_DECODERS: ReadonlyMap<number, TokenDecoder<Token>> = new Map<
   [TokenCode.DONE, decodeDone],
   [TokenCode.DONEINPROC, decodeDoneInProc],
   [TokenCode.DONEPROC, decodeDoneProc],
+  [TokenCode.DYNAMIC, decodeDynamic],
+  [TokenCode.DYNAMIC2, decodeDynamic2],
   [TokenCode.EED, decodeEed],
   [TokenCode.ENVCHANGE, decodeEnvChange],
   [TokenCode.ERROR, decodeError],

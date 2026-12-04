@@ -552,7 +552,19 @@ DYNAMIC2: 0x62 | Length:u32 | Type:u8 | Status:u8 | IdLen:u8 | id | StmtLen:u32 
   it for non-prepare types (`go-dblib/tds/packageDynamic.go:108`, `:169`); ASE accepted both
   (LIVE L5). Send it.
 * The ACK from ASE carries no StmtLen field at all (`DYNAMIC type=0x20 status=0 id='s1'` and
-  nothing else, LIVE L5).
+  nothing else, LIVE L5). It is a DYNAMIC2 when the request was one. When the client asked for
+  request capability 104, the ACK of a PREPARE and of an EXEC has status `0x08`
+  (SUPPRESS_PARAMFMT); a DEALLOC's has 0 (LIVE, 16.0 and 15.7, M9.1; jConnect's `dml` capture
+  shows the same).
+* **SUPPRESS_PARAMFMT (status 0x08, capability 104)** leaves the PARAMFMT out of an EXEC: the
+  server reads the PARAMS by the last format sent **for that statement**, not the last one on
+  the connection (LIVE, M9.1: statement A executed with its format, then B with another, then
+  A suppressed, inserted A's values right; a language request in between changes nothing).
+  An EXEC suppressed before any execution of the statement sent a format is refused cleanly:
+  error 201 "expects parameter … Invalid pointer param number 4", RETURNSTATUS -6, then 1622
+  "Type '4' not implemented" and DONE(ERROR), the connection fine. The driver suppresses only
+  when the statement's previous execution sent exactly the same format bytes and was read to
+  its end without an error or a cancel (D48). Both servers grant 104.
 
 ### 4.2 Lifecycle as observed (LIVE L5)
 
@@ -584,6 +596,17 @@ prepare returns only the first ROWFMT at prepare time; execution returns all res
   parameterized language command, CAP-jconnect).
 * Parameters of `DYN_EXEC` **must be unnamed** — a named `@x` gave error 201 "expects
   parameter … not supplied" (the spec says names are not supported, FS p.208).
+* EXEC parameters are converted as a procedure call's **positional** ones (LIVE, M9.1, 16.0 and
+  15.7): into a `numeric(10,2)` parameter DECN(10,2), (2,1), (12,4), (38,2), (38,4) and (5,0),
+  a float and an int all stored right, in a statement that inserts and reads back by
+  `@@identity` (the shape that broke named RPC numerics on 16.0, §3.2); a varchar for a number
+  is 257. A **BLOB** parameter needs the LOB usertype (19/20/36) as in a call: with usertype 0,
+  16.0 answers 3805 "token datastream length was not correct"; with them, 30 000-character text,
+  70 000-byte image and 80 000-byte unitext values went in on both servers.
+* Prepared statements are **not transactional**: one prepared inside `begin tran` survives the
+  `rollback`, and a DEALLOC inside one isn't undone by it (LIVE, M9.1). A statement runs in the
+  database it was prepared in (prepared after `use master`, it read `master..sysdatabases`
+  after `use` back). DEALLOC of an id the server doesn't have is error 590, `DONE(ERROR)`.
 * Statement ids: up to 255 bytes accepted (200 tested, with `TDS_REQ_LARGEIDENT` 83 granted;
   the spec says 30 is "widely supported", FS p.206). Reusing a live id fails with 2010 "A
   procedure by that name already exists"; reusing after DEALLOC is fine. Ids are per
@@ -631,6 +654,9 @@ ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
 2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
    the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
    the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
+   *As built (M9.1, D48):* the driver encodes the values by inference (as jConnect does) rather
+   than coercing them to the returned PARAMFMT2, which it exposes as `ps.parameters`; and a
+   refused prepare **surfaces** its error rather than falling back.
 3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named or
    positional parameters, returning rows, return status and output parameters (M5.4, D39).
 4. Array inserts → LANGUAGE with status `0x05` (batch params) when capability 99 is granted.
@@ -689,8 +715,8 @@ browse`).
 | ORDERBY 0xA9 | `NumCols:u16` then `NumCols × u8` column numbers (FS p.281). The count doubles as the length prefix of the class rule | after ROWFMT for any `order by` (LIVE L9), also with WIDETABLE |
 | ORDERBY2 0x22 | `Length:u32 NumCols:u16 NumCols × u16` (FS p.283) | >255 columns; not observed |
 | ALTNAME 0xA7 | `Length:u16 Id:u16`, per operator `NameLen:u8 name` | before ALTFMT (FS p.85); LIVE L9. ASE 16 sends every name empty (`a7 0400 0200 00 00` for two operators; fixtures `isql/compute`, `jconnect/browse-compute`) |
-| ALTFMT 0xA8 | `Length:u16 Id:u16 NumOps:u8`, per op `OpType:u8 OpCol:u8 UserType:i32 DataType:u8 type-info LocaleLen:u8 locale`, then `NumBy:u8` + `NumBy × u8` by-columns (FS p.77). No per-op status, so no column-status byte in ALTROW. Layout confirmed byte for byte LIVE (narrow and wide sessions): `compute count(dbid) by dbid` → `0100 01 4b 02 06000000 38 00 01 02` | COMPUTE clauses; operator codes `0x4B count, 0x4D sum, 0x4F avg, 0x51 min, 0x52 max`; `OpCol` and the by-columns are 1-based row-format columns; the usertype is the operand's (6 for a smallint `count`). All ALTNAMEs and ALTFMTs come after the ROWFMT and before ORDERBY and the first ROW; the ids need not follow the clause order (the `by` clause was id 1 although written second). ALTFMT2/ALTROW2 are spec placeholders only (FS p.83) |
-| ALTROW 0xD3 | `Id:u16` + values per ALTFMT[Id] | interleaved with ROWs; the DONE count *includes* compute rows (LIVE L9: 3 rows + 2 compute rows → count 5) |
+| ALTFMT 0xA8 | `Length:u16 Id:u16 NumOps:u8`, per op `OpType:u8 OpCol:u8 UserType:i32 DataType:u8 type-info LocaleLen:u8 locale`, then `NumBy:u8` + `NumBy × u8` by-columns (FS p.77). No per-op status, so no column-status byte in ALTROW. Layout confirmed byte for byte LIVE (narrow and wide sessions): `compute count(dbid) by dbid` → `0100 01 4b 02 06000000 38 00 01 02` | COMPUTE clauses; operator codes `0x4B count, 0x4D sum, 0x4F avg, 0x51 min, 0x52 max`; `OpCol` and the by-columns are 1-based row-format columns; the usertype is the operand's (6 for a smallint `count`). All ALTNAMEs and ALTFMTs come after the ROWFMT and before ORDERBY and the first ROW; the ids need not follow the clause order (the `by` clause was id 1 although written second). ALTFMT2/ALTROW2 are spec placeholders only (FS p.83). Also LIVE (16.0 SP03 and 15.7 ESD#1): operator `0x61` is `count_big` (not in FS; BIGINT, usertype the operand's), `sum`/`avg` come as the widened type with the operand's usertype (`sum` of a smallint: INTN(4), usertype 6), and **the length is wrong for a 4-byte type length**: ASE counts every operator's length field as one byte, so `compute max(u)` over a unichar(5) (LONGBINARY, `u32` length 10) declares 13 bytes for 16 (`a8 0d00 0100 01 52 02 22000000 e1 0a000000 00 00`). Parse the body by its content and skip only what a longer length leaves. Unichar/univarchar are the only operands that hit it: a compute value can't be wider than 255 bytes (error on `max` of a varchar(300)) |
+| ALTROW 0xD3 | `Id:u16` + values per ALTFMT[Id] | interleaved with ROWs: each right after the rows of the group it sums up, a `compute` without `by` after the last row; the DONE count *includes* compute rows (LIVE L9: 3 rows + 2 compute rows → count 5). A `compute` over no rows still sends one ALTROW, of NULLs (LIVE, `by` or not) |
 | TABNAME 0xA4 | `Length:u16` + repeated `NameLen:u8 name` | browse mode only; ASE appended an empty name (LIVE L9, again in fixture `isql/browse`) — parse until the length is consumed |
 | COLINFO 0xA5 | `Length:u16`, per column `ColNum:u8 TabNum:u8 Status:u8 [NameLen:u8 name if Status&0x20]` (FS p.105); statuses `0x04 EXPR, 0x08 KEY, 0x10 HIDDEN, 0x20 RENAME` | browse mode only. LIVE (`select v, v as alias, id+1 from #b for browse`): `v` 0x00; `alias` 0x21 + base name `v` (bit 0x01 is undocumented); the expression 0x04 with table 0; the hidden key `id` 0x18 and `timestamp` 0x10. ROWFMT marks those two HIDDEN (0x01) too, and the plain columns `v`/`alias` get status 0x34 (0x04 VERSION set, unexplained). ASE 15.7 differs (LIVE, `select v from #b for browse`): it adds only the hidden `timestamp`, not the primary key, and marks `v` itself KEY (0x08) in COLINFO. So the hidden columns are the server's choice: drop whatever is HIDDEN |
 | KEY 0xCA | values per the current ROWFMT, no length (FS p.231) | cursor update/delete |

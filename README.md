@@ -12,15 +12,14 @@ bridge and no ODBC/FreeTDS, and has no runtime dependencies.
 - Streaming with backpressure, cancel and timeouts that leave the
   connection usable
 - Stored procedures with output parameters and return status
+- Prepared statements, compiled once on the server and run many times
 - `executeMany()`: one statement for many rows of values, in one round trip
 - Transactions with savepoints, and a connection pool
 - RSA-encrypted passwords, TLS, any ASE character set
 - ESM and CommonJS, with types
 
 > **Status: pre-1.0, not yet on npm.** Everything below works and is tested
-> against live servers; prepared statements are still to come
-> ([M9](https://github.com/rathboma/sybase-ase-node/issues/41)). The
-> API may still change before 1.0. See the
+> against live servers. The API may still change before 1.0. See the
 > [plan](https://github.com/rathboma/sybase-ase-node/blob/main/docs/PLAN.md).
 
 **Contents:** [Install](#install) · [Quick start](#quick-start) ·
@@ -28,9 +27,11 @@ bridge and no ODBC/FreeTDS, and has no runtime dependencies.
 [Parameters](#parameters) · [Many rows at once](#many-rows-at-once) ·
 [Streaming](#streaming) ·
 [Cancel and timeouts](#cancel-and-timeouts) ·
-[Stored procedures](#stored-procedures) · [Transactions](#transactions) ·
-[Pool](#pool) · [Values](#values) · [Errors](#errors) ·
-[ASE gotchas](#ase-gotchas) · [Character sets](#character-sets) ·
+[Stored procedures](#stored-procedures) ·
+[Prepared statements](#prepared-statements) · [Transactions](#transactions) ·
+[Pool](#pool) · [COMPUTE rows](#compute-rows) · [Values](#values) ·
+[Errors](#errors) · [ASE gotchas](#ase-gotchas) ·
+[Paging a table](#paging-a-table) · [Character sets](#character-sets) ·
 [TLS](#tls) · [Debugging](#debugging) · [Examples](#examples) ·
 [API reference](#api-reference) · [Development](#development)
 
@@ -327,6 +328,34 @@ array, `undefined` is NULL. An error inside the procedure rejects with a
 in; its `partial` holds the return status and anything the procedure
 returned before.
 
+## Prepared statements
+
+`prepare()` compiles a statement on the server once (ASE makes it a
+temporary procedure), then each execution sends only its values: for a
+statement run many times, such as an insert in a loop.
+
+```ts
+await using insert = await conn.prepare('insert orders (customer, total) values (?, ?)');
+for (const order of orders) {
+  await insert.query([order.customer, { type: sql.Decimal(10, 2), value: order.total }]);
+}
+// close()d at the end of the scope: the statement is deallocated
+
+const byId = await conn.prepare('select * from orders where id = :id');
+const { rows } = await byId.query({ id: 42 });
+```
+
+Placeholders are `?` or `:name`, but ASE takes them only where it can tell
+their type: in a WHERE clause, an UPDATE's SET and an INSERT's VALUES.
+Anywhere else (`select ? as a`) the prepare is refused (error 7332) and
+rejects with that `ServerError`; use `query()`, whose parameters go
+anywhere. The tables a statement names, temp tables too, must exist when
+it is prepared. `ps.parameters` has the type the server inferred for each
+placeholder and `ps.columns` the result set it describes; `ps.execute()`
+streams as `conn.execute()` does. A statement belongs to its connection:
+it is deallocated by `close()`, when the connection closes, and when a
+pooled connection is released.
+
 ## Transactions
 
 `transaction(fn)` begins a transaction, runs `fn` with a connection for
@@ -407,6 +436,26 @@ connection goes back is rolled back. Callers wait in order, for at most
 `acquireTimeoutMs` (30 s, then `EPOOL_TIMEOUT`). Idle connections beyond
 `min` close after `idleTimeoutMs`; `maxLifetimeMs` retires old ones;
 `validate: 'onAcquire'` pings an idle connection before handing it out.
+
+## COMPUTE rows
+
+A `select` with a `compute` clause returns its totals as result sets of
+their own, in the order the server sends them, as jConnect does: the rows
+of a group, a result set holding its totals, the next group's rows, and
+so on. A totals result set has `compute` set, its columns named as the
+clause wrote them:
+
+```ts
+const r = await conn.query('select type, price from titles order by type compute sum(price) by type');
+for (const set of r.resultSets) {
+  if (set.compute) console.log('subtotal by', set.compute.by, set.rows[0]); // { 'sum(price)': '...' }
+  else console.log(set.rows);
+}
+```
+
+`result.rows` still holds every row of the first select, its groups
+together. `execute()` gives each result set a `columns` event with the
+same `compute`.
 
 ## Values
 

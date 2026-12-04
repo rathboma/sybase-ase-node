@@ -240,8 +240,9 @@ const R = RequestCapability;
 
 /**
  * The canonical request set (01 §5.4, D14), verified live on ASE 16.0 SP03:
- * mask `000860f98185ea9e6101ffffff96`. REQ_LANG_BATCH (99) is for
- * `executeMany()`. Add RPCPARAM_LOB/DATA_LOBLOCATOR
+ * mask `010860f98185ea9e6101ffffff96`. REQ_LANG_BATCH (99) is for
+ * `executeMany()`, REQ_DYNAMIC_SUPPRESS_PARAMFMT (104) for prepared
+ * statements. Add RPCPARAM_LOB/DATA_LOBLOCATOR
  * only together with LOB parameter and locator support.
  */
 const CANONICAL_REQUEST: readonly number[] = [
@@ -279,6 +280,7 @@ const CANONICAL_REQUEST: readonly number[] = [
   R.DATA_BIGDATETIME,
   R.DATA_USECS,
   R.REQ_LANG_BATCH,
+  R.REQ_DYNAMIC_SUPPRESS_PARAMFMT,
 ];
 
 /**

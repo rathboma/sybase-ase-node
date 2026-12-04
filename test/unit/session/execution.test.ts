@@ -6,13 +6,16 @@
 import { getEventListeners } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { AseError, ServerError } from '../../../src/errors.ts';
+import { AltOperator } from '../../../src/protocol/tokens/altfmt.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
+import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import {
   createParseContext,
   TokenStreamParser,
 } from '../../../src/protocol/tokens/token-stream-parser.ts';
 import type { ErrorMode, ResultEvent, Row } from '../../../src/result.ts';
 import { type ExecutionControl, ExecutionStream } from '../../../src/session/execution.ts';
+import { DataType } from '../../../src/types/datatypes.ts';
 import {
   doneBytes,
   eedBytes,
@@ -21,6 +24,7 @@ import {
   rowBytes,
   rowFmt2Bytes,
   strictDecoders,
+  tokenBytes,
 } from '../../helpers/tokens.ts';
 
 const { MORE, COUNT, ERROR, INXACT } = DoneStatus;
@@ -88,6 +92,20 @@ function select(rows: number, status: number = MORE): Buffer[] {
   ];
 }
 
+/** `select a ... compute sum(a)` over rows 1 and 2: the rows, then a compute row of 3. */
+const computeSum: Buffer[] = [
+  rowFmt2Bytes('le', A),
+  tokenBytes('le', TokenCode.ALTFMT, (w) => {
+    w.u16(1).u8(1);
+    w.u8(AltOperator.SUM).u8(1).i32(7).u8(DataType.INTN).u8(4).u8(0);
+    w.u8(0);
+  }),
+  rowBytes('le', A, [1]),
+  rowBytes('le', A, [2]),
+  tokenBytes('le', TokenCode.ALTROW, (w) => w.u16(1).u8(4).i32(3)),
+  doneBytes('le', COUNT, 3),
+];
+
 const raiserror = eedBytes('le', { number: 50000, severity: 16, message: 'boom', line: 1 });
 
 async function all<T>(iterable: AsyncIterable<T>): Promise<T[]> {
@@ -131,6 +149,38 @@ describe('ExecutionStream events', () => {
     ]);
     // The events carried it: an iterator's execution keeps the errors only.
     expect(execution.messages).toEqual([]);
+  });
+
+  it('COMPUTE rows: a result set of their own, its columns event saying what it sums up', async () => {
+    const { execution, push } = execution_();
+    push(...computeSum);
+    execution.end();
+    expect(await all(execution)).toEqual<ResultEvent<Row>[]>([
+      { kind: 'columns', resultSet: 0, columns: [expect.objectContaining({ name: 'a' })] },
+      { kind: 'row', resultSet: 0, row: { a: 1 } },
+      { kind: 'row', resultSet: 0, row: { a: 2 } },
+      {
+        kind: 'columns',
+        resultSet: 1,
+        columns: [expect.objectContaining({ name: 'sum(a)', aggregate: 'sum' })],
+        compute: { id: 1, by: [] },
+      },
+      { kind: 'row', resultSet: 1, row: { 'sum(a)': 3 } },
+      { kind: 'done', rowCount: 3, more: false, error: false, inTransaction: false },
+    ]);
+  });
+
+  it('collect(): COMPUTE result sets keep their compute, queued events or not', async () => {
+    const { execution, push } = execution_();
+    push(...computeSum.slice(0, -2));
+    const collecting = execution.collect();
+    push(...computeSum.slice(-2));
+    execution.end();
+    const result = await collecting;
+    expect(result.resultSets.map((s) => [s.compute, s.rows])).toEqual([
+      [undefined, [{ a: 1 }, { a: 2 }]],
+      [{ id: 1, by: [] }, [{ 'sum(a)': 3 }]],
+    ]);
   });
 
   it('messages: iterating the events keeps the errors only; rows() and collect() keep all', async () => {

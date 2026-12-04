@@ -7,7 +7,7 @@ import { AseError, type AseErrorCode } from '../../errors.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../../types/type-options.ts';
 import { type ByteOrder, ByteReader, isNeedMoreData } from '../bytes/byte-reader.ts';
 import type { AltFormat } from './altfmt.ts';
-import { type TokenLength, tokenLength, tokenName } from './index.ts';
+import { TokenCode, type TokenLength, tokenLength, tokenName } from './index.ts';
 import type { ParamFormat } from './paramfmt.ts';
 import type { ColumnFormat } from './rowfmt.ts';
 
@@ -168,7 +168,24 @@ export class TokenStreamParser<T extends { readonly type: string }> {
       const decode = this.decoders[code];
 
       let token: T;
-      if (length.kind === 'none') {
+      if (code === TokenCode.ALTFMT && decode !== undefined) {
+        // ASE counts each operator's datatype length field as one byte in
+        // ALTFMT's length, which falls short for a 4-byte one (unichar,
+        // univarchar and long varchar, LIVE; 03 §5.3). So the body is read
+        // from the stream as its decoder finds it, and the rest of a longer
+        // declared length skipped.
+        try {
+          const declared = reader.u16();
+          const start = reader.available();
+          token = decode(reader, this.context);
+          const used = start - reader.available();
+          if (used < declared) reader.skip(declared - used);
+        } catch (thrown) {
+          if (!isNeedMoreData(thrown)) throw this.decodeFailed(code, thrown);
+          reader.reset();
+          return undefined;
+        }
+      } else if (length.kind === 'none') {
         if (decode === undefined) {
           throw this.fail(
             `${tokenName(code)} at byte ${this.offset} has no length and no decoder, so it can't be skipped`,

@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { ServerError } from '../../../src/errors.ts';
+import { AltOperator } from '../../../src/protocol/tokens/altfmt.ts';
 import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus, TranState } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
@@ -15,6 +16,7 @@ import {
   ResponseReader,
   ResultCollector,
 } from '../../../src/session/response.ts';
+import { DataType } from '../../../src/types/datatypes.ts';
 import {
   doneBytes,
   eedBytes,
@@ -25,6 +27,7 @@ import {
   returnValueBytes,
   rowBytes,
   rowFmt2Bytes,
+  text8,
   tokenBytes,
 } from '../../helpers/tokens.ts';
 
@@ -153,6 +156,178 @@ describe('ResponseBuilder', () => {
     ]);
     expect(set?.rows).toEqual([{ v: 'x', w: 8 }]);
     expect(build(select(columns, [['x', 7, 8]], 0), 'array').result().rows).toEqual([['x', 8]]);
+  });
+
+  describe('COMPUTE rows (03 §5.3)', () => {
+    // `select g, v from t order by g compute sum(g) by g compute count(v)`,
+    // as ASE sends it: both formats after the row format, each compute row
+    // after the rows it sums up, one DONE counting every row.
+    const GV: ResultColumn[] = [
+      { name: 'g', type: 'int' },
+      { name: 'v', type: 'varchar' },
+    ];
+    const altName = (id: number, ...names: string[]) =>
+      tokenBytes('le', TokenCode.ALTNAME, (w) => {
+        w.u16(id);
+        for (const name of names) text8(w, name);
+      });
+    // sum(g) by g: INTN(4) with g's usertype 7 (int). count(v): INT4 with v's usertype 2.
+    const sumByG = tokenBytes('le', TokenCode.ALTFMT, (w) => {
+      w.u16(1).u8(1);
+      w.u8(AltOperator.SUM).u8(1).i32(7).u8(DataType.INTN).u8(4).u8(0);
+      w.u8(1).u8(1);
+    });
+    const countV = tokenBytes('le', TokenCode.ALTFMT, (w) => {
+      w.u16(2).u8(1);
+      w.u8(AltOperator.COUNT).u8(2).i32(2).u8(DataType.INT4).u8(0);
+      w.u8(0);
+    });
+    const sum = (value: number) =>
+      tokenBytes('le', TokenCode.ALTROW, (w) => w.u16(1).u8(4).i32(value));
+    const count = (value: number) => tokenBytes('le', TokenCode.ALTROW, (w) => w.u16(2).i32(value));
+    const response = (names: [string, string] = ['', '']) => [
+      rowFmt2Bytes('le', GV),
+      altName(1, names[0]),
+      altName(2, names[1]),
+      sumByG,
+      countV,
+      rowBytes('le', GV, [1, 'a']),
+      rowBytes('le', GV, [1, 'b']),
+      sum(2),
+      rowBytes('le', GV, [2, 'c']),
+      sum(2),
+      count(3),
+      doneBytes('le', COUNT, 6),
+    ];
+
+    it('splits the rows at each compute row, which is a result set of its own', () => {
+      const result = build(response()).result();
+      expect(result.resultSets.map((s) => [s.compute, s.rows])).toEqual([
+        [
+          undefined,
+          [
+            { g: 1, v: 'a' },
+            { g: 1, v: 'b' },
+          ],
+        ],
+        [{ id: 1, by: ['g'] }, [{ 'sum(g)': 2 }]],
+        [undefined, [{ g: 2, v: 'c' }]],
+        [{ id: 1, by: ['g'] }, [{ 'sum(g)': 2 }]],
+        [{ id: 2, by: [] }, [{ 'count(v)': 3 }]],
+      ]);
+      expect(result.resultSets[0]).not.toHaveProperty('compute');
+      // `rows` keeps every row of the select, its groups together.
+      expect(result.rows).toEqual([
+        { g: 1, v: 'a' },
+        { g: 1, v: 'b' },
+        { g: 2, v: 'c' },
+      ]);
+      expect(result.rowCounts).toEqual([6]);
+    });
+
+    it("describes the compute columns: named as written, typed by the aggregate's datatype", () => {
+      const [, sumSet, , , countSet] = build(response()).result().resultSets;
+      expect(sumSet?.columns).toEqual([
+        {
+          index: 0,
+          name: 'sum(g)',
+          type: 'int',
+          wireType: DataType.INTN,
+          userType: 7,
+          length: 4,
+          nullable: true,
+          identity: false,
+          updatable: false,
+          hidden: false,
+          aggregate: 'sum',
+        },
+      ]);
+      // The usertype is v's (varchar), the value a count.
+      expect(countSet?.columns.map((c) => [c.name, c.type, c.nullable, c.aggregate])).toEqual([
+        ['count(v)', 'int', false, 'count'],
+      ]);
+    });
+
+    it('rows: only the first select, not one after a compute without by', () => {
+      const plain = [
+        rowFmt2Bytes('le', GV),
+        sumByG,
+        rowBytes('le', GV, [1, 'a']),
+        sum(1),
+        doneBytes('le', MORE | COUNT, 2),
+      ];
+      const result = build([...plain, ...select(GV, [[5, 'z']], 0)]).result();
+      expect(result.rows).toEqual([{ g: 1, v: 'a' }]);
+      expect(result.resultSets.map((s) => s.rows.length)).toEqual([1, 1, 1]);
+    });
+
+    it('names an unnamed operand by its position', () => {
+      const unnamed: ResultColumn[] = [
+        { name: 'g', type: 'int' },
+        { name: '', type: 'varchar' },
+      ];
+      const result = build([
+        rowFmt2Bytes('le', unnamed),
+        countV,
+        rowBytes('le', unnamed, [1, 'a']),
+        count(1),
+        doneBytes('le', COUNT, 2),
+      ]).result();
+      expect(result.resultSets[1]?.rows).toEqual([{ 'count(column 2)': 1 }]);
+    });
+
+    it('takes a name the server sends in ALTNAME', () => {
+      const [, sumSet] = build(response(['total', ''])).result().resultSets;
+      expect(sumSet?.rows).toEqual([{ total: 2 }]);
+    });
+
+    it('array mode: the values in operator order', () => {
+      const result = build(response(), 'array').result();
+      expect(result.resultSets.map((s) => s.rows)).toEqual([
+        [
+          [1, 'a'],
+          [1, 'b'],
+        ],
+        [[2]],
+        [[2, 'c']],
+        [[2]],
+        [[3]],
+      ]);
+    });
+
+    it('names a by column that the server hid (browse mode) all the same', () => {
+      const columns: ResultColumn[] = [
+        { name: 'v', type: 'varchar' },
+        { name: 'id', type: 'int', status: ColumnStatus.HIDDEN | ColumnStatus.KEY },
+      ];
+      const byId = tokenBytes('le', TokenCode.ALTFMT, (w) => {
+        w.u16(1).u8(1);
+        w.u8(AltOperator.COUNT).u8(1).i32(2).u8(DataType.INT4).u8(0);
+        w.u8(1).u8(2);
+      });
+      const result = build([
+        rowFmt2Bytes('le', columns),
+        byId,
+        rowBytes('le', columns, ['x', 7]),
+        tokenBytes('le', TokenCode.ALTROW, (w) => w.u16(1).i32(1)),
+        doneBytes('le', COUNT, 2),
+      ]).result();
+      expect(result.resultSets.map((s) => [s.compute, s.rows])).toEqual([
+        [undefined, [{ v: 'x' }]],
+        [{ id: 1, by: ['id'] }, [{ 'count(v)': 1 }]],
+      ]);
+    });
+
+    it('a later select starts afresh: its rows are not split by the earlier compute', () => {
+      const result = build([
+        ...response().slice(0, -1),
+        doneBytes('le', MORE | COUNT, 6),
+        ...select(A, [[9]], 0),
+      ]).result();
+      expect(result.resultSets.at(-1)).toEqual({ columns: expect.any(Array), rows: [{ a: 9 }] });
+      expect(result.rows).toHaveLength(3);
+      expect(result.resultSets).toHaveLength(6);
+    });
   });
 
   it('counts only from DONEs with DONE_COUNT, DONEINPROC included', () => {

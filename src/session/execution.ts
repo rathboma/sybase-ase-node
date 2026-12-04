@@ -109,10 +109,10 @@ export class ExecutionStream<R> implements Execution<R> {
     this.options = options;
     this.control = control;
     this.reader = new ResponseReader(options.rowMode, {
-      columns: (columns) => {
+      columns: (columns, compute) => {
         const resultSet = this.resultSets++;
-        if (this.collector !== undefined) this.collector.columns(columns);
-        else this.enqueue({ kind: 'columns', resultSet, columns });
+        if (this.collector !== undefined) this.collector.columns(columns, compute);
+        else this.enqueue({ kind: 'columns', resultSet, columns, ...(compute && { compute }) });
       },
       row: (row) => {
         if (this.collector !== undefined) this.collector.row(row);
@@ -239,7 +239,7 @@ export class ExecutionStream<R> implements Execution<R> {
       const event = this.queue[i] as ResultEvent<R>;
       switch (event.kind) {
         case 'columns':
-          collector.columns(event.columns);
+          collector.columns(event.columns, event.compute);
           break;
         case 'row':
           collector.row(event.row);

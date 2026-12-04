@@ -26,13 +26,14 @@ export const decodeAltName: TokenDecoder<AltNameToken> = (reader, ctx) => {
   return { type: 'ALTNAME', id, names };
 };
 
-/** Aggregate operators of a compute clause (FS p.77). */
+/** Aggregate operators of a compute clause (FS p.77; COUNT_BIG LIVE, not in FS). */
 export const AltOperator = {
   COUNT: 0x4b,
   SUM: 0x4d,
   AVG: 0x4f,
   MIN: 0x51,
   MAX: 0x52,
+  COUNT_BIG: 0x61,
 } as const;
 
 export interface AltColumnFormat extends ValueFormat {

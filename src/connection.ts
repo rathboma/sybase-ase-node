@@ -13,6 +13,7 @@ import {
 } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
+import { type PreparedHost, PreparedStatement } from './prepared.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
   BatchOptions,
@@ -58,6 +59,7 @@ import {
   type Params,
   parameterBinder,
 } from './sql/placeholders.ts';
+import { preparedText } from './sql/prepared.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
 import { isTypedParam } from './types/param-types.ts';
@@ -492,6 +494,76 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
+   * Prepares `sql` on the server once the requests before it have
+   * finished, and resolves with a {@link PreparedStatement} to run it
+   * many times with different values (`query(params)`, `execute(params)`),
+   * then `close()` it. ASE compiles the statement once, as a temporary
+   * procedure, and each execution sends only the values (03 §4).
+   *
+   * Placeholders are `?`, or `:name` (not both), and ASE takes them only
+   * where it can tell their type from the SQL: in a WHERE clause, the SET
+   * of an UPDATE, and the VALUES of an INSERT. Elsewhere (`select ? as
+   * a`) the prepare fails with the server's error 7332; use
+   * {@link query}, whose parameters go anywhere. The tables it names must
+   * exist when it is prepared (a temp table too), and it runs in the
+   * database it was prepared in.
+   *
+   * Rejects with a `ServerError` when the server refuses the statement
+   * (7332, 208 for a missing table, a syntax error), nothing left
+   * prepared; with `EPARAM` for SQL with both kinds of placeholder;
+   * `ECHARSET` when `sql` can't be sent in the session charset; and as
+   * {@link ping} does (`options.signal`, `options.timeoutMs`, a closed
+   * connection).
+   */
+  prepare(sql: string, options?: PingOptions): Promise<PreparedStatement> {
+    let session: Session;
+    let request: { sql: string } & WaitOptions;
+    let text: ReturnType<typeof preparedText>;
+    try {
+      session = this.forRequest();
+      if (typeof sql !== 'string' || sql.trim() === '') {
+        throw new TypeError('sql must be a non-empty string');
+      }
+      text = preparedText(sql);
+      request = { sql: text.sql, ...this.wait(options) };
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return session.prepare(request).then(async (prepared) => {
+      const statement = new PreparedStatement(this.preparedHost(), session, sql, text, prepared);
+      if (prepared.params.length !== text.count) {
+        // ASE saw other placeholders than the driver: the values would go to the wrong ones.
+        await statement.close().catch(() => undefined);
+        throw new AseError(
+          'EPARAM',
+          `the server found ${prepared.params.length} placeholders in the statement where the driver found ${text.count}`,
+        );
+      }
+      return statement;
+    });
+  }
+
+  /** What a prepared statement made through this connection runs its requests through. */
+  private preparedHost(): PreparedHost {
+    return {
+      forRequest: () => this.forRequest(),
+      owner: () => this.owner(),
+      resultOptions: (options) => this.resultOptions(options),
+      waitOptions: (options) => this.wait(options),
+      traced: (sql, run) => this.traced(sql, undefined, run),
+    };
+  }
+
+  /**
+   * The session a prepared statement made through this connection is
+   * deallocated on: {@link live}; for a transaction's connection, its
+   * connection's, as the statement outlives the transaction.
+   */
+  protected owner(): Session {
+    return this.live();
+  }
+
+  /**
    * Runs `sql`, one `insert`, `update` or `delete` with placeholders, once
    * for each set of values in `rows`, in one round trip (a batched
    * language command, docs/protocol/03 §2.4): the fast way to insert or
@@ -915,6 +987,10 @@ class TransactionConnection extends Connection {
 
   protected override forRequest(): Session {
     this.scope.checkRequest();
+    return this.outer();
+  }
+
+  protected override owner(): Session {
     return this.outer();
   }
 
