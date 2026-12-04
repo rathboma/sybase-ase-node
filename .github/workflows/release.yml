@@ -2,17 +2,18 @@
 #
 #   npm version 1.2.3 && git push --follow-tags   (or tag a commit on main)
 #
-# Runs every CI job first (ci.yml: lint, types, package checks, unit and
-# integration tests), checks that the tag matches package.json and is on
-# main, then publishes. A prerelease version (anything with a `-`) goes to
-# the `next` dist-tag, everything else to `latest`.
+# Tests aren't run here: they run before a release is cut. This checks that
+# the tag matches package.json and is on main, builds and checks the package
+# (`npm run check:package`, which also packs and loads it), then publishes.
+# A prerelease (a version with a `-`) goes to the `next` dist-tag, everything
+# else to `latest`.
 #
 # Authentication: npm trusted publishing (OIDC), no secret. Configured on
 # npmjs.com under the package's Settings > Trusted publisher: GitHub Actions,
 # user `rathboma`, repository `sybase-ase-node`, workflow `release.yml`, no
 # environment, with direct `npm publish` allowed. If that isn't set up, npm
 # falls back to an `NPM_TOKEN` repository secret, when there is one.
-# npm adds a provenance statement by itself with trusted publishing, but only while this
+# With trusted publishing npm adds provenance by itself, but only while this
 # repository is public: npm refuses provenance from a private repository.
 name: Release
 
@@ -28,13 +29,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  ci:
-    name: CI
-    uses: ./.github/workflows/ci.yml
-
   publish:
     name: Publish to npm
-    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

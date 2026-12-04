@@ -810,8 +810,8 @@ Tasks:
 - [ ] Compatibility matrix run: ASE 16.0 SP03 (iso_1), 16.0 SP02
       (`datagrip/sybase:16.0`), 15.7 (utf8); publish the results in the README
 - [x] Release workflow (#47): `.github/workflows/release.yml` on a `v*` tag
-      runs ci.yml (now also `workflow_call`), checks the tag matches
-      `package.json` and is on main, then `npm publish` (`next` dist-tag
+      checks the tag matches `package.json` and is on main, runs
+      `check:package` (no tests: they run before a release), then `npm publish` (`next` dist-tag
       for prereleases) through npm trusted publishing (an `NPM_TOKEN` secret
       is only a fallback). Provenance only once the repo is public (npm refuses it
       from a private one). `tools/check-pack.mjs` (in `check:package`)
