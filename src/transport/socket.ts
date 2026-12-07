@@ -7,6 +7,7 @@ import { type Socket, connect as tcpConnect } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { ConnectionOptions } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
+import { errorMessage } from '../util.ts';
 import { startTls } from './tls.ts';
 
 export interface SocketOptions {
@@ -62,7 +63,7 @@ async function openPlain(
     if (signal.aborted || isAseError(error)) throw error;
     throw new AseError(
       'ECONNECT',
-      `the socket hook failed for ${host}:${port}: ${describe(error)}`,
+      `the socket hook failed for ${host}:${port}: ${errorMessage(error)}`,
       {
         cause: error,
       },
@@ -135,8 +136,4 @@ function untilAborted<T>(
       },
     );
   });
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

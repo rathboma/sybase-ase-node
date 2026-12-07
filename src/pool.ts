@@ -41,6 +41,7 @@ import type { ResultOptions, Session, SessionConfig } from './session/session.ts
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
+import { noop } from './util.ts';
 
 /**
  * What a pool does to a connection given back (`release()`) before it
@@ -1015,8 +1016,6 @@ const SQL_TYPE_ERROR = 'sql must be a string, or a Statement from the sql tag';
 function endedError(): AseError {
   return new AseError('ECLOSED', 'the pool has been ended');
 }
-
-function noop(): void {}
 
 /** A pooled handle's access: refused (`ECLOSED`) once it has been released. */
 class PooledAccess extends ConnectionAccess {

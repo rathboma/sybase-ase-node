@@ -13,6 +13,7 @@ import {
   connect as tlsConnect,
 } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
+import { errorMessage, noop } from '../util.ts';
 import type { SocketOptions } from './socket.ts';
 
 /**
@@ -89,7 +90,7 @@ export function startTls(
     const fail = (error: unknown): void => {
       settle();
       // Errors after this one, the stream's own included, have no one to hear them.
-      socket.on('error', () => undefined);
+      socket.on('error', noop);
       socket.destroy();
       stream.destroy();
       reject(error);
@@ -219,10 +220,11 @@ function handshakeError(
 
 /** An error's message, or OpenSSL's reason for one of its errors: their message is a long trace. */
 function describe(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
-  const { code, reason } = error as NodeTlsError;
-  if (reason !== undefined && (code?.startsWith('ERR_SSL_') || code?.startsWith('ERR_OSSL_'))) {
-    return reason;
+  if (error instanceof Error) {
+    const { code, reason } = error as NodeTlsError;
+    if (reason !== undefined && (code?.startsWith('ERR_SSL_') || code?.startsWith('ERR_OSSL_'))) {
+      return reason;
+    }
   }
-  return error.message;
+  return errorMessage(error);
 }

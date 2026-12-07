@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { type IconvLite, iconvLiteCodecs } from '../charset/iconv-lite.ts';
 import type { CodecHook } from '../charset/index.ts';
 import { AseError } from '../errors.ts';
+import { errorMessage } from '../util.ts';
 
 /** `null` once iconv-lite turned out not to be installed. */
 let loaded: CodecHook | null | undefined;
@@ -23,7 +24,7 @@ export function loadIconvLite(): CodecHook | undefined {
       loaded = iconvLiteCodecs(iconv);
     } catch (error) {
       if (!isMissing(error)) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = errorMessage(error);
         throw new AseError('ECHARSET', `iconv-lite failed to load: ${reason}`, { cause: error });
       }
       loaded = null;

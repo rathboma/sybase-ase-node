@@ -20,11 +20,9 @@ import type {
   RowEvent,
   RowMode,
 } from '../result.ts';
+import { noop } from '../util.ts';
 import { abortError, onAbort } from './abort.ts';
-
 import { type OutputParam, ResponseReader, ResultCollector } from './response.ts';
-
-const noop = (): void => {};
 
 /** `highWaterMark` unless a request says otherwise. */
 export const DEFAULT_HIGH_WATER_MARK = 1000;

@@ -9,6 +9,7 @@
 // charset (./utf16.ts).
 
 import { AseError } from '../errors.ts';
+import { errorMessage } from '../util.ts';
 import { unrepresentable } from './errors.ts';
 import { ICONV_LITE_ENCODINGS, ICONV_LITE_MISMATCHES } from './iconv-lite.ts';
 import { tableCharset } from './single-byte.ts';
@@ -193,7 +194,7 @@ export function codecCharset(name: string, codec: CharsetCodec): Charset {
 }
 
 function failed(charset: string, where: string, error: unknown): AseError {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = errorMessage(error);
   return new AseError('ECHARSET', `the charset ${charset} failed in ${where}: ${reason}`, {
     cause: error,
   });
