@@ -55,6 +55,24 @@ export interface ConnectOptions {
   /** Only its first 30 bytes count: ASE keeps no more. Default empty. */
   readonly password?: string | undefined;
   /**
+   * A new password, used only when the server says the password has
+   * expired (EED 4022): the driver then changes it with `sp_password`
+   * before the session setup, and the connection opens as usual. Without
+   * it such a login fails with `ELOGIN` and `number` 4022, so the caller
+   * can ask for one. Ignored when the password hasn't expired.
+   *
+   * The change is SQL, so the new password crosses the network in clear
+   * unless `tls` is on: password encryption covers only the login. ASE
+   * keeps its first 30 bytes (warning 9506 in `loginMessages` when it cuts
+   * it). A non-ASCII one is refused with `ECHARSET` where the next login
+   * couldn't use it: on a server whose charset isn't utf8, unless
+   * `charset` is the server's. If the connect fails after the change (a
+   * missing `database`, a failing `init`), the error's message says the
+   * password was changed: connect with `newPassword` as the password. Not
+   * a pool option.
+   */
+  readonly newPassword?: string | undefined;
+  /**
    * How the password crosses the network. `auto` (the default) encrypts it
    * (RSA-OAEP with a key and nonce from the server, ENCRYPT3), unless the
    * server offers only a scheme from before ASE 15.0.2: then the login
@@ -274,6 +292,9 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (typeof charset !== 'string' || charset === '') {
     throw new TypeError('charset must be a non-empty string');
   }
+  if (options.newPassword !== undefined && typeof options.newPassword !== 'string') {
+    throw new TypeError('newPassword must be a string');
+  }
   if (options.codec !== undefined && typeof options.codec !== 'function') {
     throw new TypeError('codec must be a function from a charset name to { encode, decode }');
   }
@@ -282,6 +303,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     port,
     user,
     password: options.password ?? '',
+    newPassword: options.newPassword,
     passwordEncryption,
     // An empty name, as a form might send, means none.
     database: options.database || undefined,

@@ -74,8 +74,9 @@ export interface TrafficCapture {
  * // node tools/capture-dump.mjs select1.jsonl
  * ```
  *
- * The login is recorded too, with its password when that goes in clear:
- * keep recordings private.
+ * The login is recorded too, with its password when that goes in clear,
+ * and so is an expired password's change (`newPassword`), both passwords
+ * in clear: keep recordings private.
  */
 export function captureTraffic(destination: string | Writable): TrafficCapture {
   const owned = typeof destination === 'string';

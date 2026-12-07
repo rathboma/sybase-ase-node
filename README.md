@@ -108,6 +108,7 @@ most:
 | `user`, `password` | | the login |
 | `database` | the login's default | `use`d after login |
 | `appName` | `sybase-ase-node` | shown in `sysprocesses.program_name` |
+| `newPassword` | | changes an expired password while connecting ([Errors](#errors)) |
 | `passwordEncryption` | `'auto'` | `'require'` refuses to send it in clear; `'disable'` never encrypts |
 | `charset` | `'utf8'` | the client charset ([Character sets](#character-sets)) |
 | `tls` | off | `true` or `tls.connect` options, for an SSL port ([TLS](#tls)) |
@@ -530,7 +531,7 @@ try {
 | Code | Means | The connection |
 |---|---|---|
 | `ESERVER` | the server reported an error (severity above 10): a `ServerError` | usable, unless the server ended the session (severity 20 and up) |
-| `ELOGIN` | the server refused the login: a `ServerError` (4002 for a wrong password) | never opened |
+| `ELOGIN` | the server refused the login: a `ServerError` (4002 for a wrong password, 4022 for an expired one) | never opened |
 | `ECONNECT` | the TCP connection couldn't be opened | never opened |
 | `ETLS` | the TLS handshake or options failed, or a TLS port was reached without `tls` | never opened, or closed |
 | `ETIMEOUT` | a connect, request or pool timeout ran out | usable after a request timeout |
@@ -543,6 +544,22 @@ try {
 | `EPARAM` | parameters that can't be sent: a count mismatch, or a value its type can't hold | usable: nothing was sent |
 | `ETRANSACTION` | `transaction()` couldn't commit as asked: the server had rolled back, or `fn` ended the transaction itself | usable, unless a rollback failed: then closed |
 | `EPOOL_TIMEOUT` | no pooled connection came free within `acquireTimeoutMs` | |
+
+An expired password fails the connect with `ELOGIN` and number 4022. ASE
+still lets that login change its password, so ask for a new one and
+connect again with `newPassword`: the driver changes it with
+`sp_password`, then opens the connection as usual. The new password is
+sent as SQL, in clear unless `tls` is on.
+
+```ts
+try {
+  conn = await connect(options);
+} catch (error) {
+  if (error instanceof ServerError && error.code === 'ELOGIN' && error.number === 4022) {
+    conn = await connect({ ...options, newPassword: await askForNewPassword() });
+  } else throw error;
+}
+```
 
 `instanceof` and `isAseError()` work across copies of the package (its ESM
 and CommonJS builds, or two versions in one `node_modules`). Warnings and
