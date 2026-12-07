@@ -385,7 +385,16 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   statements as language requests, through the same request path as
   `query()` (so they queue, take `signal`/`timeoutMs` and fail with
   `ServerError`): `begin tran`, `commit tran`, `rollback tran [sp]`,
-  `save tran [sp]`. `transaction(fn)` gives `fn` a `TransactionConnection`
+  `save tran [sp]`. Every connection handle reaches its session through
+  one `SessionAccess` (`src/session/access.ts`, #98): `live()`,
+  `forRequest()`, `owner()`, its transaction `scope`, the option
+  resolvers (which add the handle's turn check) and `traced()`. A plain
+  `Connection`'s is `ConnectionAccess`; a transaction's handle and a
+  pooled one supply their own (`TransactionAccess`, `PooledAccess`), and
+  prepared statements and `runTransaction()` take the access of the
+  handle that made them. What the helpers remember of a session's
+  transaction (the isolation level to put back, the savepoint count) is
+  `Session.transactionState`. `transaction(fn)` gives `fn` a `TransactionConnection`
   (`src/connection.ts`): the same session, reached through `live()`, which
   throws once `fn` has settled or the outer connection can't be used (a
   released pooled one), and with a turn check on every request

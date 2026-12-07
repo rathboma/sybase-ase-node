@@ -13,7 +13,7 @@ import {
 } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, type ServerMessage } from './errors.ts';
-import { type PreparedHost, PreparedStatement } from './prepared.ts';
+import { PreparedStatement } from './prepared.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
   BatchOptions,
@@ -29,6 +29,7 @@ import type {
   Row,
   TransactionOptions,
 } from './result.ts';
+import type { SessionAccess } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
 import {
@@ -50,7 +51,6 @@ import {
   rollbackTransaction,
   runTransaction,
   saveTransaction,
-  type TransactionHost,
   type TransactionScope,
 } from './session/transaction.ts';
 import {
@@ -106,7 +106,8 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
 }
 
 export class Connection extends EventEmitter<ConnectionEvents> {
-  private readonly session: Session;
+  protected readonly session: Session;
+  private accessOnce: ConnectionAccess | undefined;
   /** A top-level `transaction()` runs on this connection. */
   private readonly transactionLock = { running: false };
 
@@ -125,35 +126,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
-   * The session, for a request. Throws `ECLOSED` once this connection
-   * can't take requests any more: a pooled one that has been released.
+   * How this handle reaches its session ({@link SessionAccess}): made on
+   * first use, by {@link createAccess}, which each kind of handle supplies.
    */
-  protected live(): Session {
-    return this.session;
+  protected get access(): ConnectionAccess {
+    this.accessOnce ??= this.createAccess();
+    return this.accessOnce;
   }
 
-  /**
-   * The session, for a request made through this connection's own
-   * methods: {@link live}, and for a transaction's connection, refused
-   * while a `transaction()` nested in it runs.
-   */
-  protected forRequest(): Session {
-    return this.live();
-  }
-
-  /** The `transaction()` this connection was given for, if it was. */
-  protected transactionScope(): TransactionScope | undefined {
-    return undefined;
-  }
-
-  /** What every request made through this connection checks at its turn, if anything. */
-  protected turnCheck(): (() => void) | undefined {
-    return undefined;
-  }
-
-  /** `options.signal` and `options.timeoutMs`, checked, and this connection's turn check. */
-  private wait(options: PingOptions | undefined): WaitOptions {
-    return { ...waitOptions(options), check: this.turnCheck() };
+  /** This handle's {@link access}: a plain connection's session, as it is. */
+  protected createAccess(): ConnectionAccess {
+    return new ConnectionAccess(this, this.session);
   }
 
   get state(): ConnectionState {
@@ -317,12 +300,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: SqlRequest;
     let session: Session;
     try {
-      session = this.forRequest();
+      session = this.access.forRequest();
       [text, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(text, undefined, () => session.execute<R>(request).collect());
+    return this.access.traced(text, undefined, () => session.execute<R>(request).collect());
   }
 
   /**
@@ -378,7 +361,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: SqlRequest;
     let session: Session;
     try {
-      session = this.forRequest();
+      session = this.access.forRequest();
       [, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
@@ -409,17 +392,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     } else {
       throw new TypeError('sql must be a string, or a Statement from the sql tag');
     }
-    const resultOptions = this.resultOptions(options);
+    const resultOptions = this.access.resultOptions(options);
     const bound = values === undefined ? undefined : bindParameters(text, values);
     return [
       text,
       { sql: bound?.sql ?? text, params: bound?.params.map(paramInput), ...resultOptions },
     ];
-  }
-
-  /** What `options` says about the results, checked, the connection's `types` filled in. */
-  private resultOptions(options: RequestOptions | undefined): ResultOptions {
-    return { ...resultOptionsOf(options, this.session.config.types), check: this.turnCheck() };
   }
 
   /**
@@ -493,7 +471,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: ProcedureRequest;
     let session: Session;
     try {
-      session = this.forRequest();
+      session = this.access.forRequest();
       if (typeof procedure !== 'string' || procedure === '') {
         throw new TypeError('procedure must be the name of a procedure, a non-empty string');
       }
@@ -505,12 +483,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         procedure,
         params: bindProcedureParams(params),
         recompile,
-        ...this.resultOptions(options),
+        ...this.access.resultOptions(options),
       };
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(`exec ${procedure}`, procedure, () => session.callProcedure<R>(request));
+    return this.access.traced(`exec ${procedure}`, procedure, () =>
+      session.callProcedure<R>(request),
+    );
   }
 
   /**
@@ -540,17 +520,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: { sql: string } & WaitOptions;
     let text: ReturnType<typeof preparedText>;
     try {
-      session = this.forRequest();
+      session = this.access.forRequest();
       if (typeof sql !== 'string' || sql.trim() === '') {
         throw new TypeError('sql must be a non-empty string');
       }
       text = preparedText(sql);
-      request = { sql: text.sql, ...this.wait(options) };
+      request = { sql: text.sql, ...this.access.waitOptions(options) };
     } catch (error) {
       return Promise.reject(error);
     }
     return session.prepare(request).then(async (prepared) => {
-      const statement = new PreparedStatement(this.preparedHost(), session, sql, text, prepared);
+      const statement = new PreparedStatement(this.access, session, sql, text, prepared);
       if (prepared.params.length !== text.count) {
         // ASE saw other placeholders than the driver: the values would go to the wrong ones.
         await statement.close().catch(() => undefined);
@@ -561,26 +541,6 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       }
       return statement;
     });
-  }
-
-  /** What a prepared statement made through this connection runs its requests through. */
-  private preparedHost(): PreparedHost {
-    return {
-      forRequest: () => this.forRequest(),
-      owner: () => this.owner(),
-      resultOptions: (options) => this.resultOptions(options),
-      waitOptions: (options) => this.wait(options),
-      traced: (sql, run) => this.traced(sql, undefined, run),
-    };
-  }
-
-  /**
-   * The session a prepared statement made through this connection is
-   * deallocated on: {@link live}; for a transaction's connection, its
-   * connection's, as the statement outlives the transaction.
-   */
-  protected owner(): Session {
-    return this.live();
   }
 
   /**
@@ -651,12 +611,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let request: BatchRequest;
     let session: Session;
     try {
-      session = this.forRequest();
+      session = this.access.forRequest();
       if (typeof sql !== 'string') throw new TypeError('sql must be a string');
       if (!Array.isArray(rows)) {
         throw new TypeError('rows must be an array of rows of values: arrays, or objects');
       }
-      const resultOptions = this.resultOptions(options);
+      const resultOptions = this.access.resultOptions(options);
       if (rows.length === 0) return Promise.resolve(emptyBatch());
       const bind = parameterBinder(sql);
       let text = sql;
@@ -685,32 +645,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.traced(sql, undefined, () => session.executeMany(request));
-  }
-
-  /**
-   * Runs `run` through the `sybase-ase-node:query` tracing channel when it
-   * has subscribers, with `sql` (and `procedure`, for a call) in the context.
-   */
-  private traced<T extends QueryResult<unknown>>(
-    sql: string,
-    procedure: string | undefined,
-    run: () => Promise<T>,
-  ): Promise<T> {
-    if (!queryChannel.hasSubscribers) return run();
-    const { session } = this;
-    const { host, port, user } = session.config;
-    const context: QueryTraceContext = {
-      sql,
-      ...(procedure !== undefined && { procedure }),
-      connection: this,
-      host,
-      port,
-      user,
-      database: session.database,
-      spid: session.spid,
-    };
-    return queryChannel.tracePromise(run, context);
+    return this.access.traced(sql, undefined, () => session.executeMany(request));
   }
 
   /**
@@ -728,7 +663,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   cancel(): Promise<void> {
     let session: Session;
     try {
-      session = this.live();
+      session = this.access.live();
     } catch {
       return Promise.resolve();
     }
@@ -752,7 +687,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   ping(options?: PingOptions): Promise<void> {
     try {
-      return this.forRequest().ping(this.wait(options));
+      return this.access.forRequest().ping(this.access.waitOptions(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -779,9 +714,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   beginTransaction(options?: BeginTransactionOptions): Promise<void> {
     try {
-      const session = this.forRequest();
+      const session = this.access.forRequest();
       const isolationLevel = isolationOf(options);
-      return beginTransaction(session, isolationLevel, this.wait(options));
+      return beginTransaction(session, isolationLevel, this.access.waitOptions(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -797,7 +732,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   commit(options?: PingOptions): Promise<void> {
     try {
-      return commitTransaction(this.forRequest(), this.wait(options));
+      return commitTransaction(this.access.forRequest(), this.access.waitOptions(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -814,10 +749,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   rollback(options?: RollbackOptions): Promise<void> {
     try {
-      const session = this.forRequest();
+      const session = this.access.forRequest();
       const savepoint =
         options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
-      return rollbackTransaction(session, savepoint, this.wait(options));
+      return rollbackTransaction(session, savepoint, this.access.waitOptions(options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -833,7 +768,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   savepoint(name: string, options?: PingOptions): Promise<void> {
     try {
-      return saveTransaction(this.forRequest(), checkSavepoint(name), this.wait(options));
+      return saveTransaction(
+        this.access.forRequest(),
+        checkSavepoint(name),
+        this.access.waitOptions(options),
+      );
     } catch (error) {
       return Promise.reject(error);
     }
@@ -895,14 +834,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     try {
       if (typeof fn !== 'function') throw new TypeError('fn must be a function');
       const isolationLevel = isolationOf(options);
-      const live = (): Session => this.live();
-      const host: TransactionHost<Connection> = {
-        live,
-        scope: this.transactionScope(),
-        lock: this.transactionLock,
-        open: (scope) => new TransactionConnection(this.session, live, scope),
-      };
-      return runTransaction(host, fn, isolationLevel);
+      const { access } = this;
+      const open = (scope: TransactionScope): Connection =>
+        new TransactionConnection(this.session, () => access.live(), scope);
+      return runTransaction(access, this.transactionLock, open, fn, isolationLevel);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -921,7 +856,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   close(): Promise<void> {
     let session: Session;
     try {
-      session = this.live();
+      session = this.access.live();
     } catch {
       return Promise.resolve();
     }
@@ -932,7 +867,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   destroy(reason?: Error): void {
     let session: Session;
     try {
-      session = this.live();
+      session = this.access.live();
     } catch {
       return;
     }
@@ -1005,36 +940,130 @@ class TransactionConnection extends Connection {
     return super.rollback(options);
   }
 
-  protected override live(): Session {
-    this.scope.checkActive();
-    return this.outer();
-  }
-
-  protected override forRequest(): Session {
-    this.scope.checkRequest();
-    return this.outer();
-  }
-
-  protected override owner(): Session {
-    return this.outer();
+  protected override createAccess(): ConnectionAccess {
+    return new TransactionAccess(this, this.session, this.outer, this.scope);
   }
 
   private usable(): boolean {
     try {
-      this.live();
+      this.access.live();
       return true;
     } catch {
       return false;
     }
   }
+}
 
-  protected override transactionScope(): TransactionScope {
-    return this.scope;
+/**
+ * A plain connection's {@link SessionAccess}: its session, as it is, for
+ * every use. Other handles' extend it.
+ */
+export class ConnectionAccess implements SessionAccess {
+  /** The handle, for the trace context. */
+  protected readonly connection: Connection;
+  protected readonly session: Session;
+
+  constructor(connection: Connection, session: Session) {
+    this.connection = connection;
+    this.session = session;
+  }
+
+  live(): Session {
+    return this.session;
+  }
+
+  forRequest(): Session {
+    return this.live();
+  }
+
+  owner(): Session {
+    return this.live();
+  }
+
+  get scope(): TransactionScope | undefined {
+    return undefined;
+  }
+
+  /** What every request made through the handle checks at its turn, if anything. */
+  protected turnCheck(): (() => void) | undefined {
+    return undefined;
+  }
+
+  resultOptions(options: RequestOptions | undefined): ResultOptions {
+    return { ...resultOptionsOf(options, this.session.config.types), check: this.turnCheck() };
+  }
+
+  waitOptions(options: PingOptions | undefined): WaitOptions {
+    return { ...waitOptions(options), check: this.turnCheck() };
+  }
+
+  /**
+   * Runs `run` through the `sybase-ase-node:query` tracing channel when it
+   * has subscribers, with `sql` (and `procedure`, for a call) in the context.
+   */
+  traced<T extends QueryResult<unknown>>(
+    sql: string,
+    procedure: string | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!queryChannel.hasSubscribers) return run();
+    const { session } = this;
+    const { host, port, user } = session.config;
+    const context: QueryTraceContext = {
+      sql,
+      ...(procedure !== undefined && { procedure }),
+      connection: this.connection,
+      host,
+      port,
+      user,
+      database: session.database,
+      spid: session.spid,
+    };
+    return queryChannel.tracePromise(run, context);
+  }
+}
+
+/**
+ * A transaction's handle's access: refused once the transaction is over,
+ * its own requests also while a nested `transaction()` runs, each request
+ * checked at its turn; prepared statements outlive the transaction.
+ */
+class TransactionAccess extends ConnectionAccess {
+  private readonly outer: () => Session;
+  private readonly transactionScope: TransactionScope;
+
+  constructor(
+    connection: Connection,
+    session: Session,
+    outer: () => Session,
+    scope: TransactionScope,
+  ) {
+    super(connection, session);
+    this.outer = outer;
+    this.transactionScope = scope;
+  }
+
+  override live(): Session {
+    this.transactionScope.checkActive();
+    return this.outer();
+  }
+
+  override forRequest(): Session {
+    this.transactionScope.checkRequest();
+    return this.outer();
+  }
+
+  override owner(): Session {
+    return this.outer();
+  }
+
+  override get scope(): TransactionScope {
+    return this.transactionScope;
   }
 
   protected override turnCheck(): () => void {
     const session = this.outer();
-    return () => this.scope.checkTurn(session);
+    return () => this.transactionScope.checkTurn(session);
   }
 }
 

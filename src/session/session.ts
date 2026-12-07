@@ -82,7 +82,7 @@ import { isDone, isErrorMessage, serverMessage, serverMessages } from './message
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import { StatementRegistry, type StatementState } from './statements.ts';
-import type { IsolationLevel } from './transaction.ts';
+import type { IsolationLevel, TransactionState } from './transaction.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
 export interface SessionConfig {
@@ -551,6 +551,8 @@ export class Session {
   private syncProbes = 0;
   /** The statements prepared on this session and not deallocated. */
   private readonly statements = new StatementRegistry();
+  /** What the transaction helpers remember of this session (src/session/transaction.ts). */
+  readonly transactionState: TransactionState = { restoreIsolation: false, savepoints: 0 };
 
   /**
    * Takes over `stream`. Use {@link openSession}, which also logs in.

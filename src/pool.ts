@@ -13,7 +13,13 @@ import {
   checkTimeout,
   resolveConfig,
 } from './config.ts';
-import { Connection, type ConnectionState, isolationOf, resultOptionsOf } from './connection.ts';
+import {
+  Connection,
+  ConnectionAccess,
+  type ConnectionState,
+  isolationOf,
+  resultOptionsOf,
+} from './connection.ts';
 import { AseError, type ServerMessage } from './errors.ts';
 import type {
   BatchOptions,
@@ -952,11 +958,8 @@ export class PooledConnection extends Connection {
     return this.release();
   }
 
-  protected override live(): Session {
-    if (this.released !== undefined) {
-      throw new AseError('ECLOSED', 'the connection has been released to the pool');
-    }
-    return super.live();
+  protected override createAccess(): ConnectionAccess {
+    return new PooledAccess(this, this.session, () => this.released !== undefined);
   }
 }
 
@@ -1130,3 +1133,20 @@ function endedError(): AseError {
 }
 
 function noop(): void {}
+
+/** A pooled handle's access: refused (`ECLOSED`) once it has been released. */
+class PooledAccess extends ConnectionAccess {
+  private readonly released: () => boolean;
+
+  constructor(connection: Connection, session: Session, released: () => boolean) {
+    super(connection, session);
+    this.released = released;
+  }
+
+  override live(): Session {
+    if (this.released()) {
+      throw new AseError('ECLOSED', 'the connection has been released to the pool');
+    }
+    return super.live();
+  }
+}
