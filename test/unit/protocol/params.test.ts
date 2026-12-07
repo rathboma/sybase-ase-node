@@ -19,7 +19,7 @@ import {
 } from '../../../src/protocol/tokens/paramfmt.ts';
 import {
   type ParamsToken,
-  encodeParams as paramsToken,
+  encodeParamsToken as paramsToken,
 } from '../../../src/protocol/tokens/params.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
 import { DataType } from '../../../src/types/datatypes.ts';

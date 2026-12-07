@@ -12,6 +12,7 @@ import type { ByteOrder } from '../bytes/byte-reader.ts';
 import { ByteWriter } from '../bytes/byte-writer.ts';
 import { TokenCode } from '../tokens/index.ts';
 import { encodeParamFormat } from '../tokens/paramfmt.ts';
+import { encodeParamTokens } from '../tokens/params.ts';
 import type { LanguageParamsOptions, RequestParam } from './language.ts';
 
 /** The operations of a dynamic request (03 §4.1). */
@@ -149,11 +150,10 @@ export function encodeDynamicExec(
     wide,
   );
   if (!hasArgs) return token;
-  const parts: Uint8Array[] = [token];
-  if (!suppress)
-    parts.push(format ?? encodeExecFormat(params, { byteOrder, encodeText, allowWide }));
-  parts.push(Uint8Array.of(TokenCode.PARAMS), ...params.map((param) => param.data));
-  return Buffer.concat(parts);
+  return Buffer.concat([
+    token,
+    ...encodeParamTokens(params, { byteOrder, encodeText, allowWide }, suppress ? null : format),
+  ]);
 }
 
 /** The PARAMFMT (or PARAMFMT2) an execution sends for `params`: what decides whether the next may suppress it. */

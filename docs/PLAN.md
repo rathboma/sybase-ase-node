@@ -22,7 +22,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M8 | Transactions, session state and Pool | ✅ done | #38 (#39-#40) |
 | M9 | Prepared statements (TDS_DYNAMIC) and batched execution | 🟨 in progress (M9.1 prepared statements, `executeMany` done) | #41 (#42-#43) |
 | M10 | 1.0: docs, examples, compatibility matrix, release | 🟨 in progress | #44 (#45-#47) |
-| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91, #94, #100, #101, #90, #118, #97, #98, #99, #106, #107 done) | #87 (#88-#110) |
+| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91, #94, #100, #101, #90, #118, #97, #98, #99, #106, #107, #103 done) | #87 (#88-#110) |
 | later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — | #48 |
 
 Each milestone has a tracking issue on GitHub (rathboma/sybase-ase-node) with
@@ -455,7 +455,7 @@ Tasks:
       server doesn't validate them). (M5.2: `encodeParam()` in
       `src/types/param-encoder.ts`, the `sql.*` descriptors and
       `{ type, value }` in `src/types/param-types.ts`, `encodeParamFormat()`
-      and `encodeParams()` in `src/protocol/tokens/`; D37. An untyped NULL
+      and `encodeParamTokens()` in `src/protocol/tokens/`; D37. An untyped NULL
       is VARBINARY, as VARCHAR NULL can't go into numeric columns (257,
       LIVE); dates and money round as ASE rounds (LIVE); PARAMFMT unless
       its length overflows. Golden vectors in both byte orders and

@@ -5,12 +5,14 @@
 
 import { constants, createPublicKey, publicEncrypt } from 'node:crypto';
 import { AseError } from '../../errors.ts';
-import { DataType } from '../../types/datatypes.ts';
+import { DataType, MAX_DECLARED_LENGTH, type TypeInfo } from '../../types/datatypes.ts';
 import type { Value } from '../../types/values.ts';
 import type { ByteOrder } from '../bytes/byte-reader.ts';
 import { ByteWriter } from '../bytes/byte-writer.ts';
 import { TokenCode } from '../tokens/index.ts';
 import { MsgId, MsgStatus } from '../tokens/msg.ts';
+import type { ParamFormat } from '../tokens/paramfmt.ts';
+import { encodeParamTokens, type RequestParam } from '../tokens/params.ts';
 
 /** The cipher suite in the server's offer: RSA, the only one ASE sends. */
 export const CIPHER_SUITE_RSA = 1;
@@ -20,9 +22,6 @@ export const SYMMETRIC_KEY_LENGTH = 32;
 
 /** What OAEP with SHA-1 takes from every block: two digests and two bytes (RFC 8017 §7.1.1). */
 const OAEP_SHA1_OVERHEAD = 2 * 20 + 2;
-
-/** The largest LONGBINARY the formats announce, as CT-Lib and FreeTDS do. */
-const LONGBINARY_MAX = 0x7fffffff;
 
 /** The server's offer: an RSA public key and a nonce to encrypt with the secret. */
 export interface KeyOffer {
@@ -111,56 +110,48 @@ export interface PasswordReply {
  * The formats are PARAMFMT, never PARAMFMT2.
  */
 export function encodePasswordReply(reply: PasswordReply, byteOrder: ByteOrder = 'le'): Buffer {
-  const w = new ByteWriter(byteOrder, 1024);
-  message(w, MsgId.SEC_LOGPWD3);
-  paramFormat(w, [longBinaryFormat]);
-  w.u8(TokenCode.PARAMS);
-  longBinary(w, reply.password);
-
-  message(w, MsgId.SEC_REMPWD3);
-  paramFormat(w, [varCharFormat, longBinaryFormat]);
-  w.u8(TokenCode.PARAMS).u8(0); // the server name: empty
-  longBinary(w, reply.password);
-
+  const parts: Uint8Array[] = [];
+  const send = (id: number, params: readonly RequestParam[]): void => {
+    parts.push(message(id, byteOrder), ...encodeParamTokens(params, { byteOrder, ...NARROW }));
+  };
+  send(MsgId.SEC_LOGPWD3, [longBinary(reply.password, byteOrder)]);
+  // The server name: empty.
+  send(MsgId.SEC_REMPWD3, [EMPTY_SERVER_NAME, longBinary(reply.password, byteOrder)]);
   if (reply.symmetricKey !== undefined) {
-    message(w, MsgId.SEC_SYMKEY);
-    paramFormat(w, [longBinaryFormat]);
-    w.u8(TokenCode.PARAMS);
-    longBinary(w, reply.symmetricKey);
+    send(MsgId.SEC_SYMKEY, [longBinary(reply.symmetricKey, byteOrder)]);
   }
-  return w.toBuffer();
+  return Buffer.concat(parts);
 }
 
 /** MSG: a u8 length (3), status HAS_ARGS, the u16 id. */
-function message(w: ByteWriter, id: number): void {
-  w.u8(TokenCode.MSG).u8(3).u8(MsgStatus.HAS_ARGS).u16(id);
+function message(id: number, byteOrder: ByteOrder): Buffer {
+  return new ByteWriter(byteOrder, 5)
+    .u8(TokenCode.MSG)
+    .u8(3)
+    .u8(MsgStatus.HAS_ARGS)
+    .u16(id)
+    .toBuffer();
 }
 
 /**
- * PARAMFMT: a u16 length, a u16 count, then per parameter an empty name,
- * status 0, usertype 0, the datatype with its length information and an
- * empty locale.
+ * PARAMFMT, never PARAMFMT2: the names and locales are empty, so any
+ * charset encodes them.
  */
-function paramFormat(w: ByteWriter, formats: readonly ((w: ByteWriter) => void)[]): void {
-  w.u8(TokenCode.PARAMFMT);
-  const at = w.length;
-  w.u16(0).u16(formats.length);
-  for (const format of formats) {
-    w.u8(0).u8(0).u32(0);
-    format(w);
-    w.u8(0);
-  }
-  w.setU16(at, w.length - at - 2);
+const NARROW = { encodeText: (text: string) => Buffer.from(text, 'latin1'), allowWide: false };
+
+/** An unnamed parameter: status 0, usertype 0, no locale. */
+function unnamed(info: TypeInfo): ParamFormat {
+  return { name: '', status: 0, userType: 0, locale: '', ...info };
 }
 
-function longBinaryFormat(w: ByteWriter): void {
-  w.u8(DataType.LONGBINARY).u32(LONGBINARY_MAX);
+function longBinary(data: Uint8Array, byteOrder: ByteOrder): RequestParam {
+  return {
+    format: unnamed({ dataType: DataType.LONGBINARY, length: MAX_DECLARED_LENGTH }),
+    data: new ByteWriter(byteOrder, 4 + data.length).u32(data.length).bytes(data).toBuffer(),
+  };
 }
 
-function varCharFormat(w: ByteWriter): void {
-  w.u8(DataType.VARCHAR).u8(255);
-}
-
-function longBinary(w: ByteWriter, data: Uint8Array): void {
-  w.u32(data.length).bytes(data);
-}
+const EMPTY_SERVER_NAME: RequestParam = {
+  format: unnamed({ dataType: DataType.VARCHAR, length: 255 }),
+  data: Uint8Array.of(0),
+};

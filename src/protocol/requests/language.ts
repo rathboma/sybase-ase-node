@@ -6,6 +6,7 @@ import type { ByteOrder } from '../bytes/byte-reader.ts';
 import { ByteWriter } from '../bytes/byte-writer.ts';
 import { TokenCode } from '../tokens/index.ts';
 import { encodeParamFormat, type ParamFormat } from '../tokens/paramfmt.ts';
+import { encodeParamTokens, type ParamTokensOptions, type RequestParam } from '../tokens/params.ts';
 
 /** LANGUAGE status bits (03 §2.1). */
 export const LanguageStatus = {
@@ -33,19 +34,10 @@ export function encodeLanguage(text: Uint8Array, byteOrder: ByteOrder = 'le', st
     .toBuffer();
 }
 
-/** A parameter of a request: its format, and its value as PARAMS carries it (src/types/param-encoder.ts). */
-export interface RequestParam {
-  readonly format: ParamFormat;
-  readonly data: Uint8Array;
-}
+export type { RequestParam } from '../tokens/params.ts';
 
-export interface LanguageParamsOptions {
-  readonly byteOrder: ByteOrder;
-  /** Encodes the parameter names in the session charset. */
-  readonly encodeText: (text: string) => Uint8Array;
-  /** The server granted WIDETABLE, so PARAMFMT2 may describe parameters PARAMFMT can't. */
-  readonly allowWide: boolean;
-}
+/** How a request's parameter tokens are written ({@link ParamTokensOptions}). */
+export type LanguageParamsOptions = ParamTokensOptions;
 
 /**
  * A language command with parameters (03 §2.2), the whole message:
@@ -58,21 +50,11 @@ export interface LanguageParamsOptions {
 export function encodeLanguageWithParams(
   text: Uint8Array,
   params: readonly RequestParam[],
-  { byteOrder, encodeText, allowWide }: LanguageParamsOptions,
+  options: LanguageParamsOptions,
 ): Buffer {
-  const format = encodeParamFormat(
-    params.map((param) => param.format),
-    byteOrder,
-    encodeText,
-    allowWide,
-  );
-  // Concatenated in one go: PARAMS has no length to fill in, so no
-  // intermediate PARAMS buffer is needed.
   return Buffer.concat([
-    encodeLanguage(text, byteOrder, LanguageStatus.PARAMS),
-    format,
-    Uint8Array.of(TokenCode.PARAMS),
-    ...params.map((param) => param.data),
+    encodeLanguage(text, options.byteOrder, LanguageStatus.PARAMS),
+    ...encodeParamTokens(params, options),
   ]);
 }
 

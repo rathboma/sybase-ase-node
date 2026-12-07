@@ -25,7 +25,7 @@ import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import { RequestCapability } from '../protocol/capabilities.ts';
 import { type ParamFormat, ParamStatus } from '../protocol/tokens/paramfmt.ts';
-import { DataType, type TypeInfo, UserType } from './datatypes.ts';
+import { DataType, MAX_DECLARED_LENGTH, type TypeInfo, UserType } from './datatypes.ts';
 import {
   BIG_DATETIME_UNIX_DAY,
   civilDays,
@@ -134,8 +134,6 @@ const SHORT_MAX = 255;
  * jConnect sends them past exactly this size.
  */
 export const LONG_PARAM_MAX = 16_384;
-/** The length a LONGCHAR or LONGBINARY parameter declares when none is given, as jConnect's do. */
-const LONG_DECLARED = 0x7fff_ffff;
 
 /** A BLOB's usertype in a procedure call, by blob type: text, image, unitext (02 §3.13, LIVE). */
 const RPC_BLOB_USERTYPES: ReadonlyMap<number, number> = new Map([
@@ -284,7 +282,7 @@ export function frameParam(
  */
 function widest(type: ResolvedType): ResolvedType {
   return takesLength(type.type) && type.length === undefined
-    ? { ...type, length: LONG_DECLARED }
+    ? { ...type, length: MAX_DECLARED_LENGTH }
     : type;
 }
 
@@ -814,7 +812,7 @@ function shortChar(
 function longChar(bytes: Uint8Array | null, length: number | undefined): Encoded {
   const size = bytes?.length ?? 0;
   return {
-    info: { dataType: DataType.LONGCHAR, length: declared(length, size, LONG_DECLARED) },
+    info: { dataType: DataType.LONGCHAR, length: declared(length, size, MAX_DECLARED_LENGTH) },
     data: bytes,
   };
 }
@@ -875,9 +873,13 @@ function unicodeData(
   const bytes = text === null ? null : encodeUtf16(text, ctx.byteOrder);
   const size = bytes?.length ?? 0;
   if (size <= LONG_PARAM_MAX) {
-    const bytesLength = length === undefined ? undefined : Math.min(length * 2, LONG_DECLARED);
+    const bytesLength =
+      length === undefined ? undefined : Math.min(length * 2, MAX_DECLARED_LENGTH);
     return {
-      info: { dataType: DataType.LONGBINARY, length: declared(bytesLength, size, LONG_DECLARED) },
+      info: {
+        dataType: DataType.LONGBINARY,
+        length: declared(bytesLength, size, MAX_DECLARED_LENGTH),
+      },
       userType: type === 'unichar' ? UserType.UNICHAR : UserType.UNIVARCHAR,
       data: bytes,
     };
@@ -898,7 +900,7 @@ function binaryData(
   }
   if (size <= LONG_PARAM_MAX) {
     return {
-      info: { dataType: DataType.LONGBINARY, length: declared(length, size, LONG_DECLARED) },
+      info: { dataType: DataType.LONGBINARY, length: declared(length, size, MAX_DECLARED_LENGTH) },
       data: bytes,
     };
   }

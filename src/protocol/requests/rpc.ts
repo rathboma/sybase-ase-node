@@ -7,6 +7,7 @@ import type { ByteOrder } from '../bytes/byte-reader.ts';
 import { ByteWriter } from '../bytes/byte-writer.ts';
 import { TokenCode } from '../tokens/index.ts';
 import { encodeParamFormat } from '../tokens/paramfmt.ts';
+import { encodeParamTokens } from '../tokens/params.ts';
 import type { LanguageParamsOptions, RequestParam } from './language.ts';
 
 /** DBRPC options (03 §3.1). */
@@ -74,28 +75,18 @@ export interface RpcOptionsInput extends LanguageParamsOptions {
 export function encodeRpc(
   name: Uint8Array,
   params: readonly RequestParam[],
-  { byteOrder, encodeText, allowWide, allowDbRpc2, recompile }: RpcOptionsInput,
+  options: RpcOptionsInput,
 ): Buffer {
+  const { byteOrder, allowDbRpc2, recompile } = options;
   if (name.length > DBRPC_MAX_NAME && !allowDbRpc2) {
     throw new AseError(
       'EPARAM',
       `the procedure name is ${name.length} bytes: over ${DBRPC_MAX_NAME} needs DBRPC2, which the server didn't grant (request capability 87)`,
     );
   }
-  const options =
+  const status =
     (recompile ? RpcOptions.RECOMPILE : 0) | (params.length > 0 ? RpcOptions.PARAMS : 0);
-  const rpc = encodeDbRpc(name, byteOrder, options, name.length > DBRPC_MAX_NAME);
+  const rpc = encodeDbRpc(name, byteOrder, status, name.length > DBRPC_MAX_NAME);
   if (params.length === 0) return rpc;
-  const format = encodeParamFormat(
-    params.map((param) => param.format),
-    byteOrder,
-    encodeText,
-    allowWide,
-  );
-  return Buffer.concat([
-    rpc,
-    format,
-    Uint8Array.of(TokenCode.PARAMS),
-    ...params.map((param) => param.data),
-  ]);
+  return Buffer.concat([rpc, ...encodeParamTokens(params, options)]);
 }
