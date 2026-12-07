@@ -292,8 +292,7 @@ describe('packBatch (D47, 03 §2.4)', () => {
   });
 
   it('fills each request up to the room, and says where each starts', () => {
-    const header = packBatch(text, encoded([]), options, 1000).payloads.length;
-    expect(header).toBe(0);
+    expect(packBatch(text, encoded([]), options, 1000)).toEqual({ payloads: [], starts: [0] });
     const { payloads, starts } = packBatch(text, encoded([100, 100, 100, 100, 100]), options, 250);
     expect(starts).toEqual([0, 2, 4, 5]);
     expect(payloads).toHaveLength(3);

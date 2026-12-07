@@ -72,7 +72,6 @@ const NO_MESSAGE: ServerMessage = {
   line: 0,
 };
 
-/** Counts and errors by row, from the tokens of a batch's responses. */
 /**
  * The batch's rows packed into requests (03 §2.4, D47): each fits in a
  * packet of `room` bytes of payload, or holds one row, when a row needs
@@ -108,6 +107,7 @@ export function packBatch(
   return { payloads, starts };
 }
 
+/** Counts and errors by row, from the tokens of a batch's responses. */
 export class BatchTracker {
   /** Each row's count, by row index, for the rows that ran. */
   readonly rowCounts: number[] = [];

@@ -3,7 +3,7 @@
 // session switches back and forth with `set char_convert`.
 
 import { type Charset, type CodecHook, resolveCharset } from '../charset/index.ts';
-import { AseError } from '../errors.ts';
+import { AseError, type ServerMessage } from '../errors.ts';
 import { loadIconvLite } from './iconv-lite.ts';
 
 /** The charset with an ASE name, whatever its case. Throws `ECHARSET` when there is no codec for it. */
@@ -42,11 +42,7 @@ const CHAR_CONVERT = /\bset(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)+char_convert\b/i;
 const CSNAME_MARKER = 'sybase_ase_node_csname:';
 
 /** A message the server sent: what {@link SessionCharsets.sync} reads its answer from. */
-interface PrintedMessage {
-  readonly number: number;
-  readonly severity: number;
-  readonly message: string;
-}
+type PrintedMessage = Pick<ServerMessage, 'number' | 'severity' | 'message'>;
 
 /**
  * Sends `sql` as a request of the session's own, in its turn, handing

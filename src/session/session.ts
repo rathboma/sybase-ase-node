@@ -222,7 +222,6 @@ export interface PreparedExecRequest extends ResultOptions {
   readonly params: readonly ParamInput[];
 }
 
-/** What the session knows of a statement it prepared. */
 /** "Prepared statement ... does not exist" (LIVE). */
 const NO_SUCH_STATEMENT = 590;
 

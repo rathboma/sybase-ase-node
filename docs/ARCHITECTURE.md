@@ -293,6 +293,13 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   with code `ELOGIN`.
   Then run the post-login setup batch (`set textsize 2147483647`, plus
   configurable `set` options) and `init`.
+- **Modules** (#96): `session.ts` keeps the request queue, the turns and
+  the transport glue. Beside it: `charsets.ts` (`SessionCharsets`: which
+  charset text is in, as the login's ENVCHANGE and `set char_convert`
+  move it, 02 §5.1; the `@@client_csname` check goes in as a callback),
+  `statements.ts` (`StatementRegistry`: the prepared statements' ids and
+  last formats, 03 §4), `batch.ts` (`packBatch`, how `executeMany()`'s
+  rows go into requests, and `BatchTracker`, 03 §2.4).
 - **One request path** (#97): every request, the driver's own included
   (the setup batch, `init`, `sp_password`), goes through `stream()` →
   `perform()` → `send()`, so one `ResponseReader` decides what is an
