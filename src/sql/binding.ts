@@ -3,7 +3,6 @@
 // tag's and a procedure call's.
 
 import { AseError } from '../errors.ts';
-import { MAX_PARAMETERS } from '../protocol/tokens/paramfmt.ts';
 import { type ParamInput, snapshotParam } from '../types/param-encoder.ts';
 import { isTypedParam } from '../types/param-types.ts';
 
@@ -14,15 +13,7 @@ export function isPlainObject(value: unknown): boolean {
   return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
-/** Throws `EPARAM` for more parameters than `what` (a request, a procedure call) can carry. */
-export function checkParamCount(count: number, what = 'a request'): void {
-  if (count > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${count} parameters is too many: ${what} carries at most ${MAX_PARAMETERS}`,
-    );
-  }
-}
+export { checkParamCount } from '../protocol/tokens/paramfmt.ts';
 
 /**
  * Throws `EPARAM` for a value flagged as an output parameter, where the
@@ -38,9 +29,9 @@ export function refuseOutput(label: string, value: unknown, because: string): vo
 }
 
 /**
- * A bound value as the encoder takes it: its value as it is now
- * ({@link snapshotParam}), as the request may encode it only once those
- * before it are done.
+ * A bound value as the encoder takes it, its value copied as it is now
+ * ({@link snapshotParam}): the request is encoded only when its turn
+ * comes, after the caller may have changed the original.
  */
 export function paramInput(name: string, label: string, value: unknown): ParamInput {
   return { name, value: snapshotParam(value), label };
