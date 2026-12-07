@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import type { ConnectionOptions } from 'node:tls';
-import type { Charset, CodecHook } from '../charset/index.ts';
+import type { CodecHook } from '../charset/index.ts';
 import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
@@ -32,10 +32,7 @@ import {
   encodeDynamicPrepare,
   encodeExecFormat,
 } from '../protocol/requests/dynamic.ts';
-import {
-  encodeLanguage,
-  encodeLanguageWithParams,
-} from '../protocol/requests/language.ts';
+import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
@@ -77,7 +74,7 @@ import {
 } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { BatchTracker, packBatch } from './batch.ts';
-import { type CharsetResolver, charsetResolver } from './charsets.ts';
+import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
@@ -281,22 +278,6 @@ const LOGOUT_TIMEOUT_MS = 2000;
 
 /** How long `close()` waits for the server to close the connection after the logout's DONE. */
 const LOGOUT_GRACE_MS = 1000;
-
-/**
- * SQL that may change the session charset without a correct ENVCHANGE
- * (02 §5.1): after it, the session asks the server what the charset is.
- */
-// Comments may sit between `set` and `char_convert`; a match too many only
-// costs a round trip, as the check opens no transaction.
-const CHAR_CONVERT = /\bset(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)+char_convert\b/i;
-
-/**
- * What {@link Session.syncCharset} prints before `@@client_csname`: other
- * informational messages have number 0 too (`set statistics time on`'s
- * "Adaptive Server cpu time: 0 ms.", LIVE), so the answer is the one that
- * starts with this.
- */
-const CSNAME_MARKER = 'sybase_ase_node_csname:';
 
 /**
  * Opens a session: the stream, the login with the password encrypted
@@ -561,28 +542,8 @@ export class Session {
   private sessionSpid = 0;
   private currentDatabase = '';
   private transactionOpen = false;
-  /** Codecs by ASE name, resolved once each. */
-  private readonly charsets: CharsetResolver;
-  /**
-   * The codec for {@link serverCharset}, resolved the first time a
-   * parameter needs it: `null` until then, `undefined` when there's none.
-   */
-  private serverCodec: Charset | undefined | null = null;
-  /** The charset the login asked for, which the password is in (D24). */
-  private readonly clientCharset: Charset;
-  /** The charset text is in: the client charset unless the server says otherwise. */
-  private currentCharset: Charset;
-  /** The login is done: a CHARSET ENVCHANGE from now on is a `set char_convert`. */
-  private loggedIn = false;
-  /**
-   * The server's own charset, which text is in while conversion is off:
-   * the old value of the login's CHARSET ENVCHANGE (02 §5.1).
-   */
-  private serverCharset: string | undefined;
-  /** The charset converted to before `set char_convert off`, which `on` goes back to. */
-  private convertedCharset: string | undefined;
-  /** A CHARSET ENVCHANGE came in the response being read, after login. */
-  private charsetChanged = false;
+  /** Which charset text is in, as the login and `set char_convert` move it (02 §5.1). */
+  private readonly charsets: SessionCharsets;
   private currentPacketSize = DEFAULT_PACKET_SIZE;
   /** From an ENVCHANGE, to apply once its message has been read (01 §3). */
   private newPacketSize: number | undefined;
@@ -603,13 +564,16 @@ export class Session {
   ) {
     // Kept by openSession only for the change: no reason to hold on to it.
     this.config = config.newPassword === undefined ? config : { ...config, newPassword: undefined };
-    this.charsets = charsets;
-    this.clientCharset = charsets(config.charset);
-    this.currentCharset = this.clientCharset;
+    this.charsets = new SessionCharsets(charsets, config.charset, (charset) => {
+      this.parser.context.decodeText = charset.decode;
+    });
     const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
-      context: { ...createParseContext(config.byteOrder), decodeText: this.currentCharset.decode },
+      context: {
+        ...createParseContext(config.byteOrder),
+        decodeText: this.charsets.current.decode,
+      },
       ...(debug !== undefined && {
         onSkip: ({ name, code, length }) => {
           const token: SkippedDebugToken = { type: name, skipped: true, code, length };
@@ -656,7 +620,7 @@ export class Session {
    * refused that or `set char_convert` changed it.
    */
   get charset(): string {
-    return this.currentCharset.name;
+    return this.charsets.current.name;
   }
 
   /** The packet size the server confirmed: what we send and receive. */
@@ -732,7 +696,7 @@ export class Session {
     this.sessionSpid = spid;
     this.granted = capabilities;
     this.adoptPacketSize();
-    this.loggedIn = true;
+    this.charsets.loginDone();
     return 'done';
   }
 
@@ -756,8 +720,8 @@ export class Session {
       throw new ServerError(expired, { code: 'ELOGIN', messages: [...this.startup] });
     }
     const { password } = this.config;
-    const charset = this.currentCharset.name;
-    const server = this.serverCharset;
+    const charset = this.charsets.current.name;
+    const server = this.charsets.server;
     // biome-ignore lint/suspicious/noControlCharactersInRegex: the ASCII range
     const ascii = /^[\x00-\x7f]*$/.test(newPassword);
     if (!ascii && server !== undefined && server !== charset && server !== 'utf8') {
@@ -767,7 +731,7 @@ export class Session {
       );
     }
     try {
-      this.currentCharset.encode(`${password}${newPassword}`);
+      this.charsets.current.encode(`${password}${newPassword}`);
     } catch {
       // Not the codec's message, which may quote a password.
       throw new AseError(
@@ -790,7 +754,7 @@ export class Session {
     const offer = readKeyOffer(negotiation.msgId, negotiation.params);
     const password = encryptWithNonce(
       offer,
-      passwordBytes(this.config.password, this.clientCharset),
+      passwordBytes(this.config.password, this.charsets.client),
     );
     const symmetricKey =
       offer.msgId === MsgId.SEC_ENCRYPT4
@@ -954,7 +918,7 @@ export class Session {
     const encode = (): Buffer => {
       const payload = encodeDynamicPrepare(
         id,
-        this.currentCharset.encode(request.sql),
+        this.charsets.current.encode(request.sql),
         this.config.byteOrder,
         this.wideDynamic(),
       );
@@ -1015,7 +979,7 @@ export class Session {
       if (state === undefined) {
         throw new AseError('ECLOSED', `the prepared statement ${id} has been deallocated`);
       }
-      const charset = this.currentCharset;
+      const charset = this.charsets.current;
       const granted = this.granted.request;
       const encoded = this.encodeParams(params, types, 'dynamic');
       const options = {
@@ -1120,7 +1084,7 @@ export class Session {
         );
       }
       const { byteOrder } = this.config;
-      const charset = this.currentCharset;
+      const charset = this.charsets.current;
       const text = charset.encode(request.sql);
       const encoded = encodeParamRows(rows, this.paramContext(types));
       const options = {
@@ -1421,7 +1385,7 @@ export class Session {
         settle = await read(payload);
       } finally {
         // Also for a request that was cancelled: what it ran before that stays done.
-        const follow = this.charsetChanged || (sql !== undefined && CHAR_CONVERT.test(sql));
+        const follow = this.charsets.mustSync(sql);
         if (follow && this.currentState !== 'closed') await this.syncCharset();
       }
       return settle();
@@ -1439,7 +1403,7 @@ export class Session {
    */
   private encodeRequest({ sql, params, types = this.config.types }: SqlRequest): Buffer {
     const { byteOrder } = this.config;
-    const charset = this.currentCharset;
+    const charset = this.charsets.current;
     const text = charset.encode(sql);
     if (params === undefined || params.length === 0) return encodeLanguage(text, byteOrder);
     return encodeLanguageWithParams(text, this.encodeParams(params, types), {
@@ -1460,7 +1424,7 @@ export class Session {
     recompile,
     types = this.config.types,
   }: ProcedureRequest): Buffer {
-    const charset = this.currentCharset;
+    const charset = this.charsets.current;
     const name = charset.encode(procedure);
     const granted = this.granted.request;
     return encodeRpc(name, params.length === 0 ? [] : this.encodeParams(params, types, 'rpc'), {
@@ -1491,8 +1455,8 @@ export class Session {
   private paramContext(types: TypeMapping, kind: ParamKind = 'language'): ParamContext {
     return {
       byteOrder: this.config.byteOrder,
-      charset: this.currentCharset,
-      serverCharset: this.serverCodecOrUndefined(),
+      charset: this.charsets.current,
+      serverCharset: this.charsets.serverCodecOrUndefined(),
       timeZone: types.timeZone,
       granted: this.granted.request,
       rpc: kind === 'rpc',
@@ -1501,60 +1465,22 @@ export class Session {
   }
 
   /**
-   * The server's own charset (02 §5.1), as the parameter encoder needs it:
-   * `undefined` when the login didn't say or the driver has no codec for
-   * it, so only ASCII counts as one it holds.
-   */
-  private serverCodecOrUndefined(): Charset | undefined {
-    if (this.serverCodec === null) {
-      const name = this.serverCharset;
-      this.serverCodec = undefined;
-      if (name !== undefined) {
-        try {
-          this.serverCodec = this.charsets(name);
-        } catch (error) {
-          if (!(error instanceof AseError && error.code === 'ECHARSET')) throw error;
-        }
-      }
-    }
-    return this.serverCodec;
-  }
-
-  /**
-   * Switches to the charset the server says the session is in,
-   * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). Asked
-   * with `print`, not `select`: on ASE 15.7 in chained mode a select
-   * begins a transaction, and a print doesn't (LIVE). The answer is the
-   * message that starts with {@link CSNAME_MARKER}. NULL, which prints
-   * as NUL characters, means no conversion, so the server's own charset.
-   * One the driver can't convert closes the session with `ECHARSET`, as
-   * its ENVCHANGE would: nothing after could be read right.
-   *
-   * No message means the server ran nothing (`set noexec on`, `set
-   * parseonly on`: LIVE, a bare DONE), so no `set char_convert` ran
-   * either: the charset stays as it is, or as an ENVCHANGE in the
-   * response set it.
+   * Asks the server which charset the session is in, and switches to it
+   * ({@link SessionCharsets.sync}). One the driver can't convert closes
+   * the session with `ECHARSET`, as its ENVCHANGE would: nothing after
+   * could be read right.
    */
   private async syncCharset(): Promise<void> {
-    this.charsetChanged = false;
-    const sql = `print '${CSNAME_MARKER}%1!', @@client_csname`;
-    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
-    let printed: ServerMessage | undefined;
-    await this.send(PacketType.NORMAL, payload, (token) => {
-      if (printed !== undefined) return;
-      const m = serverMessage(token);
-      if (m !== undefined && m.number === 0 && m.severity <= 10) {
-        if (m.message.startsWith(CSNAME_MARKER)) printed = m;
-      }
-    });
-    if (printed === undefined) return;
-    const value = printed.message.slice(CSNAME_MARKER.length).replaceAll('\0', '').trim();
-    const name = value === '' ? this.serverCharset : value;
-    if (name === undefined || name === this.currentCharset.name) return;
     try {
-      this.useCharset(name);
+      await this.charsets.sync(async (sql, onMessage) => {
+        const payload = encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
+        await this.send(PacketType.NORMAL, payload, (token) => {
+          const message = serverMessage(token);
+          if (message !== undefined) onMessage(message);
+        });
+      });
     } catch (error) {
-      this.destroy(error as AseError);
+      if (error instanceof AseError && error.code === 'ECHARSET') this.destroy(error);
       throw error;
     }
   }
@@ -1903,7 +1829,7 @@ export class Session {
     this.syncProbes += 1;
     attention.probes.push(this.syncProbes);
     const sql = `select ${SYNC_VARIABLE}${this.syncProbes}`;
-    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+    const payload = encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
     this.transport.send(PacketType.NORMAL, payload);
   }
 
@@ -1913,7 +1839,7 @@ export class Session {
       if (kind === EnvChangeType.DATABASE) {
         this.currentDatabase = newValue;
       } else if (kind === EnvChangeType.CHARSET) {
-        this.useCharset(this.charsetAfter(newValue, oldValue));
+        this.charsets.envChange(newValue, oldValue);
       } else if (kind === EnvChangeType.PACKET_SIZE) {
         const size = Number(newValue);
         if (!(/^\d+$/.test(newValue) && size > HEADER_LENGTH && size <= MAX_PACKET_LENGTH)) {
@@ -1922,41 +1848,6 @@ export class Session {
         this.newPacketSize = size;
       }
     }
-  }
-
-  /**
-   * The charset text is in after a CHARSET ENVCHANGE (02 §5.1). An empty
-   * new value means no conversion: text is in the server's own charset.
-   * At login that is the old value: `iso_1 → utf8`, or `iso_1 → ""` when
-   * the server refuses utf8 (01 §6.3). After login, `set char_convert`
-   * sends them, and the old value is the previous client charset; ASE also
-   * names the server charset when `on` turns conversion back on, though it
-   * converts to the charset before `off` again (LIVE). So a change after
-   * login is a best guess for the rest of its response, and the request
-   * then asks the server ({@link syncCharset}).
-   */
-  private charsetAfter(newValue: string, oldValue: string): string {
-    if (!this.loggedIn) {
-      this.serverCharset = oldValue || newValue || undefined;
-      return newValue || oldValue;
-    }
-    this.charsetChanged = true;
-    if (newValue === '') {
-      this.convertedCharset = this.currentCharset.name;
-      return this.serverCharset ?? oldValue;
-    }
-    if (oldValue === '' && this.convertedCharset !== undefined) return this.convertedCharset;
-    return newValue;
-  }
-
-  /**
-   * Reads and writes text in the charset with this ASE name from now on.
-   * Throws `ECHARSET` when there is no codec for it.
-   */
-  private useCharset(name: string): void {
-    const charset = this.charsets(name);
-    this.currentCharset = charset;
-    this.parser.context.decodeText = charset.decode;
   }
 
   /** From here on, send and accept packets of the size the server last set (01 §3). */
