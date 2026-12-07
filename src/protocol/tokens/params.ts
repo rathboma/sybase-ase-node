@@ -52,38 +52,50 @@ export interface ParamTokensOptions {
  * The PARAMS token for values already encoded in their format's layout
  * (`EncodedParam.data`, src/types/param-encoder.ts), in the format's
  * order: the token byte, then the values back to back. It has no length.
+ * Requests use {@link encodeParamTokens}; this one is for tests.
+ *
+ * @internal
  */
 export function encodeParamsToken(values: readonly Uint8Array[]): Buffer {
   return Buffer.concat([Uint8Array.of(TokenCode.PARAMS), ...values]);
 }
 
+/** The PARAMFMT (or PARAMFMT2, see {@link encodeParamFormat}) for a request's parameters. */
+export function encodeRequestParamFormat(
+  params: readonly RequestParam[],
+  { byteOrder, encodeText, allowWide }: ParamTokensOptions,
+): Buffer {
+  return encodeParamFormat(
+    params.map((param) => param.format),
+    byteOrder,
+    encodeText,
+    allowWide,
+  );
+}
+
+/** How {@link encodeParamTokens} writes the format. */
+export interface ParamFormatChoice {
+  /** The format, already made by {@link encodeRequestParamFormat}. */
+  readonly format?: Uint8Array | undefined;
+  /** Leave the format out: a prepared statement's execution that may suppress it (03 §4.1). */
+  readonly omitFormat?: boolean | undefined;
+}
+
 /**
  * A request's parameter tokens (03 §2.2, §3.2, §4.1): PARAMFMT (or
- * PARAMFMT2, see {@link encodeParamFormat}), then one PARAMS with every
- * value. Returned as parts, for the caller to concatenate with the
- * message's other tokens in one go: PARAMS has no length to fill in, so
- * no intermediate buffer of the values is needed. `format` is the
- * PARAMFMT when it's already made, or `null` to leave it out (a prepared
- * statement's suppressed format). Throws `EPARAM` for a format the server
- * can't be sent.
+ * PARAMFMT2), then one PARAMS with every value. Returned as parts, for
+ * the caller to concatenate with the message's other tokens in one go:
+ * PARAMS has no length to fill in, so no intermediate buffer of the
+ * values is needed. Throws `EPARAM` for a format the server can't be
+ * sent.
  */
 export function encodeParamTokens(
   params: readonly RequestParam[],
-  { byteOrder, encodeText, allowWide }: ParamTokensOptions,
-  format?: Uint8Array | null,
+  options: ParamTokensOptions,
+  { format, omitFormat = false }: ParamFormatChoice = {},
 ): Uint8Array[] {
   const parts: Uint8Array[] = [];
-  if (format !== null) {
-    parts.push(
-      format ??
-        encodeParamFormat(
-          params.map((param) => param.format),
-          byteOrder,
-          encodeText,
-          allowWide,
-        ),
-    );
-  }
+  if (!omitFormat) parts.push(format ?? encodeRequestParamFormat(params, options));
   parts.push(Uint8Array.of(TokenCode.PARAMS));
   for (const param of params) parts.push(param.data);
   return parts;

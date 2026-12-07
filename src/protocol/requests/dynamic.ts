@@ -11,8 +11,7 @@ import { AseError } from '../../errors.ts';
 import type { ByteOrder } from '../bytes/byte-reader.ts';
 import { ByteWriter } from '../bytes/byte-writer.ts';
 import { TokenCode } from '../tokens/index.ts';
-import { encodeParamFormat } from '../tokens/paramfmt.ts';
-import { encodeParamTokens } from '../tokens/params.ts';
+import { encodeParamTokens, encodeRequestParamFormat } from '../tokens/params.ts';
 import type { LanguageParamsOptions, RequestParam } from './language.ts';
 
 /** The operations of a dynamic request (03 §4.1). */
@@ -152,21 +151,20 @@ export function encodeDynamicExec(
   if (!hasArgs) return token;
   return Buffer.concat([
     token,
-    ...encodeParamTokens(params, { byteOrder, encodeText, allowWide }, suppress ? null : format),
+    ...encodeParamTokens(
+      params,
+      { byteOrder, encodeText, allowWide },
+      { format, omitFormat: suppress },
+    ),
   ]);
 }
 
 /** The PARAMFMT (or PARAMFMT2) an execution sends for `params`: what decides whether the next may suppress it. */
 export function encodeExecFormat(
   params: readonly RequestParam[],
-  { byteOrder, encodeText, allowWide }: LanguageParamsOptions,
+  options: LanguageParamsOptions,
 ): Buffer {
-  return encodeParamFormat(
-    params.map((param) => param.format),
-    byteOrder,
-    encodeText,
-    allowWide,
-  );
+  return encodeRequestParamFormat(params, options);
 }
 
 /** Drops statement `id`: the whole message, DYNAMIC DEALLOC. */

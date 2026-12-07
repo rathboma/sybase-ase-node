@@ -134,8 +134,9 @@ function message(id: number, byteOrder: ByteOrder): Buffer {
 }
 
 /**
- * PARAMFMT, never PARAMFMT2: the names and locales are empty, so any
- * charset encodes them.
+ * PARAMFMT, never PARAMFMT2 (01 §7.2): `allowWide: false` is what holds
+ * the reply to it, so don't swap in the session's options. The names and
+ * locales are empty, so any charset encodes them.
  */
 const NARROW = { encodeText: (text: string) => Buffer.from(text, 'latin1'), allowWide: false };
 
