@@ -46,7 +46,7 @@ export const LOGIN_RECORD_LENGTH = 568;
 export const MAX_PASSWORD_LENGTH = 30;
 
 export interface LoginRecordOptions {
-  /** Login name, at most 30 bytes. */
+  /** Login name, at most 30 bytes in `charset`. */
   readonly user: string;
   /**
    * Plaintext password, in `charset`; only its first 30 bytes are sent, the
@@ -121,11 +121,13 @@ export function encodeLoginMessage(
 /**
  * The 568-byte login record (01 §4.1). Each string field is a zero-padded
  * array followed by a u8 "used length", written as Latin-1 (01 §6.3),
- * except the password, which is in the client charset (01 §7.1).
+ * except the user name and the password, which are in the client charset
+ * (01 §6.3, §7.1).
  *
- * Fields that change what the login means (user, language, charset) must
- * fit and be Latin-1, or this throws a `RangeError`; the password must fit
- * the client charset, and is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields
+ * Fields that change what the login means must fit, or this throws a
+ * `RangeError`: the user name in the client charset, the language and
+ * charset names in Latin-1; the password must fit the client charset, and
+ * is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields
  * (host, process, app, server and program names) are cut to fit, with `?`
  * for characters outside Latin-1.
  */
@@ -168,7 +170,7 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
   };
 
   field(descriptive(hostName, 30), 30); // 0 lhostname, 30 lhostnlen
-  field(exact('user name', user, 30), 30); // 31 lusername, 61 lusernlen
+  field(userBytes(user, charset), 30); // 31 lusername, 61 lusernlen
   field(pw, 30); // 62 lpw, 92 lpwnlen
   field(descriptive(hostProcess, 30), 30); // 93 lhostproc, 123 lhplen
   u8(order.int2, order.int4, CHAR_ASCII, order.flt, order.date); // 124 lint2 lint4 lchar lflt ldate
@@ -230,6 +232,27 @@ export function passwordBytes(password: string, charset: Charset = DEFAULT_CHARS
     throw new RangeError(`password has characters outside ${charset.name}`);
   }
   return bytes.subarray(0, MAX_PASSWORD_LENGTH);
+}
+
+/**
+ * The login name in the client charset, which ASE compares it in as it
+ * does the password (01 §6.3, LIVE): Latin-1 bytes fail on a utf8 server
+ * with a utf8 client. A `RangeError` for a name the charset can't hold or
+ * longer than 30 bytes.
+ */
+function userBytes(user: string, charset: Charset): Buffer {
+  let bytes: Buffer;
+  try {
+    bytes = charset.encode(user);
+  } catch {
+    throw new RangeError(`user name has characters outside ${charset.name}`);
+  }
+  if (bytes.length > 30) {
+    throw new RangeError(
+      `user name is ${bytes.length} bytes in ${charset.name}; the login record holds 30`,
+    );
+  }
+  return bytes;
 }
 
 /** A field that must arrive as given. */

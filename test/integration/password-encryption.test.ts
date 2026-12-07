@@ -144,4 +144,52 @@ describeIntegration('password encryption, live', () => {
       await sa.runSql(`sp_droplogin ${login}`);
     }
   });
+
+  it('a non-ASCII login name logs in in the client charset, as the password does (01 §6.3)', async () => {
+    const sa = await openSession(resolveConfig(AS_SA));
+    open.push(sa);
+    const charset = (
+      await sa.runSql(
+        `declare @c varchar(30)
+         select @c = name from master..syscharsets
+         where id = (select value from master..sysconfigures where name = 'default character set id')
+         print '%1!', @c`,
+      )
+    ).messages[0]?.message;
+    const login = `josé_${process.pid % 100_000}`;
+    await sa.runSql(`sp_addlogin '${login}', 'secret12'`);
+    try {
+      const as = (clientCharset: string): Promise<Connection> =>
+        connect({ host, port, user: login, password: 'secret12', charset: clientCharset });
+      // The server's own charset: no conversion, and the name matches.
+      const conn = await as(charset ?? 'utf8');
+      open.push(conn);
+      const { rows } = await conn.query<{ n: string }>('select suser_name() n');
+      expect(rows[0]?.n).toBe(login);
+      // utf8 on an iso_1 server fails, as a non-ASCII password does (01 §7.1);
+      // iso_1 on a utf8 server is converted, and logs in.
+      const other = charset === 'utf8' ? 'iso_1' : 'utf8';
+      if (charset === 'utf8') {
+        const converted = await as(other);
+        open.push(converted);
+        expect(converted.state).toBe('ready');
+      } else {
+        expect(await rejection(as(other))).toMatchObject({ code: 'ELOGIN', number: 4002 });
+      }
+      if (charset === 'utf8') {
+        // Beyond Latin-1: only a utf8 client can say it.
+        const wide = `u日本_${process.pid % 100_000}`;
+        await sa.runSql(`sp_addlogin '${wide}', 'secret12'`);
+        try {
+          const c = await connect({ host, port, user: wide, password: 'secret12' });
+          open.push(c);
+          expect((await c.query<{ n: string }>('select suser_name() n')).rows[0]?.n).toBe(wide);
+        } finally {
+          await sa.runSql(`sp_droplogin '${wide}'`);
+        }
+      }
+    } finally {
+      await sa.runSql(`sp_droplogin '${login}'`);
+    }
+  });
 });

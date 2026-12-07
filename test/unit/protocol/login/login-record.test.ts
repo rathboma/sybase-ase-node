@@ -258,7 +258,17 @@ describe('encodeLoginRecord', () => {
     expect(passwordBytes(password).toString('latin1')).toBe(password.slice(0, 30));
   });
 
-  it('writes the strings as Latin-1, the password in the client charset (01 §7.1)', () => {
+  it('writes the user name in the client charset, as the password (01 §6.3)', () => {
+    const utf8 = encodeLoginRecord({ ...minimal, user: 'josé日' });
+    const bytes = Buffer.from('josé日', 'utf8');
+    expect(utf8[61]).toBe(bytes.length);
+    expect(utf8.subarray(31, 31 + bytes.length)).toEqual(bytes);
+    const iso1 = encodeLoginRecord({ ...minimal, user: 'josé', charset: charsetNamed('iso_1') });
+    expect(iso1[61]).toBe(4);
+    expect(iso1.subarray(31, 35)).toEqual(Buffer.from('josé', 'latin1'));
+  });
+
+  it('writes the other strings as Latin-1, the password in the client charset (01 §7.1)', () => {
     const record = encodeLoginRecord({ ...minimal, password: 'pässwörd€', appName: 'Café' });
     const utf8 = Buffer.from('pässwörd€', 'utf8');
     expect(record[92]).toBe(utf8.length);
@@ -289,10 +299,16 @@ describe('encodeLoginRecord', () => {
   });
 
   it.each([
-    ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes/],
+    ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes in utf8/],
+    // 29 characters, 31 bytes in UTF-8.
+    ['user', { user: `${'u'.repeat(28)}日` }, /user name is 31 bytes in utf8/],
     ['language', { language: 'l'.repeat(31) }, /language is 31 bytes/],
     ['charset', { charset: charsetNamed('c'.repeat(31)) }, /charset is 31 bytes/],
-    ['user', { user: 'Łukasz' }, /user name has characters outside Latin-1/],
+    [
+      'user',
+      { user: 'Łukasz', charset: charsetNamed('iso_1') },
+      /user name has characters outside iso_1/,
+    ],
     [
       'password',
       { password: 'pass€', charset: charsetNamed('iso_1') },
