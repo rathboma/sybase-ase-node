@@ -45,6 +45,23 @@ describe('onAbort', () => {
     expect(calls).toEqual(['running']);
   });
 
+  it('takes its listener off once nothing watches the signal', () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const calls: string[] = [];
+    const first = onAbort(signal, () => calls.push('first'));
+    const second = onAbort(signal, () => calls.push('second'));
+    first();
+    expect(getEventListeners(signal, 'abort')).toHaveLength(1);
+    second();
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+    // Watched again: a listener of its own again.
+    onAbort(signal, () => calls.push('third'));
+    expect(getEventListeners(signal, 'abort')).toHaveLength(1);
+    controller.abort();
+    expect(calls).toEqual(['third']);
+  });
+
   it('tells every watcher, whatever one of them throws', async () => {
     const controller = new AbortController();
     const calls: string[] = [];

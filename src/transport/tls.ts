@@ -3,6 +3,7 @@
 // sends each packet as TLS records of its own, which ASE needs (01 §8.2).
 
 import { constants } from 'node:crypto';
+import { once } from 'node:events';
 import { isIP } from 'node:net';
 import { Duplex } from 'node:stream';
 import {
@@ -58,7 +59,7 @@ export function secureContextFor(options: ConnectionOptions): SecureContext {
  * when the handshake fails, or with `signal.reason` once the signal aborts;
  * either way `stream` is destroyed.
  */
-export function startTls(
+export async function startTls(
   stream: Duplex,
   options: ConnectionOptions,
   { host, port, signal }: SocketOptions,
@@ -75,36 +76,32 @@ export function startTls(
     });
   } catch (error) {
     stream.destroy();
-    return Promise.reject(
-      signal.aborted || isAseError(error) || error instanceof TypeError
-        ? error
-        : new AseError('ETLS', `TLS couldn't start: ${describe(error)}`, { cause: error }),
-    );
+    throw signal.aborted || isAseError(error) || error instanceof TypeError
+      ? error
+      : new AseError('ETLS', `TLS couldn't start: ${describe(error)}`, { cause: error });
   }
-  return new Promise((resolve, reject) => {
-    const settle = (): void => {
-      signal.removeEventListener('abort', onAbort);
-      socket.off('secureConnect', onSecure);
-      socket.off('error', onError);
-    };
-    const fail = (error: unknown): void => {
-      settle();
-      // Errors after this one, the stream's own included, have no one to hear them.
-      socket.on('error', noop);
-      socket.destroy();
-      stream.destroy();
-      reject(error);
-    };
-    const onSecure = (): void => {
-      settle();
-      resolve(recordPerWrite(socket));
-    };
-    const onError = (error: Error): void => fail(handshakeError(error, host, port, options));
-    const onAbort = (): void => fail(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    socket.once('secureConnect', onSecure);
-    socket.once('error', onError);
-  });
+  // Wrapped as the handshake ends, not a microtask later: the wrapper's
+  // error listener is then on before an error queued with the last
+  // handshake flight (a bad record after Finished) is emitted.
+  let secure: Duplex | undefined;
+  const wrap = (): void => {
+    secure = recordPerWrite(socket);
+  };
+  socket.once('secureConnect', wrap);
+  try {
+    // Rejects on 'error' too, and takes its listeners off either way.
+    await once(socket, 'secureConnect', { signal });
+  } catch (error) {
+    socket.off('secureConnect', wrap);
+    // Errors after this one, the stream's own included, have no one to hear them.
+    socket.on('error', noop);
+    socket.destroy();
+    stream.destroy();
+    throw signal.aborted
+      ? signal.reason
+      : handshakeError(error as NodeTlsError, host, port, options);
+  }
+  return secure ?? recordPerWrite(socket);
 }
 
 /**

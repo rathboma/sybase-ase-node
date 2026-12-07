@@ -4,6 +4,7 @@
 // the bytes.
 
 import type { Duplex } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import { type Capabilities, RequestCapability } from '../protocol/capabilities.ts';
@@ -86,6 +87,9 @@ export type {
 
 /** "Prepared statement ... does not exist" (LIVE). */
 const NO_SUCH_STATEMENT = 590;
+
+/** What a logout's wait resolves with when its time is up. */
+const LATE = Symbol('late');
 
 /** What {@link Session.stream} does besides streaming a response. */
 interface StreamHooks<R, T extends QueryResult<R> = QueryResult<R>> {
@@ -1118,26 +1122,27 @@ export class Session {
   private async logout(): Promise<void> {
     if (this.currentState === 'closed') return;
     this.setState('closing');
-    let timer: NodeJS.Timeout | undefined;
-    const after = (ms: number): Promise<'late'> =>
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, ms, 'late');
-      });
+    // Each wait's timer is cleared once the wait is over.
+    const after = async <T>(ms: number, wait: Promise<T>): Promise<T | typeof LATE> => {
+      const timer = new AbortController();
+      try {
+        return await Promise.race([wait, delay(ms, LATE, { signal: timer.signal })]);
+      } finally {
+        timer.abort();
+      }
+    };
     try {
       const answer = this.exchange(PacketType.NORMAL, encodeLogout());
       // Left waiting when the server is silent: the destroy below rejects it.
       answer.catch(noop);
-      const tokens = await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)]);
-      if (tokens !== 'late') {
-        clearTimeout(timer);
+      const tokens = await after(LOGOUT_TIMEOUT_MS, answer);
+      if (tokens !== LATE) {
         for (const message of serverMessages(tokens)) this.hear(message);
         this.transport.end();
-        await Promise.race([this.closed.promise, after(LOGOUT_GRACE_MS)]);
+        await after(LOGOUT_GRACE_MS, this.closed.promise);
       }
     } catch {
       // The connection is going away whatever went wrong.
-    } finally {
-      clearTimeout(timer);
     }
     this.destroy();
   }

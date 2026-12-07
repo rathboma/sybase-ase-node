@@ -628,7 +628,7 @@ describe('ExecutionStream watch(signal)', () => {
 
   it('stops watching once the reading is over, however it ended', async () => {
     const watching = (signal: AbortSignal): number => getEventListeners(signal, 'abort').length;
-    // Each on a signal of its own: the one listener stays, so count the cancels instead.
+    // Each on a signal of its own, its listener taken off; the cancels are counted too.
     const read = execution_();
     const first = new AbortController();
     read.execution.watch(first.signal);
@@ -657,7 +657,7 @@ describe('ExecutionStream watch(signal)', () => {
     left.control.calls.length = 0;
 
     for (const controller of [first, second, third, fourth]) {
-      expect(watching(controller.signal)).toBe(1);
+      expect(watching(controller.signal)).toBe(0);
       controller.abort();
     }
     for (const { control } of [read, collected, failed, left]) expect(control.calls).toEqual([]);
