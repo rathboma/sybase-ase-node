@@ -11,6 +11,7 @@ import {
   type ParseContext,
   type TokenDecoder,
   TokenStreamParser,
+  withFraming,
 } from '../../src/protocol/tokens/token-stream-parser.ts';
 import { parseAllSplits } from './chunked.ts';
 
@@ -60,9 +61,8 @@ export function strictDecoders(
   decoders: ReadonlyMap<number, TokenDecoder<Token>> = TOKEN_DECODERS,
 ): ReadonlyMap<number, TokenDecoder<Token>> {
   return new Map(
-    [...decoders].map(([code, decode]) => [
-      code,
-      (reader: ByteReader, ctx: ParseContext) => {
+    [...decoders].map(([code, decode]) => {
+      const strict = (reader: ByteReader, ctx: ParseContext): Token => {
         const token = decode(reader, ctx);
         const left = reader.available();
         // ALTFMT is read from the stream, its length aside (token-stream-parser.ts).
@@ -70,8 +70,9 @@ export function strictDecoders(
           throw new Error(`${tokenName(code)}'s decoder left ${left} bytes unread`);
         }
         return token;
-      },
-    ]),
+      };
+      return [code, decode.frame === undefined ? strict : withFraming(strict, decode.frame)];
+    }),
   );
 }
 

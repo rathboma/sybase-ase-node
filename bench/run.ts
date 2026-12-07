@@ -1,6 +1,6 @@
 // Row-decoding benchmarks (docs/benchmarks.md). `npm run bench`, or
 //
-//   node bench/run.ts [parser] [replay] [live] [jconnect] [--runs N] [--warmups N]
+//   node bench/run.ts [parser] [lob] [replay] [live] [jconnect] [--runs N] [--warmups N]
 //                     [--packet-size N] [--json FILE]
 //
 // Every case reads the same million rows of int, varchar, datetime and
@@ -37,7 +37,7 @@ import {
   TokenStreamParser,
 } from '../src/protocol/tokens/token-stream-parser.ts';
 import { benchServer, ensureBenchTable, FIXTURE, QUERY, TABLE_ROWS } from './config.ts';
-import { type BenchFixture, loadBenchFixture } from './fixture.ts';
+import { type BenchFixture, LOB_SIZE, loadBenchFixture, multiLobStream } from './fixture.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** What a socket hands over at a time, at most. */
@@ -53,6 +53,8 @@ interface CaseResult {
   readonly detail: string;
   readonly runs?: readonly Run[];
   readonly skipped?: string;
+  /** Rows each run reads: the million, unless said otherwise. */
+  readonly rows?: number;
 }
 
 const { values: flags, positionals } = parseArgs({
@@ -71,20 +73,23 @@ if (!(Number.isInteger(RUNS) && RUNS > 0 && Number.isInteger(WARMUPS) && WARMUPS
 }
 /** The packet size the live cases ask for, ours and jConnect's; the server's default otherwise. */
 const PACKET_SIZE = flags['packet-size'] === undefined ? undefined : Number(flags['packet-size']);
-const KINDS = ['parser', 'replay', 'live', 'jconnect'] as const;
+const KINDS = ['parser', 'lob', 'replay', 'live', 'jconnect'] as const;
 type Kind = (typeof KINDS)[number];
 for (const name of positionals) {
   if (!KINDS.includes(name as Kind)) throw new Error(`unknown case ${name}: one of ${KINDS}`);
 }
 const wanted = (kind: Kind): boolean => positionals.length === 0 || positionals.includes(kind);
 
-async function timeRuns(run: () => Promise<number> | number): Promise<Run[]> {
+async function timeRuns(
+  run: () => Promise<number> | number,
+  expected: number = TABLE_ROWS,
+): Promise<Run[]> {
   const runs: Run[] = [];
   for (let i = 0; i < WARMUPS + RUNS; i++) {
     const start = process.hrtime.bigint();
     const rows = await run();
     const ms = Number(process.hrtime.bigint() - start) / 1e6;
-    if (rows !== TABLE_ROWS) throw new Error(`read ${rows} rows, expected ${TABLE_ROWS}`);
+    if (rows !== expected) throw new Error(`read ${rows} rows, expected ${expected}`);
     if (i >= WARMUPS) runs.push({ rows, ms });
   }
   return runs;
@@ -251,6 +256,15 @@ async function main(): Promise<void> {
       await conn.close();
     }
   }
+  if (wanted('lob')) {
+    const stream = multiLobStream();
+    results.push({
+      name: 'lob',
+      detail: `1 row of 4 × ${LOB_SIZE / 2 ** 20} MiB LOBs in 2048-byte packets, 64 KiB chunks`,
+      runs: await timeRuns(() => parseAll(stream), 1),
+      rows: 1,
+    });
+  }
   if (wanted('live') || wanted('jconnect')) {
     const server = benchServer();
     let conn: Connection | undefined;
@@ -295,7 +309,7 @@ async function main(): Promise<void> {
     }
     const sorted = result.runs.map((r) => r.ms).sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
-    const rate = Math.round((TABLE_ROWS / median) * 1000).toLocaleString('en-US');
+    const rate = Math.round(((result.rows ?? TABLE_ROWS) / median) * 1000).toLocaleString('en-US');
     console.log(
       `| ${result.name} | ${median.toFixed(0)} | ${rate} | ${(sorted[0] ?? 0).toFixed(0)} | ${result.detail} |`,
     );

@@ -22,7 +22,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M8 | Transactions, session state and Pool | ✅ done | #38 (#39-#40) |
 | M9 | Prepared statements (TDS_DYNAMIC) and batched execution | 🟨 in progress (M9.1 prepared statements, `executeMany` done) | #41 (#42-#43) |
 | M10 | 1.0: docs, examples, compatibility matrix, release | 🟨 in progress | #44 (#45-#47) |
-| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91 done) | #87 (#88-#110) |
+| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91, #90 done) | #87 (#88-#110) |
 | later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — | #48 |
 
 Each milestone has a tracking issue on GitHub (rathboma/sybase-ase-node) with
