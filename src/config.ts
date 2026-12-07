@@ -62,8 +62,14 @@ export interface ConnectOptions {
    * can ask for one. Ignored when the password hasn't expired.
    *
    * The change is SQL, so the new password crosses the network in clear
-   * unless `tls` is on: password encryption covers only the login. Not a
-   * pool option.
+   * unless `tls` is on: password encryption covers only the login. ASE
+   * keeps its first 30 bytes (warning 9506 in `loginMessages` when it cuts
+   * it). A non-ASCII one is refused with `ECHARSET` where the next login
+   * couldn't use it: on a server whose charset isn't utf8, unless
+   * `charset` is the server's. If the connect fails after the change (a
+   * missing `database`, a failing `init`), the error's message says the
+   * password was changed: connect with `newPassword` as the password. Not
+   * a pool option.
    */
   readonly newPassword?: string | undefined;
   /**

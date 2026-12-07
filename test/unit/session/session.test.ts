@@ -779,6 +779,70 @@ describe('an expired password (EED 4022, 01 §7.4)', () => {
     expect(server.received).toHaveLength(2);
   });
 
+  /** The 4022 login, with the CHARSET ENVCHANGE that names the server's charset. */
+  const loginOn = (server: string): Buffer[] =>
+    serverMessage([
+      envChangeBytes(order, EnvChangeType.CHARSET, 'utf8', server),
+      eedBytes(order, { number: 4022, severity: 10, message: EXPIRED }),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order, 0, 42),
+    ]);
+
+  it('refuses a non-ASCII newPassword over a utf8 session on an iso_1 server, before sending it', async () => {
+    const server = new FakeServer(script(order, loginOn('iso_1')));
+    const error = await rejection(openSession(config(server, { newPassword: 'pässwörd' })));
+    expect(error).toMatchObject({ code: 'ECHARSET' });
+    expect(error.message).not.toMatch(/pässwörd/);
+    expect(server.received).toHaveLength(1);
+  });
+
+  it('takes a non-ASCII newPassword on a utf8 server', async () => {
+    const server = new FakeServer(script(order, loginOn('utf8')));
+    const session = await openSession(config(server, { newPassword: 'pässwörd' }));
+    expect(sqlOf(server.received[1])).toBe("exec sp_password 'pw', 'pässwörd'");
+    session.destroy();
+  });
+
+  it('a setup failure after the change says the password was changed', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) => {
+        if (!isLanguage(message)) return undefined;
+        const sql = sqlOf(message);
+        if (sql.startsWith('exec sp_password')) {
+          return { packets: serverMessage([doneBytes(order)]) };
+        }
+        return /^use /m.test(sql)
+          ? {
+              packets: serverMessage([
+                eedBytes(order, { number: 911, severity: 11, message: 'no such database' }),
+                doneBytes(order, DoneStatus.ERROR),
+              ]),
+            }
+          : undefined;
+      }),
+    );
+    const error = (await rejection(
+      openSession(config(server, { newPassword: 'new_pw', database: 'nope' })),
+    )) as ServerError;
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ESERVER', number: 911 });
+    expect(error.message).toMatch(/^no such database \(the expired password was changed/);
+    expect(error.cause).toBeInstanceOf(ServerError);
+  });
+
+  it('keeps no newPassword on the session', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        isLanguage(message) && sqlOf(message).startsWith('exec sp_password')
+          ? { packets: serverMessage([doneBytes(order)]) }
+          : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { newPassword: 'new_pw' }));
+    expect(session.config.newPassword).toBeUndefined();
+    session.destroy();
+  });
+
   it('newPassword is ignored when the password hasn’t expired', async () => {
     const server = new FakeServer(script(order));
     const session = await openSession(config(server, { newPassword: 'unused' }));

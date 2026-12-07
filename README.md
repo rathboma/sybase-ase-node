@@ -555,7 +555,7 @@ sent as SQL, in clear unless `tls` is on.
 try {
   conn = await connect(options);
 } catch (error) {
-  if (error instanceof ServerError && error.number === 4022) {
+  if (error instanceof ServerError && error.code === 'ELOGIN' && error.number === 4022) {
     conn = await connect({ ...options, newPassword: await askForNewPassword() });
   } else throw error;
 }

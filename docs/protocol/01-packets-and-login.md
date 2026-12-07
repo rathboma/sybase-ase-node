@@ -697,7 +697,7 @@ EED 4022 The password has expired, but you are still allowed to log in. You must
 EED 5704 / 5701 / 5703
 LOGINACK status=5 (success)
 DONE
--- any other request, the driver's setup batch say:
+-- any other request, e.g. the driver's setup batch:
 EED 7742 You must change your password using the ALTER LOGIN command before you can continue.
 DONE status=0x2 (ERROR)
 ```
@@ -705,7 +705,9 @@ DONE status=0x2 (ERROR)
 - `exec sp_password '<old>', '<new>'` is accepted in that state (**LIVE**, both servers; string literals with `'` doubled work), and so is `alter login <name> with password '<old>' modify password '<new>'` (**LIVE**, 16.0). `sp_password` answers "Password correctly set." (EED 0, severity 10). A wrong old password gives 10315 "Invalid caller's password specified, password left unchanged." (severity 14) then 17720 "Unable to set the Password."; a new password too short, only the 17720. The driver uses `sp_password`, which needs no login name.
 - The new password goes in SQL text, so in clear unless the connection is TLS: ENCRYPT3 protects only the login.
 - A password within a day or so of expiring gets EED 4023 "Your password will expire in    1.0 days." (severity 10) in the login response instead, and the session is normal.
-- The driver: without `newPassword`, a 4022 login fails with `ELOGIN` and number 4022 before the setup batch; with it, `sp_password` runs first, then the setup batch.
+- ASE keeps the new password's first 30 bytes, with warning 9506 "Using only the first 30 characters for password" (**LIVE**, both servers).
+- The new password is SQL text, so the server converts it to its own charset before storing it, but compares a login's password unconverted (§7.1). On an iso_1 server, a non-ASCII password set over a utf8 session stores iso_1 bytes that a utf8 login never matches (**LIVE**, 16.0); on the utf8 15.7 server every combination worked. The driver refuses a non-ASCII `newPassword` (`ECHARSET`) when the session charset isn't the server's and the server's isn't utf8.
+- The driver: without `newPassword`, a 4022 login fails with `ELOGIN` and number 4022 before the setup batch; with it, `sp_password` runs first, then the setup batch. A setup failure after the change says in its message that the password was changed.
 
 ### 7.5 Out of scope
 
