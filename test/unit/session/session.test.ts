@@ -711,6 +711,95 @@ describe('login', () => {
   });
 });
 
+describe('an expired password (EED 4022, 01 §7.4)', () => {
+  const order = 'le';
+  const EXPIRED = 'The password has expired, but you are still allowed to log in.';
+  const login = serverMessage([
+    eedBytes(order, { number: 4022, severity: 10, message: EXPIRED }),
+    loginAckBytes(order, LoginStatus.SUCCEED),
+    doneBytes(order, 0, 42),
+  ]);
+  const isLanguage = (message: ClientMessage): boolean =>
+    message.type === PacketType.NORMAL && message.payload[0] === TokenCode.LANGUAGE;
+
+  it('without newPassword: ELOGIN 4022 before the setup batch, the login’s messages attached', async () => {
+    const server = new FakeServer(script(order, login));
+    const error = (await rejection(openSession(config(server)))) as ServerError;
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 4022, message: EXPIRED });
+    expect(error.messages.map((m) => m.number)).toEqual([4022]);
+    // Only the login went out.
+    expect(server.received).toHaveLength(1);
+    expect(server.stream.destroyed).toBe(true);
+  });
+
+  it('with newPassword: sp_password first, quotes doubled, then the setup batch', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        isLanguage(message) && sqlOf(message).startsWith('exec sp_password')
+          ? {
+              packets: serverMessage([
+                eedBytes(order, { number: 0, severity: 10, message: 'Password correctly set.' }),
+                doneBytes(order),
+              ]),
+            }
+          : undefined,
+      ),
+    );
+    const session = await openSession(config(server, { password: "o'ld", newPassword: "n'ew" }));
+    expect(session.state).toBe('ready');
+    expect(sqlOf(server.received[1])).toBe("exec sp_password 'o''ld', 'n''ew'");
+    expect(sqlOf(server.received[2])).toMatch(/^set textsize/);
+    expect(session.loginMessages.map((m) => m.number)).toEqual([4022, 0]);
+    session.destroy();
+  });
+
+  it('a refused change rejects with the server’s error, and no password in it', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        isLanguage(message) && sqlOf(message).startsWith('exec sp_password')
+          ? {
+              packets: serverMessage([
+                eedBytes(order, {
+                  number: 10316,
+                  severity: 16,
+                  message: 'New password too short.',
+                }),
+                doneBytes(order, DoneStatus.ERROR),
+              ]),
+            }
+          : undefined,
+      ),
+    );
+    const error = (await rejection(
+      openSession(config(server, { password: 'secret12', newPassword: 'x' })),
+    )) as ServerError;
+    expect(error).toMatchObject({ code: 'ESERVER', number: 17720 });
+    expect(JSON.stringify({ ...error, message: error.message })).not.toMatch(/secret12/);
+    expect(server.received).toHaveLength(2);
+  });
+
+  it('newPassword is ignored when the password hasn’t expired', async () => {
+    const server = new FakeServer(script(order));
+    const session = await openSession(config(server, { newPassword: 'unused' }));
+    expect(sqlOf(server.received[1])).toMatch(/^set textsize/);
+    session.destroy();
+  });
+
+  it('a newPassword the client charset can’t hold fails before anything is sent', async () => {
+    const server = new FakeServer(script(order));
+    const error = await openSession(
+      config(server, { charset: 'iso_1', newPassword: 'p日本' }),
+    ).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(RangeError);
+    expect(String(error)).not.toMatch(/日本/);
+    expect(server.received).toHaveLength(0);
+  });
+});
+
 describe('setup', () => {
   it('sends the session options as configured, and init as a request of its own', async () => {
     const server = new FakeServer(script('le'));

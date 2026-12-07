@@ -98,6 +98,8 @@ export interface SessionConfig {
   readonly port: number;
   readonly user: string;
   readonly password: string;
+  /** What to change an expired password to (01 §7.4); `undefined` fails such a login with 4022. */
+  readonly newPassword: string | undefined;
   readonly passwordEncryption: PasswordEncryption;
   readonly database: string | undefined;
   readonly appName: string;
@@ -339,6 +341,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
   const encrypt = passwordEncryption !== 'disable';
   const login = loginMessage(encrypt);
   passwordBytes(config.password, clientCharset);
+  if (config.newPassword !== undefined) passwordBytes(config.newPassword, clientCharset);
 
   const controller = new AbortController();
   const aborted = controller.signal;
@@ -377,6 +380,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
       opened.destroy();
       [opened] = await start(loginMessage(false), false);
     }
+    await opened.renewExpiredPassword();
     await opened.setup();
     return opened;
   } catch (error) {
@@ -468,6 +472,8 @@ const MAX_SYNC_PROBES = 6;
  */
 const SYNC_VARIABLE = '@sybase_ase_node_sync_';
 const UNDECLARED_VARIABLE = 137;
+/** EED: the password has expired, but the login is allowed, to change it (01 §7.4). */
+const PASSWORD_EXPIRED = 4022;
 const SYNC_ANSWER = new RegExp(`${SYNC_VARIABLE}(\\d+)`);
 
 export class Session {
@@ -501,6 +507,8 @@ export class Session {
   private readonly startup: ServerMessage[] = [];
   /** The session is still logging in or setting up: messages go to {@link startup}, not {@link onMessage}. */
   private starting = true;
+  /** The login said the password has expired (EED 4022): the server runs nothing but a password change. */
+  private expired: ServerMessage | undefined;
 
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
@@ -661,6 +669,7 @@ export class Session {
     }
     if (outcome.kind === 'failure') throw outcome.error;
     this.startup.push(...outcome.messages);
+    this.expired = outcome.messages.find((m) => m.number === PASSWORD_EXPIRED);
     const { ack, capabilities, spid } = outcome;
     this.info = { name: ack.programName, version: ack.programVersion, tdsVersion: ack.tdsVersion };
     this.sessionSpid = spid;
@@ -668,6 +677,35 @@ export class Session {
     this.adoptPacketSize();
     this.loggedIn = true;
     return 'done';
+  }
+
+  /**
+   * After a login whose password has expired (EED 4022, 01 §7.4): the
+   * server accepted it, but refuses everything except a password change
+   * (7742). Changes it to `config.newPassword` with `sp_password`, or
+   * without one throws `ELOGIN` standing for the 4022, the login's
+   * messages attached, so a caller can ask for a new password. Does
+   * nothing after any other login.
+   */
+  async renewExpiredPassword(): Promise<void> {
+    const expired = this.expired;
+    if (expired === undefined) return;
+    const { password, newPassword } = this.config;
+    if (newPassword === undefined) {
+      throw new ServerError(expired, { code: 'ELOGIN', messages: [...this.startup] });
+    }
+    const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+    try {
+      this.currentCharset.encode(`${password}${newPassword}`);
+    } catch {
+      // Not the codec's message, which may quote a password.
+      throw new AseError(
+        'ECHARSET',
+        `the passwords can't be sent in the session charset ${this.currentCharset.name}`,
+      );
+    }
+    await this.runSql(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
+    this.expired = undefined;
   }
 
   /**

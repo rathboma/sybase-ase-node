@@ -197,6 +197,11 @@ describe('resolveConfig', () => {
       /keepAlive.initialDelayMs must be an integer from 1000 to 2147483647, not 999/,
     ],
     ['a signal that is none', { signal: {} as never }, /signal must be an AbortSignal/],
+    [
+      'a newPassword that is no string',
+      { newPassword: 5 as never },
+      /newPassword must be a string/,
+    ],
     ['a tls that is neither', { tls: 'yes' as never }, /tls must be a boolean or options/],
     ['a null tls', { tls: null as never }, /tls must be a boolean or options/],
     ['tls as an array', { tls: [] as never }, /tls must be a boolean or options/],

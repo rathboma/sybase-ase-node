@@ -48,7 +48,7 @@ export type ReleaseMode = 'rollback' | 'none' | ((connection: PooledConnection) 
 /** Validation of an idle connection before it is handed out. */
 export type ValidateMode = 'never' | 'onAcquire';
 
-export interface PoolOptions extends Omit<ConnectOptions, 'signal'> {
+export interface PoolOptions extends Omit<ConnectOptions, 'signal' | 'newPassword'> {
   /** The most connections open at once, those being opened included. Default 10. */
   readonly max?: number | undefined;
   /**
@@ -143,6 +143,11 @@ function resolvePoolConfig(options: PoolOptions): PoolConfig {
   }
   if ((options as ConnectOptions).signal !== undefined) {
     throw new TypeError('signal is not a pool option: pass one to acquire() or to a request');
+  }
+  if ((options as ConnectOptions).newPassword !== undefined) {
+    throw new TypeError(
+      'newPassword is not a pool option: change an expired password with connect() first',
+    );
   }
   const session = resolveConfig(options);
   const max = options.max ?? DEFAULT_POOL_MAX;

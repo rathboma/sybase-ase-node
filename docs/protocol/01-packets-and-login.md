@@ -264,7 +264,7 @@ Recommendation: mirror CT-Lib. The password is already present in `lpw`, so this
 | 0x02 | `TDS_SEC_LOG_CHALLENGE` | LOGINACK(6), EED 4002. Probe/backup-server only |
 | 0x04 | `TDS_SEC_LOG_LABELS` | Trusted-user security labels. Not tested |
 | 0x08 | `TDS_SEC_LOG_APPDEFINED` | Not tested |
-| 0x10 | `TDS_SEC_LOG_SECSESS` | Kerberos/GSS (§7.4). Here: LOGINACK **0x86**, EED 4051 "Security Control Layer has not been initialized" |
+| 0x10 | `TDS_SEC_LOG_SECSESS` | Kerberos/GSS (§7.5). Here: LOGINACK **0x86**, EED 4051 "Security Control Layer has not been initialized" |
 | 0x20 | `TDS_SEC_LOG_ENCRYPT2` | LOGINACK(7), MSG **14** `SEC_ENCRYPT2`: INT4 cipher suite 1 plus a VARBINARY PEM key (RSA-1024, no nonce) |
 | 0x40 | (unknown) | AdoNetCore calls it `TDS_SEC_LOG_UNKNOWN_FLAG` |
 | 0x80 | `TDS_SEC_LOG_ENCRYPT3` | LOGINACK(7), MSG **30** `SEC_ENCRYPT3`. Becomes MSG **35** `SEC_ENCRYPT4` if capability bit 106 is requested (§7.2) |
@@ -686,7 +686,28 @@ The error tells the client unambiguously what went wrong, so a driver could offe
 - Offer `passwordEncryption: 'disable'` for plaintext. That is reasonable over TLS, or for ancient servers.
 - If the server answers MSG 1 or 14, don't answer it: `'require'` fails with a clear message, and `'auto'` (the default) logs in again on a new connection with the password in clear, since the server can't do better (D15).
 
-### 7.4 Out of scope
+### 7.4 Expired passwords
+
+When a login's password is older than its `passwd expiration` (`sp_modifylogin`, or the server-wide `password expiration interval`), ASE still accepts the login, then refuses everything but a password change. **LIVE, ASE 16.0 SP03 and 15.7 ESD#1**, the password encrypted:
+
+```
+LOGINACK status=7 (negotiate: password encryption)
+EED 4022 The password has expired, but you are still allowed to log in. You must change
+         your password before you can continue. If a login trigger is set, it will not be executed.
+EED 5704 / 5701 / 5703
+LOGINACK status=5 (success)
+DONE
+-- any other request, the driver's setup batch say:
+EED 7742 You must change your password using the ALTER LOGIN command before you can continue.
+DONE status=0x2 (ERROR)
+```
+
+- `exec sp_password '<old>', '<new>'` is accepted in that state (**LIVE**, both servers; string literals with `'` doubled work), and so is `alter login <name> with password '<old>' modify password '<new>'` (**LIVE**, 16.0). `sp_password` answers "Password correctly set." (EED 0, severity 10). A wrong old password gives 10315 "Invalid caller's password specified, password left unchanged." (severity 14) then 17720 "Unable to set the Password."; a new password too short, only the 17720. The driver uses `sp_password`, which needs no login name.
+- The new password goes in SQL text, so in clear unless the connection is TLS: ENCRYPT3 protects only the login.
+- A password within a day or so of expiring gets EED 4023 "Your password will expire in    1.0 days." (severity 10) in the login response instead, and the session is normal.
+- The driver: without `newPassword`, a 4022 login fails with `ELOGIN` and number 4022 before the setup batch; with it, `sp_password` runs first, then the setup batch.
+
+### 7.5 Out of scope
 
 - **Kerberos / GSSAPI / SSO:** `lseclogin` 0x10 (`SECSESS`), with `TDS_MSG_SEC_OPAQUE` (MSG 11) carrying GSS tokens (`FreeTDS/include/freetds/proto.h:578-605`). **LIVE:** a server without a security mechanism configured answers LOGINACK 0x86 and EED 4051.
 - **LDAP and PAM authentication** are server-side: the client sends an ordinary plaintext or encrypted password, so nothing changes on the wire.

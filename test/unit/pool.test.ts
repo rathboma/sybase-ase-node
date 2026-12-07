@@ -74,6 +74,7 @@ describe('createPool()', () => {
     ],
     ['an unknown release mode', { onRelease: 'reset' as never }, /onRelease must be/],
     ['a signal', { signal: AbortSignal.abort() } as never, /signal is not a pool option/],
+    ['a newPassword', { newPassword: 'x' } as never, /newPassword is not a pool option/],
     ['a bad connect option', { port: 0 }, /port must be/],
   ])('refuses %s', (_, options, message) => {
     expect(() => createPool({ host: 'fake', user: 'u', ...options })).toThrow(message);
