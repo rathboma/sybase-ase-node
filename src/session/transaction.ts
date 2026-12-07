@@ -9,6 +9,7 @@
 // refused once the transaction is over, so none runs outside it unawares.
 
 import { AseError, ServerError } from '../errors.ts';
+import type { SessionAccess } from '../session-access.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import type { Session, WaitOptions } from './session.ts';
 
@@ -48,8 +49,8 @@ export function checkSavepoint(name: unknown): string {
   return name;
 }
 
-/** What the helpers remember about a session's transaction. */
-interface TransactionState {
+/** What the helpers remember about a session's transaction: kept on the session ({@link Session.transactionState}). */
+export interface TransactionState {
   /**
    * A transaction begun through the API set an isolation level other
    * than the session's: the session's goes back once it ends.
@@ -59,15 +60,8 @@ interface TransactionState {
   savepoints: number;
 }
 
-const states = new WeakMap<Session, TransactionState>();
-
 function stateOf(session: Session): TransactionState {
-  let state = states.get(session);
-  if (state === undefined) {
-    state = { restoreIsolation: false, savepoints: 0 };
-    states.set(session, state);
-  }
-  return state;
+  return session.transactionState;
 }
 
 /**
@@ -247,19 +241,20 @@ export class TransactionScope {
   }
 }
 
-/** How `runTransaction` reaches the connection it runs on. */
-export interface TransactionHost<C> {
-  /** The session, for a request; throws once the connection can't be used (a released pooled one). */
+/**
+ * Set while a top-level `transaction()` runs on a connection handle (a
+ * scope's own `running` stands for it when nested). Per handle, not per
+ * session: a pool's next holder isn't kept waiting by a released one's
+ * transaction, whose requests are refused anyway.
+ */
+export interface TransactionLock {
+  running: boolean;
+}
+
+/** What the steps of `runTransaction` need of the handle it runs on. */
+interface TransactionHost<C> {
+  /** The session, for a request; throws once the handle can't be used (a released pooled one). */
   live(): Session;
-  /** The scope of the `transaction()` this one is nested in, if any. */
-  readonly scope: TransactionScope | undefined;
-  /**
-   * Set while a top-level `transaction()` runs on this connection (a
-   * scope's own `running` stands for it when nested). Per connection, not
-   * per session: a pool's next holder isn't kept waiting by a released
-   * one's transaction, whose requests are refused anyway.
-   */
-  readonly lock: { running: boolean };
   /** The connection to give `fn`: scoped to `scope`. */
   open(scope: TransactionScope): C;
 }
@@ -268,7 +263,7 @@ export interface TransactionHost<C> {
  * Runs `fn` in a transaction (`conn.transaction(fn)`): begins one, runs
  * `fn` with a connection scoped to it, and commits once `fn` resolves, or
  * rolls back if it throws, rethrowing what it threw. On a scoped
- * connection (`host.scope`) it is nested: a savepoint (`save tran`),
+ * handle (`access.scope`) it is nested: a savepoint (`save tran`),
  * rolled back to if `fn` throws, and left for the outer one to commit.
  *
  * Requests made through the connection `fn` gets are refused
@@ -293,20 +288,23 @@ export interface TransactionHost<C> {
  * `requestTimeoutMs`.
  */
 export async function runTransaction<C, T>(
-  host: TransactionHost<C>,
+  access: SessionAccess,
+  lock: TransactionLock,
+  open: (scope: TransactionScope) => C,
   fn: (connection: C) => Promise<T>,
   isolationLevel: IsolationLevel | undefined,
 ): Promise<T> {
-  const parent = host.scope;
+  const parent = access.scope;
   if (parent !== undefined && isolationLevel !== undefined) {
     throw new AseError(
       'ETRANSACTION',
       "a nested transaction can't have an isolation level of its own: set it on the outer one",
     );
   }
+  const host: TransactionHost<C> = { live: () => access.live(), open };
   const session = host.live();
   parent?.checkActive();
-  const owner: { running: boolean } = parent ?? host.lock;
+  const owner: TransactionLock = parent ?? lock;
   if (owner.running) {
     throw new AseError(
       'ETRANSACTION',

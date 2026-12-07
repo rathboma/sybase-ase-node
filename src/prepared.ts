@@ -7,6 +7,7 @@ import { AseError } from './errors.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
 import { ExecutionStream } from './session/execution.ts';
 import type { Prepared, ResultOptions, Session } from './session/session.ts';
+import type { SessionAccess } from './session-access.ts';
 import type { Params } from './sql/placeholders.ts';
 import { bindPrepared, type PreparedText } from './sql/prepared.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
@@ -26,27 +27,6 @@ export interface ParameterMetadata {
   readonly length?: number;
   readonly precision?: number;
   readonly scale?: number;
-}
-
-/** What a prepared statement needs from the connection that prepared it. */
-export interface PreparedHost {
-  /** The session, for an execution: throws what a request on the connection would (`ECLOSED` once released, `ETRANSACTION`). */
-  readonly forRequest: () => Session;
-  /**
-   * The session, to deallocate on: throws `ECLOSED` once a pooled handle
-   * has been released (the pool deallocates then). Not refused once a
-   * transaction it was prepared in is over: the statement outlives it.
-   */
-  readonly owner: () => Session;
-  /** What `options` says about the results, checked, with the connection's defaults. */
-  readonly resultOptions: (options: RequestOptions | undefined) => ResultOptions;
-  /** `options.signal` and `options.timeoutMs`, checked, and the connection's turn check. */
-  readonly waitOptions: (options: PingOptions | undefined) => ResultOptions;
-  /** Runs a request through the query tracing channel when it has subscribers. */
-  readonly traced: <T extends QueryResult<unknown>>(
-    sql: string,
-    run: () => Promise<T>,
-  ) => Promise<T>;
 }
 
 /**
@@ -76,7 +56,8 @@ export class PreparedStatement implements AsyncDisposable {
    * none.
    */
   readonly columns: readonly ColumnMetadata[];
-  private readonly host: PreparedHost;
+  /** How the connection that prepared it reaches the session. */
+  private readonly access: SessionAccess;
   private readonly text: PreparedText;
   private readonly id: string;
   /** The session it was prepared on: its id means nothing on another. */
@@ -87,13 +68,13 @@ export class PreparedStatement implements AsyncDisposable {
 
   /** Use `conn.prepare()`. */
   constructor(
-    host: PreparedHost,
+    access: SessionAccess,
     session: Session,
     sql: string,
     text: PreparedText,
     prepared: Prepared,
   ) {
-    this.host = host;
+    this.access = access;
     this.session = session;
     this.sql = sql;
     this.text = text;
@@ -152,7 +133,7 @@ export class PreparedStatement implements AsyncDisposable {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.host.traced(this.sql, () => execution.collect());
+    return this.access.traced(this.sql, undefined, () => execution.collect());
   }
 
   /**
@@ -180,11 +161,11 @@ export class PreparedStatement implements AsyncDisposable {
     if (this.closeRequested) {
       throw new AseError('ECLOSED', 'the prepared statement has been closed');
     }
-    const session = this.host.forRequest();
+    const session = this.access.forRequest();
     if (session !== this.session) {
       throw new AseError('ECLOSED', 'the prepared statement belongs to another session');
     }
-    const resultOptions = this.host.resultOptions(options);
+    const resultOptions = this.access.resultOptions(options);
     const values = bindPrepared(this.text, params);
     return session.executePrepared<R>({
       id: this.id,
@@ -217,7 +198,7 @@ export class PreparedStatement implements AsyncDisposable {
   private deallocate(options: PingOptions | undefined): Promise<void> {
     let session: Session;
     try {
-      session = this.host.owner();
+      session = this.access.owner();
     } catch {
       return Promise.resolve();
     }
@@ -231,7 +212,7 @@ export class PreparedStatement implements AsyncDisposable {
     }
     let wait: ResultOptions;
     try {
-      wait = this.host.waitOptions(options);
+      wait = this.access.waitOptions(options);
     } catch (error) {
       return Promise.reject(error);
     }
