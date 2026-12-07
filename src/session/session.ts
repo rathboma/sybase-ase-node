@@ -281,7 +281,7 @@ interface BatchHooks {
   proceed(index: number): boolean;
 }
 
-/** What {@link Session.runSql} produced: the response's tokens and messages. */
+/** What {@link Session.runSql} produced, for tests: the response's tokens and messages. */
 export interface SqlResponse {
   readonly tokens: readonly Token[];
   readonly messages: readonly ServerMessage[];
@@ -793,7 +793,7 @@ export class Session {
       );
     }
     const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
-    await this.runSql(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
+    await this.own(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
     this.expired = undefined;
     return true;
   }
@@ -832,8 +832,9 @@ export class Session {
       `set transaction isolation level ${isolationLevel}`,
     ];
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
-    await this.runSql(statements.join('\n'));
-    if (init !== undefined) await this.runSql(init);
+    await this.own(statements.join('
+'));
+    if (init !== undefined) await this.own(init);
     // A message that came behind the last answer, read as it came, may
     // have closed the session: a failed login script's (01 §6.4), say.
     if (this.currentState === 'closed') throw this.closedError();
@@ -842,37 +843,42 @@ export class Session {
   }
 
   /**
-   * Runs `sql` as one LANGUAGE request through the request path
-   * ({@link stream}), after any request before it. Resolves with the
-   * response's tokens and messages, or rejects with the error it stands
-   * for (a `ServerError` for an error-severity message) once all of it has
-   * been read, so the session stays usable. Its messages go to
-   * {@link onMessage}, or to {@link loginMessages} while the session opens.
-   * Follows `set char_convert` as every request does ({@link perform}).
-   *
-   * For the driver's own requests (the setup batch, `init`, the password
-   * change) and tests: values decode by the default mapping, whatever the
-   * connection's `types`, and no request timeout applies (the connect
-   * timeout covers the setup).
+   * Runs the driver's own SQL (the setup batch, `init`, the password
+   * change) as one LANGUAGE request through the request path ({@link
+   * stream}), after any request before it. Resolves once the response has
+   * been read, or rejects with the error it stands for (a `ServerError`,
+   * no `partial`); rows are read and dropped. Its messages go to
+   * {@link onMessage}, or to {@link loginMessages} while the session
+   * opens. Values decode by the default mapping, whatever the connection's
+   * `types`, and no request timeout applies (the connect timeout covers
+   * the setup).
    */
-  async runSql(sql: string): Promise<SqlResponse> {
-    const tokens: Token[] = [];
-    const messages: ServerMessage[] = [];
-    const observe = (token: Token): void => {
-      tokens.push(token);
-      const message = serverMessage(token);
-      if (message === undefined) return;
-      messages.push(message);
-      this.hear(message);
-    };
+  private async own(sql: string, observe?: (token: Token) => void): Promise<void> {
     const execution = this.stream<Row>(
       () => this.encodeRequest({ sql }),
       sql,
       { types: DEFAULT_TYPE_MAPPING, errors: 'throw', timeoutMs: 0 },
-      { observe },
+      {
+        observe: (token) => {
+          observe?.(token);
+          const message = serverMessage(token);
+          if (message !== undefined) this.hear(message);
+        },
+      },
     );
-    await execution.collect();
-    return { tokens, messages };
+    for await (const _ of execution.rows()) {
+      // Dropped: only the messages and the outcome matter.
+    }
+  }
+
+  /**
+   * {@link own}, keeping the response's tokens and messages: for tests,
+   * which look at the wire's datatypes and messages.
+   */
+  async runSql(sql: string): Promise<SqlResponse> {
+    const tokens: Token[] = [];
+    await this.own(sql, (token) => tokens.push(token));
+    return { tokens, messages: serverMessages(tokens) };
   }
 
   /**
@@ -881,8 +887,7 @@ export class Session {
    * returned execution's events arrive as the packets do. A parameter
    * that can't be sent, or SQL the session charset can't hold, fails the
    * execution before anything is sent (`EPARAM`, `ECHARSET`). Values
-   * decode as `types` says. Follows `set char_convert` as {@link runSql}
-   * does, before the execution ends.
+   * decode as `types` says. Follows `set char_convert` as every request does, before the execution ends.
    */
   execute<R>(request: SqlRequest): ExecutionStream<R> {
     return this.stream<R>(() => this.encodeRequest(request), request.sql, request);
@@ -917,7 +922,7 @@ export class Session {
    * read, as {@link query} does: with a `ServerError` carrying the results
    * as `partial`, output parameters included. A parameter or a name that
    * can't be sent rejects before anything is sent (`EPARAM`, `ECHARSET`).
-   * A charset changed by the procedure is followed as {@link runSql} does.
+   * A charset changed by the procedure is followed as every request does ({@link perform}).
    */
   callProcedure<R>(request: ProcedureRequest): Promise<ProcedureResult<R>> {
     const { params = [] } = request;

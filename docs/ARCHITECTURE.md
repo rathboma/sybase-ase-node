@@ -296,9 +296,11 @@ are UTF-16 on the wire regardless of charset, in the session byte order
 - **One request path** (#97): every request, the driver's own included
   (the setup batch, `init`, `sp_password`), goes through `stream()` →
   `perform()` → `send()`, so one `ResponseReader` decides what is an
-  error. The driver's own requests decode by the default mapping and
-  take no request timeout; their messages go to `loginMessages` while
-  the session opens, then to the `'message'` event. The charset check
+  error. The driver's own requests (`Session.own()`) decode by the
+  default mapping, take no request timeout and drop their rows; their
+  messages go to `loginMessages` while the session opens, then to the
+  `'message'` event, and an error carries no `partial`. `runSql()`, for
+  tests, is the same keeping the raw tokens. The charset check
   (`syncCharset`) is a bare `send()` that picks out its marker message
   as it comes. Only the login and the logout, which have no request
   turn, read a whole response with `exchange()`.
