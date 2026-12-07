@@ -12,7 +12,8 @@ import { resolveConfig } from '../../src/config.ts';
 import { type Connection, connect } from '../../src/connection.ts';
 import type { DebugEvent } from '../../src/diagnostics.ts';
 import { type AseError, ServerError } from '../../src/errors.ts';
-import { openSession, type Session } from '../../src/session/session.ts';
+import { openSession } from '../../src/session/open.ts';
+import type { Session } from '../../src/session/session.ts';
 import type { Value } from '../../src/types/values.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
 

@@ -990,7 +990,7 @@ Options (spec numbering — **verified** for the ones marked ✓):
 
 ### 8.2 Driver algorithm
 
-As implemented (`src/session/session.ts`, M6.2):
+As implemented (`src/session/session.ts` and `src/session/cancel.ts`, M6.2):
 
 1. On cancel (user request, timeout, aborted signal, iterator abandoned): if the request's
    response is still being read and no attention is pending, send the attention packet. A
