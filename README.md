@@ -305,8 +305,10 @@ There is no request timeout by default: a report may run as long as it
 needs. `timeoutMs` counts the server's time: from when the request is
 sent, not while it waits behind others, and not while a streamed result
 waits for a slow reader (an export writing to a slow disk isn't timed
-out). `signal: AbortSignal.timeout(ms)` bounds the whole thing, waiting
-and reading included. A
+out). So it won't free a connection whose execution nobody reads, or
+whose reader stopped (a client that went away mid-download):
+`signal: AbortSignal.timeout(ms)` bounds the whole thing, waiting and
+reading included. A
 cancel doesn't undo the statements that had finished, but stopping one
 that changes data can make ASE roll back the whole transaction (the
 error's message then says so), so check `conn.inTransaction` after a

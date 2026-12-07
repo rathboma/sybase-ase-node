@@ -1317,6 +1317,10 @@ export class Session {
                   execution.push(token);
                 };
           try {
+            // A batch's next message goes out with reading as the last one
+            // left it: onPacket resumes the transport at a response's end,
+            // so a batch read through pauses would need to pause it again
+            // here. executeMany collects, so it never pauses (D51).
             for (const [index, payload] of payloads.entries()) {
               // Cancelled since its turn began (by the debug hook on hearing
               // of it, or during the message before): not sent after all.

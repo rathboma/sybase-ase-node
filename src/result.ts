@@ -70,8 +70,9 @@ export interface RequestOptions {
    * `ETIMEOUT`, the connection staying usable. Waiting for the requests
    * before it doesn't count, nor does the time reading is paused because
    * a streamed result's reader hasn't kept up (`highWaterMark`): it
-   * measures the server, not the reader. For a deadline on the whole
-   * request, reading included, pass `signal: AbortSignal.timeout(ms)`.
+   * measures the server, not the reader, so it won't end an execution
+   * nobody reads. For a deadline on the whole request, reading included,
+   * pass `signal: AbortSignal.timeout(ms)`.
    * 0 for none.
    * Default: the connection's `requestTimeoutMs`, none unless set.
    */

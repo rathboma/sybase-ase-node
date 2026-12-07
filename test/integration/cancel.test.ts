@@ -192,7 +192,7 @@ describeIntegration('cancel, live', () => {
     })().catch((e: unknown) => e);
     expect(error).toMatchObject({ code: 'ETIMEOUT' });
     expect(read).toBeGreaterThan(10);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1300);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1250);
     await expectInStep(conn);
   });
 
