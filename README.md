@@ -143,6 +143,17 @@ conn.state;          // 'ready' | 'busy' | 'cancelling' | 'closing' | 'closed'
 conn.on('close', (error) => { /* error says why, unless close() did it */ });
 ```
 
+What the server said while the connection opened is in
+`conn.loginMessages`, in order: it came before `connect()` resolved, so
+no `'message'` listener could hear it. Look there for warnings a GUI
+should show, such as 4023 (the password expires soon) or 4017 (the
+`language` asked for is unknown, so the server's default is used):
+
+```ts
+const expiring = conn.loginMessages.find((m) => m.number === 4023);
+if (expiring) console.warn(expiring.message); // 'Your password will expire in 1.0 days.'
+```
+
 `close()` logs out; `destroy()` drops the socket. Both connections and
 pools support `await using` (Node 24+, or TypeScript compiling it).
 

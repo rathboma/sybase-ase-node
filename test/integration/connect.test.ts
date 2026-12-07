@@ -116,6 +116,27 @@ describeIntegration('connect(), live', () => {
     expect(await printed(s, long)).toEqual(['made it']);
   });
 
+  it('loginMessages: the login’s and the setup’s messages, in order', async () => {
+    const conn = await connected({
+      ...AS_TEST_USER,
+      database,
+      session: { init: "print 'init ran'" },
+    });
+    const numbers = conn.loginMessages.map((m) => m.number);
+    // The login's 5704 (charset), 5701 (database) and 5703 (language),
+    // then the setup's `use` (5701) and init's print.
+    expect(numbers).toEqual(expect.arrayContaining([5701, 5703, 5704]));
+    expect(numbers.lastIndexOf(5701)).toBeGreaterThan(numbers.indexOf(5703));
+    expect(conn.loginMessages.at(-1)?.message).toBe('init ran');
+  });
+
+  it('an unknown language: the login succeeds, with 4017 in loginMessages', async () => {
+    const conn = await connected({ ...AS_TEST_USER, language: 'klingon' });
+    const fallback = conn.loginMessages.find((m) => m.number === 4017);
+    expect(fallback?.message).toMatch(/klingon/);
+    expect((await conn.query('select @@language l')).rows[0]).toEqual({ l: 'us_english' });
+  });
+
   it('a wrong password: ELOGIN with server message 4002', async () => {
     const error = await rejection(connect({ ...AS_TEST_USER, password: `${password}-wrong` }));
     expect(error).toBeInstanceOf(ServerError);

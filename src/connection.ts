@@ -203,6 +203,23 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   }
 
   /**
+   * What the server said while the connection opened, in the order it
+   * said it: the login's messages, then the setup batch's (the session
+   * options, `use` for `database`) and `init`'s. They come before
+   * `connect()` resolves, so no `'message'` listener could hear them.
+   * Worth checking:
+   * - 4023: the password expires soon ("Your password will expire in 1.0 days.");
+   * - 4017: the `language` asked for is unknown, and the server's default is used;
+   * - 5701, 5703, 5704: the database, language and charset were set (informational).
+   *
+   * A pooled connection shows its session's: they were said when the
+   * pool opened it, perhaps for an earlier holder.
+   */
+  get loginMessages(): readonly ServerMessage[] {
+    return this.session.loginMessages;
+  }
+
+  /**
    * What the server granted of the capabilities the driver asked for, as
    * sets of bit numbers (docs/protocol/01 §5).
    */
