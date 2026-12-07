@@ -329,6 +329,11 @@ export class ExecutionStream<R> implements Execution<R> {
     };
   }
 
+  /** A reader has taken it: iterating it, `rows()` or `collect()`. */
+  get claimed(): boolean {
+    return this.consumer !== undefined;
+  }
+
   private claim(consumer: Consumer): void {
     if (this.consumer !== undefined) {
       throw new TypeError(

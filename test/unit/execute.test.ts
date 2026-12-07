@@ -159,6 +159,25 @@ describe('execute()', () => {
     expect(await rejection(execution.collect())).toMatchObject({ code: 'ECLOSED' });
   });
 
+  it('close() waits for an execution that is being read, however slowly', async () => {
+    const server = rowsServer();
+    const conn = await open(server);
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 10 });
+    const iterator = execution.rows()[Symbol.asyncIterator]();
+    await iterator.next();
+    await tick();
+    expect(server.stream.isPaused()).toBe(true);
+    const closing = conn.close();
+    let count = 1;
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+      count++;
+      if (count % 500 === 0) await tick();
+    }
+    expect(count).toBe(3000);
+    await closing;
+    expect(sent(server).slice(-2)).toEqual(['select 3000', 'LOGOUT']);
+  });
+
   it('close() waits for a running request that is being read', async () => {
     const server = scripted((sql) => (sql === 'slow' ? null : [doneBytes('le')]));
     const conn = await open(server);

@@ -470,6 +470,8 @@ interface Turn {
   readonly cancel: (reason: AseError) => Promise<void>;
   /** Reading its response is paused until its reader takes more. */
   paused: boolean;
+  /** No reader has taken its execution yet (D50). */
+  readonly unread: () => boolean;
 }
 
 /**
@@ -1250,6 +1252,7 @@ export class Session {
       over: Promise.withResolvers(),
       cancel: (reason) => execution.abort(reason),
       paused: false,
+      unread: () => !execution.claimed,
     };
     const inFlight = (): boolean => this.pending !== undefined && this.pending.turn === turn;
     const execution: ExecutionStream<R> = new ExecutionStream<R>(
@@ -1259,10 +1262,13 @@ export class Session {
           if (!inFlight()) return;
           turn.paused = true;
           this.transport.pause();
-          // Nobody will read it now (D50): cancel it rather than wait. Not
-          // from inside the push that paused it.
+          // Left unread when the connection is closing: nobody will read it
+          // now (D50), so cancel it rather than wait. Not from inside the
+          // push that paused it. A reader that has it is waited for.
           const reason = this.unreadReason;
-          if (reason !== undefined) queueMicrotask(() => void execution.abort(reason));
+          if (reason !== undefined && !execution.claimed) {
+            queueMicrotask(() => void execution.abort(reason));
+          }
         },
         resume: () => {
           turn.paused = false;
@@ -1561,16 +1567,18 @@ export class Session {
   }
 
   /**
-   * From now on a streamed execution whose reader falls behind
-   * (`highWaterMark`) is cancelled with `reason` instead of pausing the
-   * connection, and the one paused now is cancelled at once (D50): once
-   * the connection is closing nobody reads it, and waiting would hold the
-   * close for good. Requests that are running, or queued, go on as usual.
+   * From now on a streamed execution that no reader has taken (iterating
+   * it, `rows()`, `collect()`) is cancelled with `reason` once it fills
+   * (`highWaterMark`) instead of pausing the connection, and the one paused
+   * so now is cancelled at once (D50): the connection is closing, nobody
+   * will read it, and waiting would hold the close for good. Executions
+   * being read, and requests running or queued, go on as usual.
    */
   abandonUnread(reason: AseError): void {
     this.unreadReason ??= reason;
     const turn = this.current;
-    if (turn?.paused === true) void turn.cancel(this.unreadReason);
+    const inFlight = turn !== undefined && this.pending?.turn === turn;
+    if (inFlight && turn.paused && turn.unread()) void turn.cancel(this.unreadReason);
   }
 
   /**

@@ -477,6 +477,8 @@ export class Pool implements AsyncDisposable {
       (signal) => this.acquire({ signal }),
       (connection) => {
         this.executing.add(connection);
+        // end() may have come between the hand-over and now.
+        if (this.ended) this.abandon(connection);
         return connection.execute<R>(sql as string, params, options);
       },
       options?.signal,
@@ -488,9 +490,10 @@ export class Pool implements AsyncDisposable {
    * `ECLOSED` from now on, those waiting for a connection too; idle
    * connections are closed now, and those handed out once they are given
    * back, so this resolves when every connection is closed, after the
-   * work in flight. Never rejects. A `pool.execute()` left unread doesn't
-   * hold it: once its reader falls behind it is cancelled, and reading it
-   * fails with `ECLOSED`.
+   * work in flight. Never rejects. A `pool.execute()` left unread (never
+   * iterated, no `rows()` or `collect()`) doesn't hold it: once it fills
+   * it is cancelled, and reading it fails with `ECLOSED`. One being read
+   * is waited for.
    */
   end(): Promise<void> {
     if (this.ending !== undefined) return this.ending;
@@ -501,15 +504,24 @@ export class Pool implements AsyncDisposable {
     // for good: cancel them if their reader falls behind (D50).
     for (const member of this.members) {
       if (member.holder !== undefined && this.executing.has(member.holder)) {
-        member.session.abandonUnread(
-          new AseError('ECLOSED', 'the pool was ended before this execution was read'),
-        );
+        this.abandon(member.holder);
       }
     }
     for (const member of this.idle.splice(0)) this.retire(member);
     this.checkEmpty();
     this.ending = this.emptied.promise;
     return this.ending;
+  }
+
+  /** Marks the session behind `holder`, one of the pool's own executions', as ended (D50). */
+  private abandon(holder: PooledConnection): void {
+    for (const member of this.members) {
+      if (member.holder === holder) {
+        member.session.abandonUnread(
+          new AseError('ECLOSED', 'the pool was ended before this execution was read'),
+        );
+      }
+    }
   }
 
   /** `end()`, for `await using`. */

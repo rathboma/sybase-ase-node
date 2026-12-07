@@ -183,6 +183,37 @@ describeIntegration('teardown with an execution left unread (D50), live', () => 
     await expect(run()).rejects.toThrow('app error');
   });
 
+  it('close() waits for an execution being read slowly, and for a running request', async () => {
+    const conn = await connect(options);
+    const execution = conn.execute(
+      'select top 3000 a.id from sysobjects a, sysobjects b, sysobjects c',
+      undefined,
+      {
+        highWaterMark: 10,
+      },
+    );
+    let count = 0;
+    const reading = (async () => {
+      for await (const _ of execution.rows()) {
+        if (++count % 200 === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const slow = conn.query("waitfor delay '00:00:01' select 7 as v");
+    await conn.close();
+    await reading;
+    expect(count).toBe(3000);
+    expect((await slow).rows).toEqual([{ v: 7 }]);
+  });
+
+  it('pool.end() in the same tick as pool.execute() cancels it too', async () => {
+    const pool = createPool({ ...options, max: 1 });
+    await pool.query('select 1');
+    const execution = pool.execute(BIG);
+    await pool.end();
+    await expect(execution.collect()).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
+
   it('pool.end() cancels a pool.execute() left unread', async () => {
     const pool = createPool({ ...options, max: 1 });
     const execution = pool.execute(BIG);

@@ -304,8 +304,9 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   path. Only the request in flight may pause, and the end of its response
   always resumes, so a paused execution can't stall the next request.
   Once `close()` is called (or `pool.end()`, for the pool's own
-  executions), a paused execution is cancelled instead of waited for, and
-  one that would pause later too (D50): nobody reads it any more.
+  executions), an execution no reader has taken is cancelled when it
+  pauses instead of waited for (D50): nobody will read it. One being read
+  is waited for.
   Server errors are kept as the response is read and decided at EOM: the
   iterator throws after the last event, `collect()` rejects with the
   `QueryResult` as `partial` (or both resolve, with `errors: 'report'`).
@@ -424,8 +425,8 @@ out (idle too long, too old, the pool ending) count against `max` until
 they have closed, so the server never sees more. `end()` rejects the
 waiters, aborts the connects under way, logs the idle sessions out, and
 the held ones once they come back; it resolves when the last one is
-closed. A `pool.execute()` left unread is cancelled once its reader
-falls behind (D50), so it can't hold `end()`. A released `PooledConnection` reports `inTransaction` and
+closed. A `pool.execute()` nobody reads is cancelled once it fills
+(D50), so it can't hold `end()`. A released `PooledConnection` reports `inTransaction` and
 `database` as they were at release.
 
 `pool.query()`, `callProcedure()`, `executeMany()` and `withConnection()` are acquire,

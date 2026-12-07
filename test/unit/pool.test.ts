@@ -184,6 +184,23 @@ describe('acquire() and release()', () => {
     });
   });
 
+  it('end() in the same tick as pool.execute() cancels it too', async () => {
+    const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
+    const many = (statement: string): Buffer[] | undefined =>
+      statement === 'select 3000'
+        ? [
+            rowFmt2Bytes('le', A),
+            ...Array.from({ length: 3000 }, (_, i) => rowBytes('le', A, [i])),
+            doneBytes('le', DoneStatus.COUNT, 3000),
+          ]
+        : undefined;
+    const { pool } = fakePool({ max: 1 }, () => transactional(undefined, { extra: many }));
+    await pool.query('select 1'); // an idle member, handed over at once
+    const execution = pool.execute('select 3000', undefined, { highWaterMark: 10 });
+    await pool.end();
+    expect(await rejection(execution.collect())).toMatchObject({ code: 'ECLOSED' });
+  });
+
   it('a released connection can no longer be used, and releasing again does nothing', async () => {
     const { pool, made } = fakePool();
     const conn = await pool.acquire();

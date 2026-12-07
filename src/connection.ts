@@ -910,9 +910,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * connection. Never rejects: if the logout fails, or the server doesn't
    * answer it within 2 s, the connection is destroyed instead.
    *
-   * An `execute()` left unread doesn't hold it: once its reader falls
-   * behind it is cancelled, and reading it fails with `ECLOSED`. A request
-   * that is running is waited for.
+   * An `execute()` left unread (never iterated, no `rows()` or
+   * `collect()`) doesn't hold it: once it fills (`highWaterMark`) it is
+   * cancelled, and reading it fails with `ECLOSED`. One being read, and a
+   * request that is running, are waited for.
    */
   close(): Promise<void> {
     let session: Session;
