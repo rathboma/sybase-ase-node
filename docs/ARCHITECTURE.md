@@ -225,9 +225,11 @@ because it needs an extra round trip. Full byte layout:
   data already encoded);
 - one module per family (`integer.ts`, `float.ts`, `money.ts`,
   `datetime.ts`, `numeric.ts`, `character.ts`, `lob.ts`...) with the
-  decoders `values.ts` calls;
-- `param-encoder.ts`: every JS value to wire bytes for parameters, its
-  datatype picked or given (`param-types.ts`);
+  decoders `values.ts` calls, and the few wire writers the encoders share
+  (money, numeric, BLOB);
+- `param-encoder.ts`: a JS value to wire bytes for a parameter, its
+  datatype picked or given (`param-types.ts`); `param-batch.ts` encodes
+  the rows of `executeMany()`;
 - `type-options.ts`: the JS type mapping and its options.
 
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
