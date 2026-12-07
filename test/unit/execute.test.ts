@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { ServerError } from '../../src/errors.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import type { ResultEvent, Row } from '../../src/result.ts';
-import { open, rejection, scripted, sqlOf } from '../helpers/connections.ts';
+import { open, rejection, scripted, sent, sqlOf } from '../helpers/connections.ts';
 import { type ClientMessage, serverMessage } from '../helpers/fake-server.ts';
 import {
   doneBytes,
@@ -128,6 +128,72 @@ describe('execute()', () => {
     expect(conn.state).toBe('ready');
     expect((await conn.query('select 1')).rows).toEqual([{ a: 1 }]);
     await conn.close();
+  });
+
+  it('close() cancels an execution left unread and paused, and resolves (D50)', async () => {
+    const server = rowsServer();
+    const conn = await open(server);
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 10 });
+    await tick();
+    await tick();
+    expect(server.stream.isPaused()).toBe(true);
+    await conn.close();
+    expect(conn.state).toBe('closed');
+    expect(sent(server).slice(-3)).toEqual(['ATTN', 'SYNC 1', 'LOGOUT']);
+    expect(await rejection(execution.collect())).toMatchObject({
+      code: 'ECLOSED',
+      message: 'the connection was closed before this execution was read',
+    });
+  });
+
+  it('close() cancels an execution that pauses only after it was called', async () => {
+    const server = rowsServer();
+    const conn = await open(server);
+    // Queued behind a query: not paused yet when close() is called.
+    const first = conn.query('select 1');
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 10 });
+    const closed = conn.close();
+    expect((await first).rows).toEqual([{ a: 1 }]);
+    await closed;
+    expect(sent(server).slice(-3)).toEqual(['ATTN', 'SYNC 1', 'LOGOUT']);
+    expect(await rejection(execution.collect())).toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('close() waits for an execution that is being read, however slowly', async () => {
+    const server = rowsServer();
+    const conn = await open(server);
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 10 });
+    const iterator = execution.rows()[Symbol.asyncIterator]();
+    await iterator.next();
+    await tick();
+    expect(server.stream.isPaused()).toBe(true);
+    const closing = conn.close();
+    let count = 1;
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+      count++;
+      if (count % 500 === 0) await tick();
+    }
+    expect(count).toBe(3000);
+    await closing;
+    expect(sent(server).slice(-2)).toEqual(['select 3000', 'LOGOUT']);
+  });
+
+  it('close() waits for a running request that is being read', async () => {
+    const server = scripted((sql) => (sql === 'slow' ? null : [doneBytes('le')]));
+    const conn = await open(server);
+    const slow = conn.query('slow');
+    while (!sent(server).includes('slow')) await tick();
+    let closed = false;
+    const closing = conn.close().then(() => {
+      closed = true;
+    });
+    await tick();
+    await tick();
+    expect(closed).toBe(false);
+    server.send(serverMessage(select(3, 0), 2048));
+    expect((await slow).rows).toHaveLength(3);
+    await closing;
+    expect(sent(server).slice(-2)).toEqual(['slow', 'LOGOUT']);
   });
 
   it('is queued at the call, in order with query()', async () => {
