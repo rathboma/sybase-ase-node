@@ -450,6 +450,17 @@ connection goes back is rolled back. Callers wait in order, for at most
 `min` close after `idleTimeoutMs`; `maxLifetimeMs` retires old ones;
 `validate: 'onAcquire'` pings an idle connection before handing it out.
 
+When the pool's own work on a connection fails where no caller would see
+it, the pool closes that connection and emits `'connectionError'` with the
+error and a `phase`: `connect` (opening one for `min`), `validate` (the
+ping), `reset` (the rollback or `use` after a release), `onRelease` (your
+function threw) or `idle` (the server dropped an idle connection). It
+isn't `'error'`, so a pool without a listener doesn't crash; log it:
+
+```ts
+pool.on('connectionError', ({ error, phase }) => log.warn({ error, phase }, 'pool connection failed'));
+```
+
 ## COMPUTE rows
 
 A `select` with a `compute` clause returns its totals as result sets of

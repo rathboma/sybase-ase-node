@@ -5,6 +5,7 @@
 // broken. Concurrency for one application comes from here: a connection
 // runs one request at a time (ARCHITECTURE "Rule 2").
 
+import { EventEmitter } from 'node:events';
 import {
   type ConnectOptions,
   checkInteger,
@@ -41,7 +42,10 @@ import { isStatement, type Statement } from './sql/statement.ts';
  * leaves the session as it is; a function does `rollback`'s work and then
  * its own, with the connection (to drop temp tables, set options back).
  * Whatever the mode, the statements the holder prepared and didn't close
- * are deallocated first.
+ * are deallocated first. If the reset fails, or the function throws, the
+ * connection is closed and the pool emits `'connectionError'` (phase
+ * `reset` or `onRelease`): listen for it, or a buggy function silently
+ * turns every `acquire()` into a new login.
  */
 export type ReleaseMode = 'rollback' | 'none' | ((connection: PooledConnection) => Promise<void>);
 
@@ -215,7 +219,33 @@ interface Waiter {
  * went unacknowledged) is forgotten and replaced as needed; a request
  * that fails because of it isn't retried.
  */
-export class Pool implements AsyncDisposable {
+/** Where in the pool's own work a {@link PoolConnectionError} happened. */
+export type PoolErrorPhase = 'connect' | 'validate' | 'reset' | 'onRelease' | 'idle';
+
+/** What the pool's `'connectionError'` event carries. */
+export interface PoolConnectionError {
+  /** What went wrong: the server's error, the socket's, what `onRelease` threw... */
+  readonly error: unknown;
+  /**
+   * `connect`: opening a connection no caller was waiting for (`min`);
+   * `validate`: the ping of `validate: 'onAcquire'`; `reset`: putting a
+   * released connection back (the rollback, `use`, deallocating
+   * statements); `onRelease`: the `onRelease` function threw;
+   * `idle`: an idle connection closed.
+   */
+  readonly phase: PoolErrorPhase;
+}
+
+export interface PoolEvents {
+  /**
+   * The pool's own work on a connection failed, where no caller would hear
+   * of it: the connection was closed (or never opened), and is replaced
+   * as needed. Not `'error'`, which would crash a process with no listener.
+   */
+  connectionError: [event: PoolConnectionError];
+}
+
+export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   private readonly config: PoolConfig;
   private readonly open: (config: SessionConfig) => Promise<Session>;
   private readonly members = new Set<Member>();
@@ -241,6 +271,7 @@ export class Pool implements AsyncDisposable {
 
   /** Use {@link createPool}. */
   constructor(config: PoolConfig, open: (config: SessionConfig) => Promise<Session>) {
+    super();
     this.config = config;
     this.open = open;
     this.fillToMin();
@@ -487,7 +518,8 @@ export class Pool implements AsyncDisposable {
 
   /**
    * Ends the pool: `acquire()` and the pool's requests reject with
-   * `ECLOSED` from now on, those waiting for a connection too; idle
+   * `ECLOSED` from now on, those waiting for a connection too (also one
+   * being opened for them: they hadn't started); idle
    * connections are closed now, and those handed out once they are given
    * back, so this resolves when every connection is closed, after the
    * work in flight. Never rejects. A `pool.execute()` left unread (never
@@ -587,6 +619,7 @@ export class Pool implements AsyncDisposable {
           cause: error,
         }),
       );
+      this.report(error, 'validate');
     } finally {
       clearTimeout(timer);
       this.validating -= 1;
@@ -601,11 +634,15 @@ export class Pool implements AsyncDisposable {
     const failed = (error: unknown): void => {
       this.opening -= 1;
       // The longest waiting caller nothing else is coming for hears why.
-      if (!this.ended && this.waiters.length > this.validating + this.opening + this.preparing) {
-        this.waiters[0]?.reject(error);
-      }
+      const waiter =
+        !this.ended && this.waiters.length > this.validating + this.opening + this.preparing
+          ? this.waiters[0]
+          : undefined;
+      waiter?.reject(error);
       this.dispense();
       this.checkEmpty();
+      // Nobody heard: a connect for `min`, or one whose caller went away.
+      if (waiter === undefined && !this.ended) this.report(error, 'connect');
     };
     this.open({ ...this.config.session, signal: this.aborter.signal }).then((session) => {
       if (session.state === 'closed') {
@@ -692,6 +729,7 @@ export class Pool implements AsyncDisposable {
       return;
     }
     const onRelease = fresh ? 'rollback' : this.config.onRelease;
+    let phase: PoolErrorPhase = 'reset';
     try {
       // Whatever onRelease: the holder's statements are no one else's, and
       // would pile up on the server for the session's life (03 §4.3).
@@ -705,6 +743,9 @@ export class Pool implements AsyncDisposable {
           });
           try {
             await onRelease(resetter);
+          } catch (error) {
+            phase = 'onRelease';
+            throw error;
           } finally {
             void resetter.release();
           }
@@ -722,6 +763,7 @@ export class Pool implements AsyncDisposable {
           cause: error,
         }),
       );
+      this.report(error, phase);
       return;
     }
     if (isClosed(session)) {
@@ -733,12 +775,29 @@ export class Pool implements AsyncDisposable {
 
   /** A member's session closed: forget it, and open another if one is needed. */
   private closed(member: Member, error: AseError | undefined): void {
+    const idle = member.status === 'idle';
     this.forget(member);
     this.fillToMin();
     this.dispense();
     this.checkEmpty();
     // Last: a listener that throws mustn't stop the bookkeeping above.
+    if (idle && error !== undefined) this.report(error, 'idle');
     member.holder?.emit('close', error);
+  }
+
+  /**
+   * Emits `'connectionError'` (#100). A listener that throws is the
+   * application's bug: it surfaces as an uncaught exception, as a throwing
+   * listener would, without breaking the pool's work that called this.
+   */
+  private report(error: unknown, phase: PoolErrorPhase): void {
+    try {
+      this.emit('connectionError', { error, phase });
+    } catch (thrown) {
+      process.nextTick(() => {
+        throw thrown;
+      });
+    }
   }
 
   /**
