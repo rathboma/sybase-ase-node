@@ -48,6 +48,12 @@ describe('resolveConfig', () => {
     expect(resolveConfig({ ...BASE, socket }).socket).toBe(socket);
   });
 
+  it("passes '' through as the host fields, which ASE stores as NULL", () => {
+    const config = resolveConfig({ ...BASE, clientHostName: '', clientProcessId: '' });
+    expect(config.hostName).toBe('');
+    expect(config.hostProcess).toBe('');
+  });
+
   it('takes what it is given', () => {
     const signal = new AbortController().signal;
     const codec = (): undefined => undefined;
