@@ -3,6 +3,7 @@
 // asked for. ASE speaks TLS from the first byte, so it is one more layer of
 // the stream (docs/protocol/01 §8).
 
+import { once } from 'node:events';
 import { type Socket, connect as tcpConnect } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { ConnectionOptions } from 'node:tls';
@@ -75,41 +76,24 @@ async function openPlain(
   return stream;
 }
 
-function openTcp(
+async function openTcp(
   { host, port, signal }: SocketOptions,
   keepAliveDelayMs: number | undefined,
 ): Promise<Duplex> {
-  return new Promise((resolve, reject) => {
-    const socket = tcpConnect({ host, port });
-    const settle = (): void => {
-      signal.removeEventListener('abort', onAbort);
-      socket.off('connect', onConnect);
-      socket.off('error', onError);
-    };
-    const onConnect = (): void => {
-      settle();
-      socket.setNoDelay(true);
-      if (keepAliveDelayMs !== undefined) socket.setKeepAlive(true, keepAliveDelayMs);
-      resolve(socket);
-    };
-    const onError = (error: Error): void => {
-      settle();
-      socket.destroy();
-      reject(
-        new AseError('ECONNECT', `can't connect to ${host}:${port}: ${error.message}`, {
-          cause: error,
-        }),
-      );
-    };
-    const onAbort = (): void => {
-      settle();
-      socket.destroy();
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    socket.once('connect', onConnect);
-    socket.once('error', onError);
-  });
+  const socket = tcpConnect({ host, port });
+  try {
+    // Rejects on 'error' too, and takes its listeners off either way.
+    await once(socket, 'connect', { signal });
+  } catch (error) {
+    socket.destroy();
+    if (signal.aborted) throw signal.reason;
+    throw new AseError('ECONNECT', `can't connect to ${host}:${port}: ${errorMessage(error)}`, {
+      cause: error,
+    });
+  }
+  socket.setNoDelay(true);
+  if (keepAliveDelayMs !== undefined) socket.setKeepAlive(true, keepAliveDelayMs);
+  return socket;
 }
 
 /**

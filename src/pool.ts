@@ -6,6 +6,7 @@
 // runs one request at a time (ARCHITECTURE "Rule 2").
 
 import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { checkObject, checkOneOf, checkOptionsObject } from './check.ts';
 import {
   type ConnectOptions,
@@ -624,15 +625,13 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   /** Pings an idle member before handing it out: one that doesn't answer is closed. */
   private async validate(member: Member): Promise<void> {
     this.validating += 1;
-    let timer: NodeJS.Timeout | undefined;
+    const timer = new AbortController();
     let alive = false;
     try {
-      const timedOut = new Promise<void>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new AseError('ETIMEOUT', `the ping took over ${VALIDATE_TIMEOUT_MS} ms`)),
-          VALIDATE_TIMEOUT_MS,
-        );
+      const timedOut = delay(VALIDATE_TIMEOUT_MS, undefined, { signal: timer.signal }).then(() => {
+        throw new AseError('ETIMEOUT', `the ping took over ${VALIDATE_TIMEOUT_MS} ms`);
       });
+      timedOut.catch(noop);
       await Promise.race([member.session.ping({ timeoutMs: 0 }), timedOut]);
       alive = true;
     } catch (error) {
@@ -643,7 +642,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
       );
       this.report(error, 'validate');
     } finally {
-      clearTimeout(timer);
+      timer.abort();
       this.validating -= 1;
     }
     if (alive) this.offer(member);
