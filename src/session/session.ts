@@ -88,11 +88,9 @@ export type {
 const NO_SUCH_STATEMENT = 590;
 
 /** What {@link Session.stream} does besides streaming a response. */
-interface StreamHooks<R> {
+interface StreamHooks<R, T extends QueryResult<R> = QueryResult<R>> {
   /** Makes the result `collect()` resolves with (a procedure's output parameters). */
-  readonly finish?:
-    | ((result: QueryResult<R>, outputs: readonly OutputParam[]) => QueryResult<R>)
-    | undefined;
+  readonly finish?: ((result: QueryResult<R>, outputs: readonly OutputParam[]) => T) | undefined;
   /** Hears each token of the response before the execution does. */
   readonly observe?: ((token: Token) => void) | undefined;
   /**
@@ -107,7 +105,7 @@ interface StreamHooks<R> {
    * The execution to stream into, made before the request had a session
    * (`pool.execute()`): its options stand, and it watches its own signal.
    */
-  readonly into?: ExecutionStream<R> | undefined;
+  readonly into?: ExecutionStream<R, T> | undefined;
 }
 
 /** How {@link Session.stream} sends a batch's messages. */
@@ -571,15 +569,13 @@ export class Session {
       ...result,
       outputParams: outputParams(params, outputs),
     });
-    const execution = this.stream<R>(
+    const execution = this.stream<R, ProcedureResult<R>>(
       () => this.encoder.procedureCall(request),
       undefined,
       request,
-      {
-        finish,
-      },
+      { finish },
     );
-    return execution.collect() as Promise<ProcedureResult<R>>;
+    return execution.collect();
   }
 
   /**
@@ -865,12 +861,12 @@ export class Session {
    * go on; `batch.observe` sees each token before the execution does. The
    * timeout counts from the first send.
    */
-  private stream<R>(
+  private stream<R, T extends QueryResult<R> = QueryResult<R>>(
     encode: () => Uint8Array | readonly Uint8Array[],
     sql: string | undefined,
     options: ResultOptions,
-    { finish, observe: watch, settled, batch, into }: StreamHooks<R> = {},
-  ): ExecutionStream<R> {
+    { finish, observe: watch, settled, batch, into }: StreamHooks<R, T> = {},
+  ): ExecutionStream<R, T> {
     const {
       rowMode = this.config.rowMode,
       types = this.config.types,
@@ -930,9 +926,9 @@ export class Session {
         return turn.over.promise;
       },
     };
-    const execution: ExecutionStream<R> =
+    const execution: ExecutionStream<R, T> =
       into ??
-      new ExecutionStream<R>(
+      new ExecutionStream<R, T>(
         { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
         control,
       );

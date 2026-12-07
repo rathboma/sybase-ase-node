@@ -5,9 +5,9 @@
 
 import { AseError } from './errors.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
-import type { SessionAccess } from './session/access.ts';
+import { type SessionAccess, tryOwner } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
-import type { Prepared, ResultOptions, Session } from './session/session.ts';
+import type { Prepared, Session } from './session/session.ts';
 import type { Params } from './sql/placeholders.ts';
 import { bindPrepared, type PreparedText } from './sql/prepared.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
@@ -126,13 +126,8 @@ export class PreparedStatement implements AsyncDisposable {
     options: RequestOptions & { readonly rowMode: 'array' },
   ): Promise<QueryResult<R>>;
   query<R = Row>(params?: Params, options?: RequestOptions): Promise<QueryResult<R>>;
-  query<R>(params?: Params, options?: RequestOptions): Promise<QueryResult<R>> {
-    let execution: ExecutionStream<R>;
-    try {
-      execution = this.start<R>(params, options);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async query<R>(params?: Params, options?: RequestOptions): Promise<QueryResult<R>> {
+    const execution = this.start<R>(params, options);
     return this.access.traced(this.sql, undefined, () => execution.collect());
   }
 
@@ -195,27 +190,18 @@ export class PreparedStatement implements AsyncDisposable {
     return this.closing;
   }
 
-  private deallocate(options: PingOptions | undefined): Promise<void> {
-    let session: Session;
-    try {
-      session = this.access.owner();
-    } catch {
-      return Promise.resolve();
-    }
+  private async deallocate(options: PingOptions | undefined): Promise<void> {
+    const session = tryOwner(this.access);
     if (
+      session === undefined ||
       session !== this.session ||
       session.state === 'closed' ||
       session.state === 'closing' ||
       !session.hasPrepared(this.id)
     ) {
-      return Promise.resolve();
+      return;
     }
-    let wait: ResultOptions;
-    try {
-      wait = this.access.waitOptions(options);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    const wait = this.access.waitOptions(options);
     return session
       .deallocate(this.id, { signal: wait.signal, timeoutMs: wait.timeoutMs })
       .catch((error: unknown) => {

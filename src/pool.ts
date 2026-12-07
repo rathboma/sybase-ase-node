@@ -301,16 +301,11 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    * failed to open a connection it needed (`ECONNECT`, `ELOGIN`...): the
    * longest waiting caller hears of it.
    */
-  acquire(options?: AcquireOptions): Promise<PooledConnection> {
-    let signal: AbortSignal | undefined;
-    try {
-      checkOptionsObject(options);
-      signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    if (this.ended) return Promise.reject(endedError());
-    if (signal?.aborted) return Promise.reject(abortError(signal));
+  async acquire(options?: AcquireOptions): Promise<PooledConnection> {
+    checkOptionsObject(options);
+    const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
+    if (this.ended) throw endedError();
+    if (signal?.aborted) throw abortError(signal);
     return new Promise<PooledConnection>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
       let unwatch = noop;
@@ -372,16 +367,12 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    * (`connection.transaction(fn, options)`), then gives the connection
    * back. `options.signal` stops waiting for a connection.
    */
-  transaction<T>(
+  async transaction<T>(
     fn: (tx: Connection) => Promise<T>,
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
-    try {
-      checkFunction(fn);
-      isolationOf(options);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    checkFunction(fn);
+    isolationOf(options);
     const acquire = options?.signal === undefined ? undefined : { signal: options.signal };
     const transaction =
       options?.isolationLevel === undefined
@@ -412,18 +403,18 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     params?: undefined,
     options?: RequestOptions,
   ): Promise<QueryResult<R>>;
-  query<R>(
+  async query<R>(
     sql: string | Statement,
     params?: Params,
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
-    try {
-      this.checkRequest(sql, params, options);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    this.checkRequest(sql, params, options);
     return this.withConnection(
-      (connection) => connection.query<R>(sql as string, params, options),
+      // checkRequest() refused a Statement with params.
+      (connection) =>
+        typeof sql === 'string'
+          ? connection.query<R>(sql, params, options)
+          : connection.query<R>(sql, undefined, options),
       acquireOptions(options),
     );
   }
@@ -442,17 +433,13 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>>;
-  callProcedure<R>(
+  async callProcedure<R>(
     procedure: string,
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
-    try {
-      checkProcedureArgs(procedure, options);
-      resultOptionsOf(options, this.config.session.types);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    checkProcedureArgs(procedure, options);
+    resultOptionsOf(options, this.config.session.types);
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
       acquireOptions(options),
@@ -463,13 +450,13 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    * `connection.executeMany()` on a connection taken for it, given back
    * once the result is in; the options as for {@link query}.
    */
-  executeMany(sql: string, rows: readonly Params[], options?: BatchOptions): Promise<BatchResult> {
-    try {
-      checkBatchArgs(sql, rows);
-      resultOptionsOf(options, this.config.session.types);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async executeMany(
+    sql: string,
+    rows: readonly Params[],
+    options?: BatchOptions,
+  ): Promise<BatchResult> {
+    checkBatchArgs(sql, rows);
+    resultOptionsOf(options, this.config.session.types);
     return this.withConnection(
       (connection) => connection.executeMany(sql, rows, options),
       acquireOptions(options),

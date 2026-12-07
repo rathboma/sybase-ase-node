@@ -41,3 +41,21 @@ export interface SessionAccess {
     run: () => Promise<T>,
   ): Promise<T>;
 }
+
+/** The session for a request ({@link SessionAccess.live}), or `undefined` where the handle can't take one any more. */
+export function tryLive(access: SessionAccess): Session | undefined {
+  try {
+    return access.live();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The session to deallocate on ({@link SessionAccess.owner}), or `undefined` once there is none. */
+export function tryOwner(access: SessionAccess): Session | undefined {
+  try {
+    return access.owner();
+  } catch {
+    return undefined;
+  }
+}
