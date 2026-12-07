@@ -89,6 +89,21 @@ describeIntegration('connect(), live', () => {
     expect(rows[0]?.hostprocess.trim()).toBe('tab 3');
   });
 
+  it('connects from a connection URL', async () => {
+    const enc = encodeURIComponent;
+    const url =
+      `sybase://${enc(user)}:${enc(password)}@${host.includes(':') ? `[${host}]` : host}:${port}` +
+      `/${enc(database)}?appName=url%20test&clientProcessId=from-url`;
+    const conn = await connect(url);
+    open.push(conn);
+    const { rows } = await conn.query<{ db: string; program_name: string; hostprocess: string }>(
+      'select db_name() as db, program_name, hostprocess from master..sysprocesses where spid = @@spid',
+    );
+    expect(rows[0]?.db).toBe(database);
+    expect(rows[0]?.program_name.trim()).toBe('url test');
+    expect(rows[0]?.hostprocess.trim()).toBe('from-url');
+  });
+
   it('the spid is @@spid', async () => {
     const s = await session(AS_TEST_USER);
     expect(await global(s, 'spid')).toBe(String(s.spid));

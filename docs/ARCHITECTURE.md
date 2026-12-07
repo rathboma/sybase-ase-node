@@ -639,7 +639,7 @@ see streamed queries.
 
 ```
 src/
-  index.ts  connection.ts  pool.ts  config.ts  errors.ts  result.ts
+  index.ts  connection.ts  pool.ts  config.ts  url.ts (sybase:// connection URLs)  errors.ts  result.ts
   diagnostics.ts (debug events, tracing)  debug.ts (sybase-ase-node/debug)
   util.ts (noop, errorMessage, plural: pure, so any layer may import it)
   protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts

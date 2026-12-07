@@ -128,6 +128,17 @@ most:
 [`ConnectOptions`](https://rathboma.github.io/sybase-ase-node/interfaces/sybase-ase-node.ConnectOptions.html)
 in the API reference has them all.
 
+`connect()` and `createPool()` also take a connection URL. Percent-encode
+`@`, `:`, `/`, `?`, `#` and `%` in the user, password and database; the query
+may set the plain options above (strings, numbers, `tls` and `keepAlive` as
+`true`/`false`), and refuses any other name. For the rest (TLS certificates,
+`session`, hooks, pool sizes), spread `parseConnectionUrl()`:
+
+```ts
+const conn = await connect('sybase://ase_test:pw@localhost:5000/ase_node_test?charset=utf8');
+const pool = createPool({ ...parseConnectionUrl(process.env.ASE_URL!), max: 10 });
+```
+
 A connection runs one request at a time and queues the rest in order, so
 several callers can share one for reads. Transactions, temp tables, `use`
 and `set` belong to the connection, though: a request another caller makes
