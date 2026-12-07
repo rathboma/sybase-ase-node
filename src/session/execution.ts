@@ -44,12 +44,12 @@ export interface ExecutionControl {
   cancel(reason: AseError): Promise<void> | undefined;
 }
 
-export interface ExecutionOptions<R> {
+export interface ExecutionOptions<R, T extends QueryResult<R> = QueryResult<R>> {
   readonly rowMode: RowMode;
   readonly highWaterMark: number;
   readonly errors: ErrorMode;
   /** For a procedure call: the result with its output parameters, keyed as the call gave them. */
-  readonly finish?: (result: QueryResult<R>, outputs: readonly OutputParam[]) => QueryResult<R>;
+  readonly finish?: (result: QueryResult<R>, outputs: readonly OutputParam[]) => T;
 }
 
 /** Who reads the execution: its async iterator, `rows()`, or `collect()`. */
@@ -75,8 +75,12 @@ const NO_CONTROL: ExecutionControl = {
   cancel: () => undefined,
 };
 
-export class ExecutionStream<R> implements Execution<R> {
-  private readonly options: ExecutionOptions<R>;
+/**
+ * `T` is what `collect()` resolves with: a {@link QueryResult}, or more
+ * when the options' `finish` makes more of it (a procedure's result).
+ */
+export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> implements Execution<R> {
+  private readonly options: ExecutionOptions<R, T>;
   private control: ExecutionControl;
   private readonly reader: ResponseReader;
   /** Waiting events, from {@link head} on; taken ones are cleared. */
@@ -89,7 +93,7 @@ export class ExecutionStream<R> implements Execution<R> {
   private consumer: Consumer | undefined;
   /** collect()'s: from then on events go here, not to the queue. */
   private collector: ResultCollector | undefined;
-  private collecting: PromiseWithResolvers<QueryResult<R>> | undefined;
+  private collecting: PromiseWithResolvers<T> | undefined;
   /** next() calls waiting for an event: only while the queue is empty. */
   private waiters: Waiter[] = [];
   /** `ended`: the response has been read. `failed`: the request failed, or was cancelled. */
@@ -108,7 +112,7 @@ export class ExecutionStream<R> implements Execution<R> {
   /** What the end of the reading waits for besides the request: {@link holdReadingUntil}. */
   private holding: Promise<void> | undefined;
 
-  constructor(options: ExecutionOptions<R>, control: ExecutionControl) {
+  constructor(options: ExecutionOptions<R, T>, control: ExecutionControl) {
     this.options = options;
     this.control = control;
     this.reader = new ResponseReader(options.rowMode, {
@@ -184,7 +188,7 @@ export class ExecutionStream<R> implements Execution<R> {
   }
 
   /** `value`, once whatever {@link holdReadingUntil} named has settled. */
-  private held<T>(value: T): Promise<T> {
+  private held<V>(value: V): Promise<V> {
     return this.holding === undefined ? Promise.resolve(value) : this.holding.then(() => value);
   }
 
@@ -254,8 +258,8 @@ export class ExecutionStream<R> implements Execution<R> {
     return this.iterator<R>();
   }
 
-  collect(): Promise<QueryResult<R>> {
-    let collecting: Promise<QueryResult<R>>;
+  collect(): Promise<T> {
+    let collecting: Promise<T>;
     try {
       collecting = this.startCollecting();
     } catch (error) {
@@ -269,7 +273,7 @@ export class ExecutionStream<R> implements Execution<R> {
     );
   }
 
-  private startCollecting(): Promise<QueryResult<R>> {
+  private startCollecting(): Promise<T> {
     this.claim('collect');
     if (this.state === 'failed') return Promise.reject(this.failure);
     const collector = new ResultCollector();
@@ -497,12 +501,15 @@ export class ExecutionStream<R> implements Execution<R> {
 
   private settleCollect(): void {
     this.release();
-    const collecting = this.collecting as PromiseWithResolvers<QueryResult<R>>;
+    const collecting = this.collecting as PromiseWithResolvers<T>;
     try {
       const collector = this.collector as ResultCollector;
-      let result = collector.result<R>(this.reader.messages);
+      const collected = collector.result<R>(this.reader.messages);
       const { finish, errors } = this.options;
-      if (finish !== undefined) result = finish(result, this.reader.outputParams);
+      // Without `finish`, T is QueryResult<R>: the default, the only one
+      // the session asks for without one.
+      const result =
+        finish === undefined ? (collected as T) : finish(collected, this.reader.outputParams);
       const error = errors === 'throw' ? this.reader.error(result) : undefined;
       if (error === undefined) collecting.resolve(result);
       else collecting.reject(error);

@@ -30,7 +30,7 @@ import type {
   Row,
   TransactionOptions,
 } from './result.ts';
-import type { SessionAccess } from './session/access.ts';
+import { type SessionAccess, tryLive } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import { openSession } from './session/open.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
@@ -305,20 +305,13 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     params?: undefined,
     options?: RequestOptions,
   ): Promise<QueryResult<R>>;
-  query<R>(
+  async query<R>(
     sql: string | Statement,
     params?: Params,
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
-    let text: string;
-    let request: SqlRequest;
-    let session: Session;
-    try {
-      session = this.access.forRequest();
-      [text, request] = this.sqlRequest(sql, params, options);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    const session = this.access.forRequest();
+    const [text, request] = this.sqlRequest(sql, params, options);
     return this.access.traced(text, undefined, () => session.execute<R>(request).collect());
   }
 
@@ -487,26 +480,19 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>>;
-  callProcedure<R>(
+  async callProcedure<R>(
     procedure: string,
     params?: ProcedureParams,
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
-    let request: ProcedureRequest;
-    let session: Session;
-    try {
-      session = this.access.forRequest();
-      checkProcedureArgs(procedure, options);
-      const recompile = options?.recompile;
-      request = {
-        procedure,
-        params: bindProcedureParams(params),
-        recompile,
-        ...this.access.resultOptions(options),
-      };
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    const session = this.access.forRequest();
+    checkProcedureArgs(procedure, options);
+    const request: ProcedureRequest = {
+      procedure,
+      params: bindProcedureParams(params),
+      recompile: options?.recompile,
+      ...this.access.resultOptions(options),
+    };
     return this.access.traced(`exec ${procedure}`, procedure, () =>
       session.callProcedure<R>(request),
     );
@@ -534,20 +520,13 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * {@link ping} does (`options.signal`, `options.timeoutMs`, a closed
    * connection).
    */
-  prepare(sql: string, options?: PingOptions): Promise<PreparedStatement> {
-    let session: Session;
-    let request: { sql: string } & WaitOptions;
-    let text: ReturnType<typeof preparedText>;
-    try {
-      session = this.access.forRequest();
-      if (typeof sql !== 'string' || sql.trim() === '') {
-        throw new TypeError('sql must be a non-empty string');
-      }
-      text = preparedText(sql);
-      request = { sql: text.sql, ...this.access.waitOptions(options) };
-    } catch (error) {
-      return Promise.reject(error);
+  async prepare(sql: string, options?: PingOptions): Promise<PreparedStatement> {
+    const session = this.access.forRequest();
+    if (typeof sql !== 'string' || sql.trim() === '') {
+      throw new TypeError('sql must be a non-empty string');
     }
+    const text = preparedText(sql);
+    const request = { sql: text.sql, ...this.access.waitOptions(options) };
     return session.prepare(request).then(async (prepared) => {
       const statement = new PreparedStatement(this.access, session, sql, text, prepared);
       if (prepared.params.length !== text.count) {
@@ -626,41 +605,39 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    *
    * Traced on the `sybase-ase-node:query` tracing channel.
    */
-  executeMany(sql: string, rows: readonly Params[], options?: BatchOptions): Promise<BatchResult> {
-    let request: BatchRequest;
-    let session: Session;
-    try {
-      session = this.access.forRequest();
-      checkBatchArgs(sql, rows);
-      const resultOptions = this.access.resultOptions(options);
-      if (rows.length === 0) return Promise.resolve(emptyBatch());
-      const bind = parameterBinder(sql);
-      let text = sql;
-      const bound = rows.map((row: Params, index) => {
-        try {
-          const statement = bind(row);
-          if (statement.params.length === 0) {
-            throw new AseError(
-              'EPARAM',
-              'the SQL has no placeholders: executeMany() runs a statement once per set of values for its ? or :name placeholders',
-            );
-          }
-          if (index === 0) text = statement.sql;
-          return statement.params.map(paramInput);
-        } catch (error) {
-          if (error instanceof AseError) {
-            throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
-          }
-          if (error instanceof TypeError) {
-            throw new TypeError(`row ${index}: ${error.message}`, { cause: error });
-          }
-          throw error;
+  async executeMany(
+    sql: string,
+    rows: readonly Params[],
+    options?: BatchOptions,
+  ): Promise<BatchResult> {
+    const session = this.access.forRequest();
+    checkBatchArgs(sql, rows);
+    const resultOptions = this.access.resultOptions(options);
+    if (rows.length === 0) return emptyBatch();
+    const bind = parameterBinder(sql);
+    let text = sql;
+    const bound = rows.map((row: Params, index) => {
+      try {
+        const statement = bind(row);
+        if (statement.params.length === 0) {
+          throw new AseError(
+            'EPARAM',
+            'the SQL has no placeholders: executeMany() runs a statement once per set of values for its ? or :name placeholders',
+          );
         }
-      });
-      request = { sql: text, rows: bound, ...resultOptions };
-    } catch (error) {
-      return Promise.reject(error);
-    }
+        if (index === 0) text = statement.sql;
+        return statement.params.map(paramInput);
+      } catch (error) {
+        if (error instanceof AseError) {
+          throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
+        }
+        if (error instanceof TypeError) {
+          throw new TypeError(`row ${index}: ${error.message}`, { cause: error });
+        }
+        throw error;
+      }
+    });
+    const request: BatchRequest = { sql: text, rows: bound, ...resultOptions };
     return this.access.traced(sql, undefined, () => session.executeMany(request));
   }
 
@@ -677,12 +654,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * within `cancelTimeoutMs`, the connection is closed (`ECANCEL_TIMEOUT`).
    */
   cancel(): Promise<void> {
-    let session: Session;
-    try {
-      session = this.access.live();
-    } catch {
-      return Promise.resolve();
-    }
+    const session = tryLive(this.access);
+    if (session === undefined) return Promise.resolve();
     return session.cancel();
   }
 
@@ -701,12 +674,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * ping rejects with `ECANCEL_TIMEOUT` after `timeoutMs` plus
    * `cancelTimeoutMs`, and the connection is closed.
    */
-  ping(options?: PingOptions): Promise<void> {
-    try {
-      return this.access.forRequest().ping(this.access.waitOptions(options));
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async ping(options?: PingOptions): Promise<void> {
+    return this.access.forRequest().ping(this.access.waitOptions(options));
   }
 
   /**
@@ -728,14 +697,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * `options.timeoutMs` bound it, and so does the connection's
    * `requestTimeoutMs`.
    */
-  beginTransaction(options?: BeginTransactionOptions): Promise<void> {
-    try {
-      const session = this.access.forRequest();
-      const isolationLevel = isolationOf(options);
-      return beginTransaction(session, isolationLevel, this.access.waitOptions(options));
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async beginTransaction(options?: BeginTransactionOptions): Promise<void> {
+    const session = this.access.forRequest();
+    const isolationLevel = isolationOf(options);
+    return beginTransaction(session, isolationLevel, this.access.waitOptions(options));
   }
 
   /**
@@ -746,12 +711,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * open it does nothing (ASE doesn't complain). Rejects as
    * {@link beginTransaction} does.
    */
-  commit(options?: PingOptions): Promise<void> {
-    try {
-      return commitTransaction(this.access.forRequest(), this.access.waitOptions(options));
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async commit(options?: PingOptions): Promise<void> {
+    return commitTransaction(this.access.forRequest(), this.access.waitOptions(options));
   }
 
   /**
@@ -763,15 +724,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * stays open; a savepoint the transaction doesn't have is a
    * `ServerError` (6401). Rejects as {@link beginTransaction} does.
    */
-  rollback(options?: RollbackOptions): Promise<void> {
-    try {
-      const session = this.access.forRequest();
-      const savepoint =
-        options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
-      return rollbackTransaction(session, savepoint, this.access.waitOptions(options));
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async rollback(options?: RollbackOptions): Promise<void> {
+    const session = this.access.forRequest();
+    const savepoint =
+      options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
+    return rollbackTransaction(session, savepoint, this.access.waitOptions(options));
   }
 
   /**
@@ -782,16 +739,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * open it is a `ServerError` (628). Rejects as
    * {@link beginTransaction} does.
    */
-  savepoint(name: string, options?: PingOptions): Promise<void> {
-    try {
-      return saveTransaction(
-        this.access.forRequest(),
-        checkSavepoint(name),
-        this.access.waitOptions(options),
-      );
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async savepoint(name: string, options?: PingOptions): Promise<void> {
+    return saveTransaction(
+      this.access.forRequest(),
+      checkSavepoint(name),
+      this.access.waitOptions(options),
+    );
   }
 
   /**
@@ -846,17 +799,16 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * commit is rolled back). The transaction's statements take the
    * connection's `requestTimeoutMs`.
    */
-  transaction<T>(fn: (tx: Connection) => Promise<T>, options?: TransactionOptions): Promise<T> {
-    try {
-      checkFunction(fn);
-      const isolationLevel = isolationOf(options);
-      const { access } = this;
-      const open = (scope: TransactionScope): Connection =>
-        new TransactionConnection(this.session, () => access.live(), scope);
-      return runTransaction(access, this.transactionLock, open, fn, isolationLevel);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+  async transaction<T>(
+    fn: (tx: Connection) => Promise<T>,
+    options?: TransactionOptions,
+  ): Promise<T> {
+    checkFunction(fn);
+    const isolationLevel = isolationOf(options);
+    const { access } = this;
+    const open = (scope: TransactionScope): Connection =>
+      new TransactionConnection(this.session, () => access.live(), scope);
+    return runTransaction(access, this.transactionLock, open, fn, isolationLevel);
   }
 
   /**
@@ -870,23 +822,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * request that is running, are waited for.
    */
   close(): Promise<void> {
-    let session: Session;
-    try {
-      session = this.access.live();
-    } catch {
-      return Promise.resolve();
-    }
+    const session = tryLive(this.access);
+    if (session === undefined) return Promise.resolve();
     return session.close();
   }
 
   /** Closes the connection now. Requests in flight reject with `ECLOSED`. */
   destroy(reason?: Error): void {
-    let session: Session;
-    try {
-      session = this.access.live();
-    } catch {
-      return;
-    }
+    const session = tryLive(this.access);
+    if (session === undefined) return;
     let error: AseError | undefined;
     if (reason !== undefined) {
       error = isAseError(reason)
@@ -934,24 +878,22 @@ class TransactionConnection extends Connection {
    * Refused (`ETRANSACTION`): `transaction()` begins and ends the
    * transaction; nest with this connection's `transaction()`.
    */
-  override beginTransaction(): Promise<void> {
-    return Promise.reject(ownedByTransaction('beginTransaction()', 'nest with tx.transaction()'));
+  override async beginTransaction(): Promise<void> {
+    throw ownedByTransaction('beginTransaction()', 'nest with tx.transaction()');
   }
 
   /** Refused (`ETRANSACTION`): return from the function to commit. */
-  override commit(): Promise<void> {
-    return Promise.reject(ownedByTransaction('commit()', 'return from the function to commit'));
+  override async commit(): Promise<void> {
+    throw ownedByTransaction('commit()', 'return from the function to commit');
   }
 
   /**
    * To a savepoint, as on any connection. The whole transaction is
    * refused (`ETRANSACTION`): throw from the function to roll back.
    */
-  override rollback(options?: RollbackOptions): Promise<void> {
+  override async rollback(options?: RollbackOptions): Promise<void> {
     if (options?.savepoint === undefined) {
-      return Promise.reject(
-        ownedByTransaction('rollback() of the whole transaction', 'throw from the function'),
-      );
+      throw ownedByTransaction('rollback() of the whole transaction', 'throw from the function');
     }
     return super.rollback(options);
   }
@@ -961,12 +903,7 @@ class TransactionConnection extends Connection {
   }
 
   private usable(): boolean {
-    try {
-      this.access.live();
-      return true;
-    } catch {
-      return false;
-    }
+    return tryLive(this.access) !== undefined;
   }
 }
 
