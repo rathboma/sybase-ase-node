@@ -299,7 +299,15 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   move it, 02 §5.1; the `@@client_csname` check goes in as a callback),
   `statements.ts` (`StatementRegistry`: the prepared statements' ids and
   last formats, 03 §4), `batch.ts` (`packBatch`, how `executeMany()`'s
-  rows go into requests, and `BatchTracker`, 03 §2.4).
+  rows go into requests, and `BatchTracker`, 03 §2.4), `cancel.ts`
+  (`Cancel`: one cancel's state machine, fed the tokens and the ends of
+  messages: the acknowledgement, the probes, its timer, 03 §8), `open.ts`
+  (`openSession()`: the stream, the login and its retry in clear, an
+  expired password's change, the setup, under the connect timeout),
+  `login.ts` (reading the login's answer, the password reply),
+  `encode.ts` (`RequestEncoder`: the messages of SQL requests and
+  procedure calls, and the parameter encoder's view of the session) and
+  `types.ts` (the config and the request types).
 - **One request path** (#97): every request, the driver's own included
   (the setup batch, `init`, `sp_password`), goes through `stream()` →
   `perform()` → `send()`, so one `ResponseReader` decides what is an

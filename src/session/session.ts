@@ -22,10 +22,9 @@ import {
   encodeDynamicPrepare,
   encodeExecFormat,
 } from '../protocol/requests/dynamic.ts';
-import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
+import { encodeLanguage } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
-import { encodeRpc } from '../protocol/requests/rpc.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import {
   type DoneToken,
@@ -39,30 +38,20 @@ import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
-import type {
-  BatchResult,
-  ProcedureResult,
-  QueryResult,
-  Row,
-} from '../result.ts';
+import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { Transport } from '../transport/transport.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
-import {
-  type EncodedParam,
-  encodeParams,
-  type ParamContext,
-  type ParamInput,
-} from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { BatchTracker, packBatch } from './batch.ts';
 import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { Deadline } from './deadline.ts';
+import { RequestEncoder } from './encode.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionControl, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, loginScriptFailure, passwordReply } from './login.ts';
 import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
-import { outputParams, } from './procedure.ts';
+import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import { StatementRegistry, type StatementState } from './statements.ts';
 import type { TransactionState } from './transaction.ts';
@@ -97,9 +86,6 @@ export type {
 
 /** "Prepared statement ... does not exist" (LIVE). */
 const NO_SUCH_STATEMENT = 590;
-
-/** What parameters are encoded for (src/types/param-encoder.ts). */
-type ParamKind = 'language' | 'rpc' | 'dynamic';
 
 /** What {@link Session.stream} does besides streaming a response. */
 interface StreamHooks<R> {
@@ -253,6 +239,8 @@ export class Session {
   private granted: Capabilities = { request: new Set(), response: new Set() };
   /** The probes sent after cancels so far: the next one's number is one more. */
   private syncProbes = 0;
+  /** Builds the messages of requests, as the session's charset and capabilities are now. */
+  private readonly encoder: RequestEncoder;
   /** The statements prepared on this session and not deallocated. */
   private readonly statements = new StatementRegistry();
   /** What the transaction helpers remember of this session (src/session/transaction.ts). */
@@ -272,6 +260,7 @@ export class Session {
     this.charsets = new SessionCharsets(charsets, config.charset, (charset) => {
       this.parser.context.decodeText = charset.decode;
     });
+    this.encoder = new RequestEncoder(config, this.charsets, () => this.granted.request);
     const { debug } = config;
     this.parser = new TokenStreamParser({
       decoders: TOKEN_DECODERS,
@@ -493,7 +482,7 @@ export class Session {
   private async own(sql: string, observe?: (token: Token) => void): Promise<void> {
     const messages: ServerMessage[] = [];
     const execution = this.stream<Row>(
-      () => this.encodeRequest({ sql }),
+      () => this.encoder.sql({ sql }),
       sql,
       { types: DEFAULT_TYPE_MAPPING, errors: 'throw', timeoutMs: 0 },
       {
@@ -539,7 +528,7 @@ export class Session {
    * decode as `types` says. Follows `set char_convert` as every request does, before the execution ends.
    */
   execute<R>(request: SqlRequest, into?: ExecutionStream<R>): ExecutionStream<R> {
-    return this.stream<R>(() => this.encodeRequest(request), request.sql, request, { into });
+    return this.stream<R>(() => this.encoder.sql(request), request.sql, request, { into });
   }
 
   /**
@@ -551,7 +540,7 @@ export class Session {
    * `set char_convert`, or parameters.
    */
   executeAtTurn<R>(build: () => string, options: ResultOptions = {}): ExecutionStream<R> {
-    return this.stream<R>(() => this.encodeRequest({ sql: build() }), undefined, options);
+    return this.stream<R>(() => this.encoder.sql({ sql: build() }), undefined, options);
   }
 
   /**
@@ -582,9 +571,14 @@ export class Session {
       ...result,
       outputParams: outputParams(params, outputs),
     });
-    const execution = this.stream<R>(() => this.encodeProcedureCall(request), undefined, request, {
-      finish,
-    });
+    const execution = this.stream<R>(
+      () => this.encoder.procedureCall(request),
+      undefined,
+      request,
+      {
+        finish,
+      },
+    );
     return execution.collect() as Promise<ProcedureResult<R>>;
   }
 
@@ -611,7 +605,7 @@ export class Session {
         id,
         this.charsets.current.encode(request.sql),
         this.config.byteOrder,
-        this.wideDynamic(),
+        this.encoder.wideDynamic(),
       );
       this.statements.add(id);
       sent = true;
@@ -672,12 +666,12 @@ export class Session {
       }
       const charset = this.charsets.current;
       const granted = this.granted.request;
-      const encoded = this.encodeParams(params, types, 'dynamic');
+      const encoded = this.encoder.params(params, types, 'dynamic');
       const options = {
         byteOrder: this.config.byteOrder,
         encodeText: charset.encode,
         allowWide: granted.has(RequestCapability.WIDETABLE),
-        wide: this.wideDynamic(),
+        wide: this.encoder.wideDynamic(),
       };
       format = encoded.length === 0 ? undefined : encodeExecFormat(encoded, options);
       const suppress = this.statements.sending(
@@ -714,7 +708,7 @@ export class Session {
     let state: StatementState | undefined;
     const encode = (): Buffer => {
       state = this.statements.take(id);
-      return encodeDynamicDealloc(id, this.config.byteOrder, this.wideDynamic());
+      return encodeDynamicDealloc(id, this.config.byteOrder, this.encoder.wideDynamic());
     };
     return this.stream<never>(encode, undefined, { ...options, errors: 'throw' })
       .collect()
@@ -746,11 +740,6 @@ export class Session {
     return this.statements.ids();
   }
 
-  /** DYNAMIC2 where the server granted WIDETABLE, which lets the client send it (01 §5.2). */
-  private wideDynamic(): boolean {
-    return this.granted.request.has(RequestCapability.WIDETABLE);
-  }
-
   /**
    * Runs `request.sql`, one DML statement, once per row of parameters, as
    * a batched language command (03 §2.4): requests of one packet each (or
@@ -777,7 +766,7 @@ export class Session {
       const { byteOrder } = this.config;
       const charset = this.charsets.current;
       const text = charset.encode(request.sql);
-      const encoded = encodeParamRows(rows, this.paramContext(types));
+      const encoded = encodeParamRows(rows, this.encoder.paramContext(types));
       const options = {
         byteOrder,
         encodeText: charset.encode,
@@ -1078,76 +1067,6 @@ export class Session {
     } finally {
       if (busy && this.currentState === 'busy') this.setState('ready');
     }
-  }
-
-  /**
-   * The message for a SQL request (03 §2.1-2.2): LANGUAGE, and with
-   * parameters PARAMFMT (PARAMFMT2 when only it can describe them, if
-   * the server granted WIDETABLE) and PARAMS. The text and names are in
-   * the session charset; each value is encoded as the server can read it,
-   * knowing its charset and capabilities (src/types/param-encoder.ts).
-   */
-  private encodeRequest({ sql, params, types = this.config.types }: SqlRequest): Buffer {
-    const { byteOrder } = this.config;
-    const charset = this.charsets.current;
-    const text = charset.encode(sql);
-    if (params === undefined || params.length === 0) return encodeLanguage(text, byteOrder);
-    return encodeLanguageWithParams(text, this.encodeParams(params, types), {
-      byteOrder,
-      encodeText: charset.encode,
-      allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
-    });
-  }
-
-  /**
-   * The message for a procedure call (03 §3.1-3.2): DBRPC (DBRPC2 for a
-   * name over 255 bytes, if the server granted it), and with parameters
-   * PARAMFMT (or PARAMFMT2) and PARAMS. The name is in the session charset.
-   */
-  private encodeProcedureCall({
-    procedure,
-    params = [],
-    recompile,
-    types = this.config.types,
-  }: ProcedureRequest): Buffer {
-    const charset = this.charsets.current;
-    const name = charset.encode(procedure);
-    const granted = this.granted.request;
-    return encodeRpc(name, params.length === 0 ? [] : this.encodeParams(params, types, 'rpc'), {
-      byteOrder: this.config.byteOrder,
-      encodeText: charset.encode,
-      allowWide: granted.has(RequestCapability.WIDETABLE),
-      allowDbRpc2: granted.has(RequestCapability.REQ_DBRPC2),
-      recompile,
-    });
-  }
-
-  /**
-   * Each parameter's format and value as the server can read them, knowing
-   * its charset and capabilities (src/types/param-encoder.ts), in the
-   * session charset; for a language command, a procedure call (`rpc`)
-   * or a prepared statement's execution (`dynamic`), which takes BLOBs as
-   * a call does but numerics of any size, being positional (LIVE).
-   */
-  private encodeParams(
-    params: readonly ParamInput[],
-    types: TypeMapping,
-    kind: ParamKind = 'language',
-  ): EncodedParam[] {
-    return encodeParams(params, this.paramContext(types, kind));
-  }
-
-  /** What the parameter encoder needs to know of the session (src/types/param-encoder.ts). */
-  private paramContext(types: TypeMapping, kind: ParamKind = 'language'): ParamContext {
-    return {
-      byteOrder: this.config.byteOrder,
-      charset: this.charsets.current,
-      serverCharset: this.charsets.serverCodecOrUndefined(),
-      timeZone: types.timeZone,
-      granted: this.granted.request,
-      rpc: kind === 'rpc',
-      lobUserTypes: kind !== 'language',
-    };
   }
 
   /**
