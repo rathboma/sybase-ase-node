@@ -5,7 +5,8 @@
 
 import { AseError } from '../errors.ts';
 import { output, type SqlTypes, sqlTypes, type TypedParam } from '../types/param-types.ts';
-import { MAX_PARAMETERS, position, scanSql } from './placeholders.ts';
+import { checkParamCount } from './binding.ts';
+import { position, scanSql } from './placeholders.ts';
 
 /** SQL with `?` placeholders and their values, in order. */
 export interface Statement {
@@ -77,12 +78,7 @@ function statement(strings: TemplateStringsArray, ...values: unknown[]): Stateme
     offset += part.length;
   }
   const text = parts.join('');
-  if (values.length > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${values.length} parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
-    );
-  }
+  checkParamCount(values.length);
   const scan = scanSql(text);
   const placeholders = new Set(scan.positional.map((placeholder) => placeholder.start));
   for (const [k, hole] of holes.entries()) {

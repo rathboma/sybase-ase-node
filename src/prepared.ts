@@ -8,11 +8,11 @@ import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from '.
 import { type SessionAccess, tryOwner } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import type { Prepared, Session } from './session/session.ts';
+import { paramInput } from './sql/binding.ts';
 import type { Params } from './sql/placeholders.ts';
 import { bindPrepared, type PreparedText } from './sql/prepared.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
 import { type AseTypeName, typeName } from './types/column-metadata.ts';
-import { snapshotParam } from './types/param-encoder.ts';
 
 /** A parameter of a prepared statement, as the server inferred it from where its `?` is. */
 export interface ParameterMetadata {
@@ -164,7 +164,7 @@ export class PreparedStatement implements AsyncDisposable {
     const values = bindPrepared(this.text, params);
     return session.executePrepared<R>({
       id: this.id,
-      params: values.map(({ label, value }) => ({ name: '', label, value: snapshotParam(value) })),
+      params: values.map(({ label, value }) => paramInput('', label, value)),
       ...resultOptions,
     });
   }

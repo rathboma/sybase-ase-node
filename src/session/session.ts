@@ -43,7 +43,7 @@ import { quoteIdentifier } from '../sql/identifier.ts';
 import { Transport } from '../transport/transport.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
-import { noop } from '../util.ts';
+import { noop, plural } from '../util.ts';
 import { BatchTracker, packBatch } from './batch.ts';
 import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
@@ -1426,10 +1426,6 @@ const NO_BYTES: Buffer = Buffer.alloc(0);
 /** What ends a response: a DONE or DONEPROC without MORE (03 §5.6). */
 function isFinalDone(token: Token): token is DoneToken {
   return (token.type === 'DONE' || token.type === 'DONEPROC') && !hasMore(token);
-}
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
 function onOff(value: boolean): string {
