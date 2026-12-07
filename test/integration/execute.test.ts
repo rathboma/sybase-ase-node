@@ -5,6 +5,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { type Connection, connect } from '../../src/connection.ts';
 import { ServerError } from '../../src/errors.ts';
+import { createPool } from '../../src/pool.ts';
 import type { ResultEvent } from '../../src/result.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
 
@@ -155,4 +156,71 @@ describeIntegration('execute()', () => {
     expect(ordered).toBe(true);
     expect((peak - before) / 2 ** 20).toBeLessThan(50);
   }, 120_000);
+});
+
+describeIntegration('teardown with an execution left unread (D50), live', () => {
+  const BIG = 'select a.id, b.id from sysobjects a, sysobjects b, sysobjects c';
+  const options = { host, port, user, password, database };
+
+  it('close() cancels it and resolves; reading it then fails with ECLOSED', async () => {
+    const conn = await connect(options);
+    const execution = conn.execute(BIG);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const started = performance.now();
+    await conn.close();
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(conn.state).toBe('closed');
+    await expect(execution.collect()).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('await using closes it too, after an error in the scope', async () => {
+    const run = async (): Promise<void> => {
+      await using conn = await connect(options);
+      conn.execute(BIG);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      throw new Error('app error');
+    };
+    await expect(run()).rejects.toThrow('app error');
+  });
+
+  it('close() waits for an execution being read slowly, and for a running request', async () => {
+    const conn = await connect(options);
+    const execution = conn.execute(
+      'select top 3000 a.id from sysobjects a, sysobjects b, sysobjects c',
+      undefined,
+      {
+        highWaterMark: 10,
+      },
+    );
+    let count = 0;
+    const reading = (async () => {
+      for await (const _ of execution.rows()) {
+        if (++count % 200 === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const slow = conn.query("waitfor delay '00:00:01' select 7 as v");
+    await conn.close();
+    await reading;
+    expect(count).toBe(3000);
+    expect((await slow).rows).toEqual([{ v: 7 }]);
+  });
+
+  it('pool.end() in the same tick as pool.execute() cancels it too', async () => {
+    const pool = createPool({ ...options, max: 1 });
+    await pool.query('select 1');
+    const execution = pool.execute(BIG);
+    await pool.end();
+    await expect(execution.collect()).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('pool.end() cancels a pool.execute() left unread', async () => {
+    const pool = createPool({ ...options, max: 1 });
+    const execution = pool.execute(BIG);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const started = performance.now();
+    await pool.end();
+    expect(performance.now() - started).toBeLessThan(5000);
+    await expect(execution.collect()).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
 });

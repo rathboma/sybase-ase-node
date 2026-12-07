@@ -258,12 +258,29 @@ describe('encodeLoginRecord', () => {
     expect(passwordBytes(password).toString('latin1')).toBe(password.slice(0, 30));
   });
 
-  it('writes the strings as Latin-1, the password in the client charset (01 §7.1)', () => {
+  it('writes the user name in the client charset, as the password (01 §6.3)', () => {
+    const utf8 = encodeLoginRecord({ ...minimal, user: 'josé日' });
+    const bytes = Buffer.from('josé日', 'utf8');
+    expect(utf8[61]).toBe(bytes.length);
+    expect(utf8.subarray(31, 31 + bytes.length)).toEqual(bytes);
+    const iso1 = encodeLoginRecord({ ...minimal, user: 'josé', charset: charsetNamed('iso_1') });
+    expect(iso1[61]).toBe(4);
+    expect(iso1.subarray(31, 35)).toEqual(Buffer.from('josé', 'latin1'));
+  });
+
+  it('writes the password and the app name in the client charset (01 §6.3, §7.1)', () => {
     const record = encodeLoginRecord({ ...minimal, password: 'pässwörd€', appName: 'Café' });
     const utf8 = Buffer.from('pässwörd€', 'utf8');
     expect(record[92]).toBe(utf8.length);
     expect(record.subarray(62, 62 + utf8.length)).toEqual(utf8);
-    expect(text(record, 'lappname')).toBe('Café');
+    // é is two bytes in UTF-8, so `?` (01 §6.3); in iso_1 it is itself.
+    expect(text(record, 'lappname')).toBe('Caf?');
+    const eRoman8 = codecCharset('roman8', {
+      encode: (s) => Buffer.from(s.replace('é', '\xc5'), 'latin1'),
+      decode: (b) => Buffer.from(b).toString('latin1').replace('\xc5', 'é'),
+    });
+    const appRecord = encodeLoginRecord({ ...minimal, appName: 'Café', charset: eRoman8 });
+    expect(appRecord.subarray(140, 144)).toEqual(Buffer.from('Caf\xc5', 'latin1'));
 
     const iso1 = encodeLoginRecord({
       ...minimal,
@@ -289,10 +306,16 @@ describe('encodeLoginRecord', () => {
   });
 
   it.each([
-    ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes/],
+    ['user', { user: 'u'.repeat(31) }, /user name is 31 bytes in utf8/],
+    // 29 characters, 31 bytes in UTF-8.
+    ['user', { user: `${'u'.repeat(28)}日` }, /user name is 31 bytes in utf8/],
     ['language', { language: 'l'.repeat(31) }, /language is 31 bytes/],
     ['charset', { charset: charsetNamed('c'.repeat(31)) }, /charset is 31 bytes/],
-    ['user', { user: 'Łukasz' }, /user name has characters outside Latin-1/],
+    [
+      'user',
+      { user: 'Łukasz', charset: charsetNamed('iso_1') },
+      /user name has characters outside iso_1/,
+    ],
     [
       'password',
       { password: 'pass€', charset: charsetNamed('iso_1') },
@@ -312,7 +335,7 @@ describe('encodeLoginRecord', () => {
     expect(text(encodeLoginRecord({ user: 'u'.repeat(30) }), 'lusername')).toBe('u'.repeat(30));
   });
 
-  it('cuts descriptive names to fit, with ? outside Latin-1', () => {
+  it('cuts descriptive names to fit, in the client charset, ? for what it can’t hold in a byte', () => {
     const record = encodeLoginRecord({
       ...minimal,
       hostName: 'h'.repeat(40),
@@ -323,7 +346,15 @@ describe('encodeLoginRecord', () => {
     });
     expect(text(record, 'lhostname')).toBe('h'.repeat(30));
     expect(text(record, 'lhostproc')).toBe('1'.repeat(30));
+    // ™ is 3 bytes in UTF-8: `?`, as ASE would keep the 3 bytes' length.
     expect(text(record, 'lappname')).toBe(`Beekeeper Studio? ${'x'.repeat(12)}`);
+    // One iso_1 can't hold is `?`; what it can, in it.
+    const iso1 = encodeLoginRecord({
+      ...minimal,
+      appName: 'Studio™ é',
+      charset: charsetNamed('iso_1'),
+    });
+    expect(text(iso1, 'lappname')).toBe('Studio? é');
     expect(text(record, 'lservname')).toBe('s'.repeat(30));
     expect(text(record, 'lprogname')).toBe('sybase-ase');
   });

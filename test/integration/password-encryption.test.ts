@@ -38,6 +38,19 @@ async function rejection(promise: Promise<unknown>): Promise<AseError> {
   return error as AseError;
 }
 
+/**
+ * Closes the login's connections, then drops it: `sp_droplogin` leaves an
+ * active login be, with a warning, not an error.
+ */
+async function dropLogin(sa: Session, login: string, conns: Connection[]): Promise<void> {
+  await Promise.all(conns.splice(0).map((c) => c.close()));
+  await sa.runSql(`sp_droplogin '${login}'`);
+  const { messages } = await sa.runSql(
+    `if exists (select 1 from master..syslogins where name = '${login}') print 'left'`,
+  );
+  expect(messages.map((m) => m.message)).toEqual([]);
+}
+
 /** A TCP socket hook that keeps what the client sends. */
 function tapped(): { socket: SocketFactory; sent: () => Buffer } {
   const chunks: Buffer[] = [];
@@ -113,6 +126,7 @@ describeIntegration('password encryption, live', () => {
       )
     ).messages[0]?.message;
     const login = `pw_${process.pid}_${Date.now() % 100_000}`;
+    const theirs: Connection[] = [];
     const secret = 'pässwörd1';
     await sa.runSql(`sp_addlogin ${login}, '${secret}'`);
     try {
@@ -120,7 +134,7 @@ describeIntegration('password encryption, live', () => {
         const attempt = connect({ host, port, user: login, password: secret, passwordEncryption });
         if (charset === 'utf8') {
           const conn = await attempt;
-          open.push(conn);
+          theirs.push(conn);
           expect(conn.state).toBe('ready');
         } else {
           // ASE stores the password in its charset and converts nothing at
@@ -136,12 +150,61 @@ describeIntegration('password encryption, live', () => {
             passwordEncryption,
             charset,
           });
-          open.push(conn);
+          theirs.push(conn);
           expect(conn.charset).toBe(charset);
         }
       }
     } finally {
-      await sa.runSql(`sp_droplogin ${login}`);
+      await dropLogin(sa, login, theirs);
+    }
+  });
+
+  it('a non-ASCII login name logs in in the client charset (01 §6.3)', async () => {
+    const sa = await openSession(resolveConfig(AS_SA));
+    open.push(sa);
+    const charset = (
+      await sa.runSql(
+        `declare @c varchar(30)
+         select @c = name from master..syscharsets
+         where id = (select value from master..sysconfigures where name = 'default character set id')
+         print '%1!', @c`,
+      )
+    ).messages[0]?.message;
+    const login = `josé_${process.pid % 100_000}`;
+    const theirs: Connection[] = [];
+    await sa.runSql(`sp_addlogin '${login}', 'secret12'`);
+    try {
+      const as = (clientCharset: string): Promise<Connection> =>
+        connect({ host, port, user: login, password: 'secret12', charset: clientCharset });
+      // The server's own charset: no conversion, and the name matches.
+      const conn = await as(charset ?? 'utf8');
+      theirs.push(conn);
+      const { rows } = await conn.query<{ n: string }>('select suser_name() n');
+      expect(rows[0]?.n).toBe(login);
+      // utf8 on an iso_1 server fails, as a non-ASCII password does (01 §7.1);
+      // iso_1 on a utf8 server is converted, and logs in.
+      const other = charset === 'utf8' ? 'iso_1' : 'utf8';
+      if (charset === 'utf8') {
+        const converted = await as(other);
+        theirs.push(converted);
+        expect(converted.state).toBe('ready');
+      } else {
+        expect(await rejection(as(other))).toMatchObject({ code: 'ELOGIN', number: 4002 });
+      }
+      if (charset === 'utf8') {
+        // Beyond Latin-1: only a utf8 client can say it.
+        const wide = `u日本_${process.pid % 100_000}`;
+        await sa.runSql(`sp_addlogin '${wide}', 'secret12'`);
+        try {
+          const c = await connect({ host, port, user: wide, password: 'secret12' });
+          theirs.push(c);
+          expect((await c.query<{ n: string }>('select suser_name() n')).rows[0]?.n).toBe(wide);
+        } finally {
+          await dropLogin(sa, wide, theirs);
+        }
+      }
+    } finally {
+      await dropLogin(sa, login, theirs);
     }
   });
 });
