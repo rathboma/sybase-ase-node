@@ -6,11 +6,13 @@
 // server chose, as ASE sends them.
 
 import { ByteReader } from '../src/protocol/bytes/byte-reader.ts';
+import { ByteWriter } from '../src/protocol/bytes/byte-writer.ts';
 import { PacketType } from '../src/protocol/packet.ts';
 import { PacketWriter } from '../src/protocol/packet-writer.ts';
 import { TOKEN_DECODERS } from '../src/protocol/tokens/decoders.ts';
 import { TokenCode, tokenLength } from '../src/protocol/tokens/index.ts';
 import { createParseContext } from '../src/protocol/tokens/token-stream-parser.ts';
+import { DataType } from '../src/types/datatypes.ts';
 import { loadCapture } from '../test/helpers/captures.ts';
 import { FIXTURE, FIXTURE_QUERY, TABLE_ROWS } from './config.ts';
 
@@ -98,4 +100,37 @@ export function loadBenchFixture(rows: number = TABLE_ROWS): BenchFixture {
   const responses = s2c.map((m, i) => (i === queryIndex ? packets : m.packets.map((p) => p.bytes)));
   const requests = c2s.map((m) => m.payload[0] ?? -1);
   return { responses, requests, queryIndex, stream: Buffer.concat(packets), rows, packetSize };
+}
+
+/** Each LOB of the multi-LOB case: as big as the issue's slowest case (#90). */
+export const LOB_SIZE: number = 4 * 2 ** 20;
+
+/**
+ * The response to `select id, a, b, c, d` with one row of two 4 MiB text
+ * and two 4 MiB image values (#90), in 2048-byte packets: a row the parser
+ * reads over some 8000 packets.
+ */
+export function multiLobStream(packetSize = 2048): Buffer {
+  const w = new ByteWriter('le');
+  const columns: [string, number][] = [
+    ['id', DataType.INT4],
+    ['a', DataType.TEXT],
+    ['b', DataType.TEXT],
+    ['c', DataType.IMAGE],
+    ['d', DataType.IMAGE],
+  ];
+  const fmt = new ByteWriter('le').u16(columns.length);
+  for (const [name, dataType] of columns) {
+    fmt.u8(name.length).bytes(Buffer.from(name)).u8(0x10).i32(0).u8(dataType);
+    if (dataType !== DataType.INT4) fmt.u32(0x7fff_ffff).u16(2).bytes(Buffer.from('#t'));
+    fmt.u8(0);
+  }
+  const body = fmt.toBuffer();
+  w.u8(TokenCode.ROWFMT).u16(body.length).bytes(body);
+  w.u8(TokenCode.ROW).i32(1);
+  for (const fill of [0x61, 0x62, 0x63, 0x64]) {
+    w.u8(16).bytes(Buffer.alloc(24, 0x11)).u32(LOB_SIZE).bytes(Buffer.alloc(LOB_SIZE, fill));
+  }
+  w.u8(TokenCode.DONE).u16(0x10).u16(0).i32(1);
+  return Buffer.concat(new PacketWriter(packetSize).encode(PacketType.RESPONSE, w.toBuffer()));
 }

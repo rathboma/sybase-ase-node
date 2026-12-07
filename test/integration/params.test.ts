@@ -417,4 +417,31 @@ describeIntegration('query(sql, params)', () => {
     expect(output).toMatchObject({ code: 'EPARAM' });
     expect(await selectRow(conn, 'select ? as v', [3])).toEqual({ v: 3 });
   });
+
+  it('reads a row of several big LOBs back in about the time its bytes take (#90)', async () => {
+    const conn = await connection();
+    await conn.query(
+      'create table #lobs (id int, a text null, b text null, c image null, d image null)',
+    );
+    const size = 2 * 2 ** 20;
+    const a = 'a'.repeat(size);
+    const b = 'b'.repeat(size);
+    const c = randomBytes(size);
+    const d = randomBytes(size);
+    // A column at a time: all four in one batch is more than ASE 15.7's procedure cache takes.
+    await conn.query('insert #lobs (id, a) values (1, ?)', [{ type: sql.Text, value: a }]);
+    await conn.query('update #lobs set b = ?', [{ type: sql.Text, value: b }]);
+    await conn.query('update #lobs set c = ?', [{ type: sql.Image, value: c }]);
+    await conn.query('update #lobs set d = ?', [{ type: sql.Image, value: d }]);
+    const started = performance.now();
+    const { rows } = await conn.query('select id, a, b, c, d from #lobs');
+    // Decoded again for every 2 KiB packet, this took about 8 s; once, well under 1 s.
+    expect(performance.now() - started).toBeLessThan(4000);
+    // Compared by hand: a deep equality of megabytes takes seconds.
+    const [row] = rows as { id: number; a: string; b: string; c: Buffer; d: Buffer }[];
+    expect(rows).toHaveLength(1);
+    expect(row?.id).toBe(1);
+    expect(row?.a === a && row.b === b).toBe(true);
+    expect(c.equals(row?.c ?? Buffer.alloc(0)) && d.equals(row?.d ?? Buffer.alloc(0))).toBe(true);
+  });
 });

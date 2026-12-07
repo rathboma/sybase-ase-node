@@ -6,9 +6,11 @@ import type { ByteWriter } from '../../../../src/protocol/bytes/byte-writer.ts';
 import { TokenCode, tokenLength } from '../../../../src/protocol/tokens/index.ts';
 import {
   createParseContext,
+  type ParseContext,
   type SkippedToken,
   type TokenDecoder,
   TokenStreamParser,
+  withFraming,
 } from '../../../../src/protocol/tokens/token-stream-parser.ts';
 import { listCaptures, loadCapture } from '../../../helpers/captures.ts';
 import { parseAllSplits } from '../../../helpers/chunked.ts';
@@ -255,6 +257,78 @@ describe.each(ORDERS)('TokenStreamParser (%s)', (order) => {
     expect(parseAll(input, order).tokens).toEqual([{ type: 'status', value: 0x01020304 }]);
     const other = order === 'le' ? 'be' : 'le';
     expect(parseAll(input, other).tokens).toEqual([{ type: 'status', value: 0x04030201 }]);
+  });
+});
+
+describe('TokenStreamParser on a no-length token over many packets (#90)', () => {
+  /** A ROW decoder, and its framing, that count their calls and the strings they make. */
+  function counting(framed: boolean) {
+    const counts = { decodes: 0, frames: 0, strings: 0 };
+    const rowDecoder = DECODERS.get(TokenCode.ROW) as TokenDecoder<TestToken>;
+    const decode = (r: ByteReader, ctx: ParseContext): TestToken => {
+      counts.decodes++;
+      return rowDecoder(r, {
+        ...ctx,
+        decodeText: (bytes) => {
+          counts.strings++;
+          return ctx.decodeText(bytes);
+        },
+      });
+    };
+    const frame = (r: ByteReader): void => {
+      counts.frames++;
+      for (let n = r.u8(); n > 0; n--) r.skip(r.u8());
+    };
+    const decoders = new Map(DECODERS);
+    decoders.set(TokenCode.ROW, framed ? withFraming(decode, frame) : decode);
+    return { counts, decoders };
+  }
+
+  const values = ['a', 'b', 'c', 'd'].map((c) => c.repeat(250));
+  const input = Buffer.concat([row('le', ...values), done('le', 0, 0, 1)]);
+  const packets = (size: number) =>
+    Array.from({ length: Math.ceil(input.length / size) }, (_, i) =>
+      input.subarray(i * size, (i + 1) * size),
+    );
+
+  it('walks the framing, not the decoder, until the whole token is there', () => {
+    const { counts, decoders } = counting(true);
+    const { tokens } = parseMessage(packets(10), 'le', decoders);
+    expect(tokens).toEqual([
+      { type: 'row', values },
+      { type: 'done', status: 0, tran: 0, count: 1 },
+    ]);
+    // One try on the first packet, one decode at the end.
+    expect(counts.decodes).toBe(2);
+    expect(counts.strings).toBe(4);
+    // A walk only once the bytes the last try lacked are there: at each value, not each packet.
+    expect(counts.frames).toBeLessThanOrEqual(values.length * 2);
+  });
+
+  it('without framing, tries the decoder again only once the bytes it lacked are there', () => {
+    const { counts, decoders } = counting(false);
+    const { tokens } = parseMessage(packets(10), 'le', decoders);
+    expect(tokens[0]).toEqual({ type: 'row', values });
+    // 100 packets, but a try only at each value's length and data.
+    expect(counts.decodes).toBeLessThanOrEqual(values.length * 2 + 1);
+  });
+
+  it('gives the same tokens at every split, framed or not', () => {
+    for (const framed of [true, false]) {
+      const { decoders } = counting(framed);
+      expect(parseAll(input, 'le', decoders).tokens[0]).toEqual({ type: 'row', values });
+    }
+  });
+
+  it('forgets what it waited for when the message is given up', () => {
+    const { decoders } = counting(true);
+    const p = parser('le', [], decoders);
+    p.push(input.subarray(0, 300));
+    expect(p.next()).toBeUndefined();
+    p.reset();
+    // A short token straight after: not held back by the big one's wait.
+    p.push(done('le', 0, 0, 7));
+    expect(p.next()).toEqual({ type: 'done', status: 0, tran: 0, count: 7 });
   });
 });
 

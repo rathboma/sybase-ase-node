@@ -76,15 +76,38 @@ export function createParseContext(
  * For a token without a length (ROW, PARAMS, ALTROW, KEY), `reader` is the
  * stream itself, read as the current format describes the body. Part of the
  * body may not have arrived: a read then throws `NEED_MORE_DATA`, and the
- * parser rewinds to the token byte and runs the decoder again after the
- * next push. So such a decoder changes nothing outside the token it returns.
+ * parser rewinds to the token byte and runs the decoder again once more
+ * bytes are buffered. So such a decoder changes nothing outside the token
+ * it returns. Give it a `frame` that steps over the same body without
+ * decoding it, and from then on the parser runs that until the whole
+ * token is buffered, then decodes it once: rows of big LOBs are decoded
+ * once, not again for every packet.
  *
  * Either way the parser owns `mark()`, `reset()`, `commit()` and
  * `compact()`; a decoder doesn't call them. Throw an `AseError` with code
  * `EPROTOCOL` for content that makes no sense. Anything else a decoder
  * throws becomes `EPROTOCOL` too.
  */
-export type TokenDecoder<T> = (reader: ByteReader, ctx: ParseContext) => T;
+export interface TokenDecoder<T> {
+  (reader: ByteReader, ctx: ParseContext): T;
+  /**
+   * For a token without a length: reads it as the decoder would, but only
+   * as far as finding where it ends, throwing `NEED_MORE_DATA` as the
+   * decoder would. It must be cheap: no values made, no data copied.
+   */
+  readonly frame?: TokenFramer;
+}
+
+/** Steps over a token's body without decoding it (`TokenDecoder.frame`). */
+export type TokenFramer = (reader: ByteReader, ctx: ParseContext) => void;
+
+/** `decode`, with `frame` to find a no-length token's end without decoding it. */
+export function withFraming<T>(
+  decode: (reader: ByteReader, ctx: ParseContext) => T,
+  frame: TokenFramer,
+): TokenDecoder<T> {
+  return Object.assign(decode, { frame });
+}
 
 /** A token passed over for want of a decoder. */
 export interface SkippedToken {
@@ -129,6 +152,12 @@ export class TokenStreamParser<T extends { readonly type: string }> {
   private readonly onSkip: ((token: SkippedToken) => void) | undefined;
   /** Bytes of the current message in the tokens returned or skipped so far: where the next token starts. */
   private offset = 0;
+  /**
+   * For a no-length token at the position that has been tried and found
+   * incomplete: how many bytes, from its token byte, must be buffered
+   * before it is worth trying again. 0 otherwise.
+   */
+  private waitFor = 0;
   private failure: AseError | undefined;
 
   constructor(options: TokenStreamParserOptions<T>) {
@@ -191,13 +220,9 @@ export class TokenStreamParser<T extends { readonly type: string }> {
             `${tokenName(code)} at byte ${this.offset} has no length and no decoder, so it can't be skipped`,
           );
         }
-        try {
-          token = decode(reader, this.context);
-        } catch (thrown) {
-          if (!isNeedMoreData(thrown)) throw this.decodeFailed(code, thrown);
-          reader.reset();
-          return undefined;
-        }
+        const decoded = this.decodeStreamed(code, decode, available);
+        if (decoded === undefined) return undefined;
+        token = decoded;
       } else {
         // Wait for the whole body: no decoding a big token again for every packet.
         const size = this.bodyLength(length);
@@ -255,7 +280,47 @@ export class TokenStreamParser<T extends { readonly type: string }> {
       reader.compact();
     }
     this.offset = 0;
+    this.waitFor = 0;
     this.failure = undefined;
+  }
+
+  /**
+   * Decodes a token without a length from the stream, the reader just past
+   * its token byte, or rewinds to the token byte and gives `undefined` if
+   * it hasn't all arrived. `available` was buffered from the token byte on.
+   *
+   * The first try decodes as it goes: most rows fit in what has arrived.
+   * After that, a try waits for the bytes the last one lacked, and walks
+   * the token's framing (`decode.frame`) before decoding it again, so the
+   * values of a long row are decoded once, not once per packet (#90).
+   * Each walk starts again from the token byte: cheap for text and image
+   * values, but a BLOB of many small chunks is walked chunk by chunk each
+   * time.
+   */
+  private decodeStreamed(code: number, decode: TokenDecoder<T>, available: number): T | undefined {
+    const reader = this.reader;
+    try {
+      if (this.waitFor > 0) {
+        if (available < this.waitFor) {
+          reader.reset();
+          return undefined;
+        }
+        if (decode.frame !== undefined) {
+          decode.frame(reader, this.context);
+          reader.reset();
+          reader.u8();
+        }
+      }
+      const token = decode(reader, this.context);
+      this.waitFor = 0;
+      return token;
+    } catch (thrown) {
+      if (!isNeedMoreData(thrown)) throw this.decodeFailed(code, thrown);
+      // What has been read, plus what the read that stopped lacked.
+      this.waitFor = available + reader.shortfall();
+      reader.reset();
+      return undefined;
+    }
   }
 
   /** The body's length, read from the prefix if there is one, or `undefined` until the whole body is buffered. */

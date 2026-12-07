@@ -5,7 +5,7 @@ machine, and how to measure it again. The code is in [`bench/`](../bench/).
 
 ```sh
 npm run bench                       # every case; the live ones skip without a server or jConnect
-node bench/run.ts parser            # one case: parser, replay, live, jconnect
+node bench/run.ts parser            # one case: parser, lob, replay, live, jconnect
 node bench/run.ts --runs 10 --warmups 3 --packet-size 4096 --json out.json
 ```
 
@@ -20,6 +20,7 @@ creates the table, in about 6 s, the first time a live case runs).
 | case | what runs | what it isolates |
 |---|---|---|
 | `parser` | `PacketReader` and `TokenStreamParser` alone, over the recorded response pushed in 64 KiB chunks as a socket hands them over; counts the ROW tokens | the protocol layer and the value decoders. **The number to compare between PRs.** |
+| `lob` | the same parser over one synthetic row of an `int` and four 4 MiB LOBs (`text`, `text`, `image`, `image`) in 2048-byte packets (`bench/fixture.ts`) | a row spread over some 8000 packets: it should cost what its bytes do (#90) |
 | `replay object` / `replay array` | the whole driver: `connect()`, then `for await` over `conn.execute()`, the recorded response served through the `socket` hook | the session, events and row objects on top, with no network or server |
 | `live object` / `live array` | the same against the server | end to end |
 | `jconnect` | jConnect 16.0 (`jconn4.jar`) running the live query, `getObject()` on every value (`bench/jconnect/Bench.java`) | the reference |
@@ -111,6 +112,24 @@ What's left in the parser's profile is flat: the token loop's mark/commit
 formatting, then GC. The session adds about 40 % on top (an event and an
 iteration step per row in `for await`, the row object). `Buffer.concat` isn't
 on the receive path: `ByteReader` reads across chunks in place.
+
+### Rows of big LOBs (#90)
+
+ROW tokens have no length, so the parser used to decode a row from its
+first byte again for every packet that brought more of it: every LOB
+already complete was turned into a string or a `Buffer` again, quadratic in
+the row's size. Now a try that runs out of bytes notes how many it lacked,
+and the parser waits for them, then walks the row's framing (lengths only,
+`skipValue`) before it decodes the row once (ARCHITECTURE "Token stream
+parser").
+
+Same machine as above, 2026-12-07, Node 22.23.5:
+
+| case | before | after |
+|---|---:|---:|
+| lob (parser, 4 × 4 MiB in one row) | 35,565 ms | 12 ms |
+| live `select a, b, c, d` (ASE 16.0, 4 × 4 MiB, issue's script) | 38,780 ms | 209 ms |
+| parser (median of 5) | 569 ms | 496-571 ms |
 
 ## Inserts
 
