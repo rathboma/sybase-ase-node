@@ -589,6 +589,16 @@ Surface these EEDs as warnings: the driver keeps them, with the setup batch's me
 
   With cp850 or roman8 clients, Latin-1 bytes are read as that charset (`apÚ`, `apÕ`). So the driver sends these fields in the client charset, a character it can't hold or holds in more than one byte as `?`: right for every single-byte client charset, never junk, and `?` for non-ASCII with a utf8 client.
 
+### 6.4 Login scripts
+
+A login can have a login script, a stored procedure ASE runs once the login has succeeded (`sp_modifylogin <login>, 'login script', '<proc>'`). **LIVE (ASE 16.0 SP03 and 15.7 ESD#1, #118):**
+
+- ASE sends the whole login response first (LOGINACK 5, final DONE), then runs the script.
+- What the script prints or selects never reaches the client. A script that succeeds adds nothing to the stream, and the session works.
+- A script that fails (`raiserror 20001 'x'`) makes ASE send one more message, unasked: a lone EED **1638** (severity 16) "Execution of login script 'dbo.<proc>' failed with last error = 20001. See server errorlog for details.", with **no DONE**. Then ASE closes the connection (isql: "Net-Library operation terminated due to disconnect").
+
+That message arrives whenever the script ends: in the same read as the login response, before the client's next request, or where that request's answer should be (the first and last seen LIVE). So while the session opens the driver reads a message no request asked for, and fails the connect with `ELOGIN`, a `ServerError` for the 1638, the login's messages attached (`loginScriptFailure` in `src/session/login.ts`), when it, or a request's answer, is a DONE-less message with EED 1638. Anything else unasked is still `EPROTOCOL`.
+
 ---
 
 ## 7. Authentication

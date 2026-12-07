@@ -353,7 +353,13 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   the server with no request in flight are `EPROTOCOL`: a whole packet as
   it arrives, bytes left over when a response ends at once, and fewer than
   a packet's when the next request would be sent (it isn't), since read
-  as the start of its answer they would leave it waiting for good.
+  as the start of its answer they would leave it waiting for good. One
+  exception while the session opens: a failed login script's message (a
+  lone EED 1638 with no DONE, then the server closes; 01 §6.4) may come
+  unasked, or in place of a request's answer. Such a message is read to
+  its end, a request sent meanwhile waits for it unsent, and the connect
+  fails with `ELOGIN` for the 1638; any other unasked message there is
+  `EPROTOCOL` at its end.
 - Tracks `ENVCHANGE` (current database), and whether a transaction is
   open from the `DONE_INXACT` of each response's last `DONE` (03 §5.5;
   TranState is diagnostic only).

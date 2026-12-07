@@ -881,6 +881,129 @@ describe('an expired password (EED 4022, 01 §7.4)', () => {
   });
 });
 
+describe.each<Chunking>(['packets', 'bytes'])('a failed login script (01 §6.4), %s', (chunking) => {
+  const order = 'le';
+  const SCRIPT_FAILED =
+    "Execution of login script 'dbo.no_entry' failed with last error = 20001. See server errorlog for details.";
+  const login = serverMessage([
+    envChangeBytes(order, EnvChangeType.DATABASE, 'ase_node_test', 'master'),
+    eedBytes(order, {
+      number: 5701,
+      severity: 10,
+      message: "Changed database context to 'ase_node_test'.",
+    }),
+    loginAckBytes(order, LoginStatus.SUCCEED),
+    doneBytes(order, 0, 42),
+  ]);
+  /** What ASE sends once the script has failed: a lone EED, no DONE; then it closes. */
+  const parting = serverMessage([
+    eedBytes(order, { number: 1638, severity: 16, message: SCRIPT_FAILED }),
+  ]);
+
+  async function expectScriptFailed(server: FakeServer): Promise<void> {
+    const error = (await rejection(openSession(config(server)))) as ServerError;
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 1638, message: SCRIPT_FAILED });
+    expect(error.messages.map((m) => m.number)).toEqual([5701, 1638]);
+    expect(server.stream.destroyed).toBe(true);
+  }
+
+  it('right behind the login response: ELOGIN 1638, the login’s messages attached', async () => {
+    const server = new FakeServer(
+      script(order, undefined, (message) =>
+        message.type === PacketType.LOGIN
+          ? { packets: [...login, ...parting], close: true }
+          : undefined,
+      ),
+      chunking,
+    );
+    await expectScriptFailed(server);
+  });
+
+  it('where the setup batch’s answer should be: ELOGIN 1638', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.type === PacketType.NORMAL ? { packets: parting, close: true } : undefined,
+      ),
+      chunking,
+    );
+    await expectScriptFailed(server);
+  });
+
+  it('a whole message no request asked for, with the login response: still EPROTOCOL', async () => {
+    const server = new FakeServer(
+      script(order, undefined, (message) =>
+        message.type === PacketType.LOGIN
+          ? { packets: [...login, ...serverMessage([doneBytes(order)])] }
+          : undefined,
+      ),
+      chunking,
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('ECLOSED');
+    expect(error.cause).toMatchObject({
+      code: 'EPROTOCOL',
+      message: expect.stringContaining('no request in flight'),
+    });
+  });
+
+  it('an error other than 1638 without a DONE, unasked: still EPROTOCOL', async () => {
+    const other = serverMessage([
+      eedBytes(order, { number: 4002, severity: 14, message: 'Login failed.' }),
+    ]);
+    const server = new FakeServer(
+      script(order, undefined, (message) =>
+        message.type === PacketType.LOGIN
+          ? { packets: [...login, ...other], close: true }
+          : undefined,
+      ),
+      chunking,
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('ECLOSED');
+    expect(error.cause).toMatchObject({ code: 'EPROTOCOL' });
+  });
+
+  it('right behind the last setup answer: ELOGIN 1638, not an open session', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.type === PacketType.NORMAL
+          ? { packets: [...serverMessage([doneBytes(order)]), ...parting], close: true }
+          : undefined,
+      ),
+      chunking,
+    );
+    await expectScriptFailed(server);
+  });
+
+  it('a message without a final DONE and no error is still EPROTOCOL', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.type === PacketType.NORMAL
+          ? {
+              packets: serverMessage([eedBytes(order, { number: 0, severity: 10, message: 'hi' })]),
+            }
+          : undefined,
+      ),
+      chunking,
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('EPROTOCOL');
+    expect(error.message).toContain('not a final DONE');
+  });
+
+  it('once the session is open, an error without a final DONE is EPROTOCOL', async () => {
+    const server = new FakeServer(
+      script(order, login, (_, index) => (index === 2 ? { packets: parting } : undefined)),
+      chunking,
+    );
+    const session = await openSession(config(server));
+    onTestFinished(() => session.destroy());
+    const error = await rejection(session.runSql('select 1'));
+    expect(error.code).toBe('EPROTOCOL');
+  });
+});
+
 describe('setup', () => {
   it('sends the session options as configured, and init as a request of its own', async () => {
     const server = new FakeServer(script('le'));
