@@ -549,7 +549,9 @@ The server then **closes the TCP connection** (LIVE). The message is identical f
 - **LIVE:** an unknown `llanguage` produced EED 4017 (severity 16) and `DONE(ERROR)`, yet `LOGINACK(5)`; the session works.
 - **LIVE:** an unknown `lcharset` produced EED 2409 (severity 11) and 2411, plus `DONE(ERROR)`, with `LOGINACK(5)`.
 
-Surface these EEDs as warnings. If there is no LOGINACK, or its status is 6, the login has failed. Report the EED texts, then close the socket; the server closes its side too.
+- **LIVE:** a password that expires within the `passwd expiration` window produced EED 4023 "Your password will expire in 1.0 days." (severity 10) before `LOGINACK(5)`.
+
+Surface these EEDs as warnings: the driver keeps them, with the setup batch's messages, as `Connection.loginMessages`. If there is no LOGINACK, or its status is 6, the login has failed. Report the EED texts, then close the socket; the server closes its side too.
 
 **State to keep after login:**
 - spid (from the final DONE's count; see the table above).

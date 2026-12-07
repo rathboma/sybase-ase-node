@@ -297,6 +297,29 @@ describe('password encryption (01 §7.2)', () => {
     await session.close();
   });
 
+  it('keeps the messages of both login responses when the password is encrypted', async () => {
+    const order = 'le';
+    const negotiation = serverMessage([
+      eedBytes(order, { number: 4023, severity: 10, message: 'expires soon' }),
+      loginAckBytes(order, LoginStatus.NEGOTIATE),
+      keyOfferBytes(order, MsgId.SEC_ENCRYPT3, RSA.publicKey, NONCE),
+      doneBytes(order),
+    ]);
+    const success = serverMessage([
+      eedBytes(order, { number: 5704, severity: 10, message: 'charset set' }),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order, 0, 42),
+    ]);
+    const server = new FakeServer(
+      script(order, negotiation, (message) =>
+        message.payload[0] === TokenCode.MSG ? { packets: success } : undefined,
+      ),
+    );
+    const session = await openSession(config(server));
+    expect(session.loginMessages.map((m) => m.number)).toEqual([4023, 5704]);
+    session.destroy();
+  });
+
   it('sends the password in the client charset asked for', async () => {
     const server = new FakeServer(
       script('le', offer('le'), (message) =>
@@ -715,6 +738,65 @@ describe('setup', () => {
     expect(sqlOf(server.received[2])).toBe('set rowcount 10');
     expect(session.database).toBe('odd]name');
     session.destroy();
+  });
+
+  it('keeps the messages of the login, the setup batch and init, in order, as loginMessages', async () => {
+    const order = 'le';
+    const login = serverMessage([
+      eedBytes(order, {
+        number: 4023,
+        severity: 10,
+        message: 'Your password will expire in 1.0 days.',
+      }),
+      eedBytes(order, { number: 5703, severity: 10, message: 'Changed language setting.' }),
+      loginAckBytes(order, LoginStatus.SUCCEED),
+      doneBytes(order, 0, 42),
+    ]);
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.payload[0] === TokenCode.LANGUAGE && sqlOf(message) === "print 'from init'"
+          ? {
+              packets: serverMessage([
+                eedBytes(order, { number: 0, severity: 10, message: 'from init' }),
+                doneBytes(order),
+              ]),
+            }
+          : undefined,
+      ),
+    );
+    const session = await openSession(
+      config(server, { database: 'sales', init: "print 'from init'" }),
+    );
+    const heard: number[] = [];
+    session.onMessage = (message) => heard.push(message.number);
+    expect(session.loginMessages.map((m) => m.number)).toEqual([4023, 5703, 5701, 0]);
+    expect(session.loginMessages[0]?.message).toBe('Your password will expire in 1.0 days.');
+    // Once open, the driver's own messages (the logout's) go to onMessage, and aren't added.
+    await session.close();
+    expect(heard).toEqual([]);
+    expect(session.loginMessages).toHaveLength(4);
+  });
+
+  it('a failed setup rejects with the setup’s messages attached', async () => {
+    const order = 'le';
+    const server = new FakeServer(
+      script(order, LOGIN_OK(order), (message) =>
+        message.payload[0] === TokenCode.LANGUAGE && /^use /m.test(sqlOf(message))
+          ? {
+              packets: serverMessage([
+                eedBytes(order, { number: 911, severity: 11, message: 'no such database' }),
+                doneBytes(order, DoneStatus.ERROR),
+              ]),
+            }
+          : undefined,
+      ),
+    );
+    const error = (await rejection(
+      openSession(config(server, { database: 'nope' })),
+    )) as ServerError;
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error.number).toBe(911);
+    expect(error.messages.map((m) => m.number)).toEqual([911]);
   });
 
   it('sends requests in packets of the negotiated size once logged in', async () => {

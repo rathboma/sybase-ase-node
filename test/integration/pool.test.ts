@@ -23,6 +23,20 @@ async function sessions(observer: Connection, appName: string): Promise<number> 
   return rows[0]?.[0] ?? -1;
 }
 
+/** Polls until a session of `appName` is running `cmd` (`sysprocesses.cmd`), for at most 10 s. */
+async function waitForCommand(observer: Connection, appName: string, cmd: string): Promise<void> {
+  for (const started = Date.now(); Date.now() - started < 10_000; ) {
+    const { rows } = await observer.query<[string]>(
+      'select cmd from master..sysprocesses where program_name = ?',
+      [appName],
+      { rowMode: 'array' },
+    );
+    if (rows.some(([running]) => running?.trim() === cmd)) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`no session of ${appName} ran ${cmd} within 10 s`);
+}
+
 function pool(options: Partial<PoolOptions> = {}): { pool: Pool; appName: string } {
   // A name of its own, so the server's count is this pool's.
   const appName = `m82_${randomBytes(4).toString('hex')}`;
@@ -135,8 +149,10 @@ describeIntegration('createPool()', () => {
 
   it('end() waits for the work in flight, then closes every connection', async () => {
     const { pool: p, appName } = pool({ max: 3 });
-    const running = p.query<{ v: number }>("waitfor delay '00:00:00.300' select 7 as v");
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const running = p.query<{ v: number }>("waitfor delay '00:00:01' select 7 as v");
+    // Until the query runs: end() refuses a caller still waiting for its
+    // connection to open, and a fixed pause raced that on a slow server.
+    await waitForCommand(observer, appName, 'WAITFOR');
     expect(await sessions(observer, appName)).toBe(1);
     await p.end();
     expect((await running).rows).toEqual([{ v: 7 }]);

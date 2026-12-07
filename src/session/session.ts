@@ -497,6 +497,10 @@ export class Session {
   private readonly closed = Promise.withResolvers<void>();
   /** Why the session closed, once it has: `undefined` after `close()` or a `destroy()` without reason. */
   private closeReason: AseError | undefined;
+  /** The messages of the login, the setup batch and `init`, in the order they came. */
+  private readonly startup: ServerMessage[] = [];
+  /** The session is still logging in or setting up: messages go to {@link startup}, not {@link onMessage}. */
+  private starting = true;
 
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
@@ -612,6 +616,23 @@ export class Session {
   }
 
   /**
+   * The messages the server sent while the session opened, in order: the
+   * login's (both responses when the password was encrypted), the setup
+   * batch's and `init`'s. Informational ones included (5701, 5703, 5704),
+   * and the warnings no request would show: 4023 (the password expires
+   * soon), 4017 (the language asked for is unknown, the default is used).
+   */
+  get loginMessages(): readonly ServerMessage[] {
+    return this.startup;
+  }
+
+  /** A message of the driver's own request: kept while opening, then passed to {@link onMessage}. */
+  private hear(message: ServerMessage): void {
+    if (this.starting) this.startup.push(message);
+    else this.onMessage?.(message);
+  }
+
+  /**
    * Sends the login message and reads the answer (01 §6). When the server
    * negotiates, answers its key offer with the encrypted password and reads
    * the answer to that (01 §7.2). On success adopts the server's packet
@@ -622,6 +643,7 @@ export class Session {
   async login(message: Buffer, encrypted: boolean): Promise<LoginResult> {
     let outcome = interpretLoginResponse(await this.exchange(PacketType.LOGIN, message));
     if (outcome.kind === 'negotiate') {
+      this.startup.push(...outcome.messages);
       const { msgId } = outcome;
       if (!encrypted) {
         throw new AseError(
@@ -638,6 +660,7 @@ export class Session {
       }
     }
     if (outcome.kind === 'failure') throw outcome.error;
+    this.startup.push(...outcome.messages);
     const { ack, capabilities, spid } = outcome;
     this.info = { name: ack.programName, version: ack.programVersion, tdsVersion: ack.tdsVersion };
     this.sessionSpid = spid;
@@ -683,6 +706,7 @@ export class Session {
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
     await this.runSql(statements.join('\n'));
     if (init !== undefined) await this.runSql(init);
+    this.starting = false;
     if (this.currentState === 'loggingIn') this.setState('ready');
   }
 
@@ -690,7 +714,8 @@ export class Session {
    * Runs `sql` as one LANGUAGE request, after any request before it.
    * Resolves with the whole response, or rejects with the error it stands
    * for (a `ServerError` for an error-severity message) once all of it has
-   * been read, so the session stays usable.
+   * been read, so the session stays usable. Its messages go to
+   * {@link onMessage}, or to {@link loginMessages} while the session opens.
    *
    * After SQL that mentions `char_convert`, or a response that changed the
    * charset, it asks the server which charset the session is in: ASE's
@@ -707,7 +732,7 @@ export class Session {
         const tokens = await this.exchange(PacketType.NORMAL, payload);
         return () => {
           const messages = serverMessages(tokens);
-          for (const message of messages) this.onMessage?.(message);
+          for (const message of messages) this.hear(message);
           const error = responseError(tokens);
           if (error !== undefined) throw error;
           return { tokens, messages };
@@ -1441,7 +1466,7 @@ export class Session {
       const tokens = await Promise.race([answer, after(LOGOUT_TIMEOUT_MS)]);
       if (tokens !== 'late') {
         clearTimeout(timer);
-        for (const message of serverMessages(tokens)) this.onMessage?.(message);
+        for (const message of serverMessages(tokens)) this.hear(message);
         this.transport.end();
         await Promise.race([this.closed.promise, after(LOGOUT_GRACE_MS)]);
       }

@@ -22,6 +22,7 @@ import type { TypeOptions } from '../../src/types/type-options.ts';
 import {
   jConnectNames,
   open,
+  openWith,
   rejection,
   replay,
   type ScriptedLogin,
@@ -225,6 +226,21 @@ describe('query()', () => {
     await conn.query('commit');
     expect(conn.inTransaction).toBe(false);
     await conn.close();
+  });
+
+  it("keeps what the server said while connecting in loginMessages, not as 'message' events", async () => {
+    const conn = await openWith(
+      scripted(() => [
+        eedBytes('le', { number: 0, severity: 10, message: 'init said this', sqlState: '' }),
+        doneBytes('le'),
+      ]),
+      { session: { init: "print 'init said this'" } },
+    );
+    const heard: ServerMessage[] = [];
+    conn.on('message', (message) => heard.push(message));
+    expect(conn.loginMessages.map((m) => m.message)).toEqual(['init said this']);
+    await conn.close();
+    expect(heard.map((m) => m.message)).toEqual(['bye']);
   });
 
   it("emits 'message' for the messages of requests it makes itself (the logout), not a query's", async () => {
