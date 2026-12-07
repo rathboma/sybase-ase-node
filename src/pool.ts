@@ -6,7 +6,7 @@
 // runs one request at a time (ARCHITECTURE "Rule 2").
 
 import { EventEmitter } from 'node:events';
-import { checkOneOf, checkOptionsObject } from './check.ts';
+import { checkObject, checkOneOf, checkOptionsObject } from './check.ts';
 import {
   type ConnectOptions,
   checkInteger,
@@ -20,7 +20,7 @@ import {
   type ConnectionState,
   checkBatchArgs,
   checkFunction,
-  checkProcedureName,
+  checkProcedureArgs,
   checkSql,
   executeInto,
   isolationOf,
@@ -155,7 +155,7 @@ export function createPool(options: PoolOptions): Pool {
 }
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {
-  checkOptionsObject(options, false);
+  checkObject('options', options);
   if ((options as ConnectOptions).signal !== undefined) {
     throw new TypeError('signal is not a pool option: pass one to acquire() or to a request');
   }
@@ -418,7 +418,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
     try {
-      this.checkRequest(sql, options);
+      this.checkRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -448,7 +448,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
     try {
-      checkProcedureName(procedure);
+      checkProcedureArgs(procedure, options);
       resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return Promise.reject(error);
@@ -501,7 +501,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
     let resolved: ResultOptions;
     try {
-      checkSql(sql);
+      checkSql(sql, params);
       resolved = resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
@@ -914,8 +914,8 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   }
 
   /** Throws what a request with these arguments would fail with before it is sent, so no connection is taken for it. */
-  private checkRequest(sql: unknown, options: RequestOptions | undefined): void {
-    checkSql(sql);
+  private checkRequest(sql: unknown, params: unknown, options: RequestOptions | undefined): void {
+    checkSql(sql, params);
     resultOptionsOf(options, this.config.session.types);
   }
 

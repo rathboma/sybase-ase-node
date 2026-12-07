@@ -183,6 +183,11 @@ describe('resolveConfig', () => {
     expect(resolveConfig({ ...BASE, session: null as never }).chained).toBe(false);
   });
 
+  it('refuses options that are no object, as createPool does', () => {
+    expect(() => resolveConfig(undefined as never)).toThrow(/^options must be an object$/);
+    expect(() => resolveConfig(null as never)).toThrow(/^options must be an object$/);
+  });
+
   it('treats an empty database or a blank init as none', () => {
     const config = resolveConfig({ ...BASE, database: '', session: { init: ' \n' } });
     expect(config.database).toBeUndefined();

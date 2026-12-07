@@ -4,7 +4,7 @@
 // (`ConnectOptions.types`) and per request (`RequestOptions.types`), the
 // request's choices overriding the connection's one by one.
 
-import { checkOneOf, checkOptionsObject } from '../check.ts';
+import { checkObject, checkOneOf } from '../check.ts';
 
 /**
  * `bigint` and `unsigned bigint`: `bigint` (exact), `string` (exact, and
@@ -102,7 +102,7 @@ export function resolveTypeMapping(
   base: TypeMapping = DEFAULT_TYPE_MAPPING,
 ): TypeMapping {
   if (options === undefined) return base;
-  checkOptionsObject(options, false, 'types');
+  checkObject('types', options);
   for (const key of Object.keys(options)) {
     if (!Object.hasOwn(CHOICES, key)) {
       throw new TypeError(
@@ -132,5 +132,5 @@ function check<K extends keyof TypeMapping>(
   base: TypeMapping[K],
 ): TypeMapping[K] {
   if (value === undefined) return base;
-  return checkOneOf(`types.${key}`, value, CHOICES[key] as readonly TypeMapping[K][]);
+  return checkOneOf(`types.${key}`, value, CHOICES[key]);
 }

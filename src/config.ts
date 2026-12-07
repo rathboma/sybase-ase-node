@@ -5,7 +5,7 @@
 import { hostname } from 'node:os';
 import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
-import { checkOneOf, checkOptionsObject } from './check.ts';
+import { checkObject, checkOneOf } from './check.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { ErrorMode, RowMode } from './result.ts';
@@ -261,6 +261,7 @@ const ROW_MODES: readonly RowMode[] = ['object', 'array'];
  * the user name and other strings when it is built.
  */
 export function resolveConfig(options: ConnectOptions): SessionConfig {
+  checkObject('options', options);
   const { host, user } = options;
   const session = options.session ?? {};
   if (typeof host !== 'string' || host === '')
@@ -287,7 +288,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkOptionalString('appName', options.appName);
   checkOptionalString('clientHostName', options.clientHostName);
   checkOptionalString('language', options.language);
-  checkOptionsObject(session, false, 'session');
+  checkObject('session', session);
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
   checkOptionalBoolean('session.chained', session.chained);
   checkOptionalBoolean('session.ansiNull', session.ansiNull);

@@ -9,10 +9,14 @@ export function checkOneOf<T>(name: string, value: T, choices: readonly T[]): T 
   return value;
 }
 
-/** Throws a `TypeError` unless `value` is an object, or `undefined` when `optional`. */
-export function checkOptionsObject(value: unknown, optional = true, name = 'options'): void {
-  if (optional && value === undefined) return;
+/** Throws a `TypeError` unless `value` is an object (not `null`). */
+export function checkObject(name: string, value: unknown): void {
   if (typeof value !== 'object' || value === null) {
     throw new TypeError(`${name} must be an object`);
   }
+}
+
+/** Throws a `TypeError` unless a method's `options` are an object, or left out. */
+export function checkOptionsObject(options: unknown): void {
+  if (options !== undefined) checkObject('options', options);
 }

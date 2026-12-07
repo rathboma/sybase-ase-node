@@ -414,19 +414,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     params: Params | undefined,
     options: RequestOptions | undefined,
   ): [string, SqlRequest] {
-    let text: string;
-    let values: Params | undefined = params;
-    if (typeof sql === 'string') {
-      text = sql;
-    } else if (isStatement(sql)) {
-      if (params !== undefined) {
-        throw new TypeError('a Statement carries its own parameters: leave params out');
-      }
-      text = sql.sql;
-      values = sql.params;
-    } else {
-      throw new TypeError(SQL_TYPE_ERROR);
-    }
+    checkSql(sql, params);
+    const [text, values] = typeof sql === 'string' ? [sql, params] : [sql.sql, sql.params];
     const resultOptions = this.access.resultOptions(options);
     const bound = values === undefined ? undefined : bindParameters(text, values);
     return [
@@ -507,11 +496,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let session: Session;
     try {
       session = this.access.forRequest();
-      checkProcedureName(procedure);
+      checkProcedureArgs(procedure, options);
       const recompile = options?.recompile;
-      if (recompile !== undefined && typeof recompile !== 'boolean') {
-        throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
-      }
       request = {
         procedure,
         params: bindProcedureParams(params),
@@ -1121,17 +1107,31 @@ function ownedByTransaction(what: string, instead: string): AseError {
   );
 }
 
-const SQL_TYPE_ERROR = 'sql must be a string, or a Statement from the sql tag';
-
-/** Throws a `TypeError` unless `sql` is a string or a `Statement` from the `sql` tag. */
-export function checkSql(sql: unknown): void {
-  if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+/**
+ * Throws a `TypeError` unless `sql` is a string, or a `Statement` from the
+ * `sql` tag without `params` (it carries its own).
+ */
+export function checkSql(sql: unknown, params: unknown): asserts sql is string | Statement {
+  if (typeof sql === 'string') return;
+  if (!isStatement(sql)) {
+    throw new TypeError('sql must be a string, or a Statement from the sql tag');
+  }
+  if (params !== undefined) {
+    throw new TypeError('a Statement carries its own parameters: leave params out');
+  }
 }
 
-/** Throws a `TypeError` unless `procedure` is a non-empty string. */
-export function checkProcedureName(procedure: unknown): void {
+/** Throws a `TypeError` unless `procedure` is a non-empty string and `options.recompile` a boolean, if given. */
+export function checkProcedureArgs(
+  procedure: unknown,
+  options: ProcedureOptions | undefined,
+): void {
   if (typeof procedure !== 'string' || procedure === '') {
     throw new TypeError('procedure must be the name of a procedure, a non-empty string');
+  }
+  const recompile = options?.recompile;
+  if (recompile !== undefined && typeof recompile !== 'boolean') {
+    throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
   }
 }
 
