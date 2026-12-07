@@ -86,6 +86,24 @@ export function readBlob(
 }
 
 /**
+ * Steps over one BLOB value without decoding it: the framing of
+ * {@link readBlob}.
+ */
+export function skipBlob(reader: ByteReader, blobType: number): void {
+  reader.u8(); // serialization
+  reader.skip(reader.u16());
+  if (isLocator(blobType)) {
+    reader.skip(LOCATOR_LOB_LENGTH);
+    reader.skip(reader.u16());
+  }
+  for (;;) {
+    const header = reader.u32();
+    reader.skip((header & ~BLOB_MORE) >>> 0);
+    if ((header & BLOB_MORE) === 0) return;
+  }
+}
+
+/**
  * Writes one BLOB value of a PARAMS token (02 §3.13): serialization 0 (the
  * data as it is: text in the session charset, bytes, or UTF-16 in the
  * session byte order, by the format's blob type), no sub-class id, then the

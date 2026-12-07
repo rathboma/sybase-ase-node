@@ -482,6 +482,23 @@ describe('login', () => {
     expect(error.messages.map((m) => m.number)).toEqual([1640, 4002]);
   });
 
+  it('refused with a reason before 4002, whatever its severity: its text in the message, number 4002', async () => {
+    const order = 'le';
+    const packetSize =
+      'The packet size (16384) specified at login time is illegal. Legal values are between 512 and 4096.';
+    const refused = serverMessage([
+      eedBytes(order, { number: 4024, severity: 10, message: packetSize }),
+      loginAckBytes(order, LoginStatus.FAIL),
+      eedBytes(order, { number: 4002, severity: 14, message: 'Login failed.' }),
+      doneBytes(order, DoneStatus.ERROR),
+    ]);
+    const server = new FakeServer(script(order, refused));
+    const error = (await rejection(openSession(config(server)))) as ServerError;
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 4002, severity: 14 });
+    expect(error.message).toBe(`Login failed: ${packetSize}`);
+    expect(error.messages.map((m) => m.number)).toEqual([4024, 4002]);
+  });
+
   it('succeeds despite an error-severity EED and DONE(ERROR) next to LOGINACK(SUCCEED)', async () => {
     const order = 'le';
     // An unknown language does this (01 §6.2, LIVE).

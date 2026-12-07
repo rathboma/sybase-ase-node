@@ -725,7 +725,8 @@ Then `node tools/capture-dump.mjs session.jsonl` (in a clone of this
 repository) outlines it, message by message. The recording includes the
 login, so keep it private. APM tools can subscribe to the
 `sybase-ase-node:query` diagnostics_channel tracing channel, which traces
-every `conn.query()`.
+every `query()`, `callProcedure()`, `executeMany()` and prepared
+statement execution. Streamed `execute()` calls aren't traced.
 
 ## Examples
 

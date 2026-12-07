@@ -3,10 +3,10 @@
 // can only be read value by value. It may repeat after one format.
 
 import { AseError } from '../../errors.ts';
-import { readValue, type Value } from '../../types/values.ts';
-import type { ByteReader } from '../bytes/byte-reader.ts';
+import { readValue, skipValue, type Value } from '../../types/values.ts';
 import { TokenCode } from './index.ts';
-import type { ParseContext } from './token-stream-parser.ts';
+import type { ParamFormat } from './paramfmt.ts';
+import { type ParseContext, type TokenDecoder, withFraming } from './token-stream-parser.ts';
 
 export interface ParamsToken {
   readonly type: 'PARAMS';
@@ -14,13 +14,23 @@ export interface ParamsToken {
   readonly values: readonly Value[];
 }
 
-export function decodeParams(reader: ByteReader, ctx: ParseContext): ParamsToken {
+function formatsOf(ctx: ParseContext): readonly ParamFormat[] {
   const formats = ctx.paramFormat;
   if (formats === undefined) {
     throw new AseError('EPROTOCOL', 'no PARAMFMT or PARAMFMT2 came before it to describe it');
   }
-  return { type: 'PARAMS', values: formats.map((format) => readValue(reader, format, ctx)) };
+  return formats;
 }
+
+export const decodeParams: TokenDecoder<ParamsToken> = withFraming(
+  (reader, ctx): ParamsToken => ({
+    type: 'PARAMS',
+    values: formatsOf(ctx).map((format) => readValue(reader, format, ctx)),
+  }),
+  (reader, ctx) => {
+    for (const format of formatsOf(ctx)) skipValue(reader, format, ctx);
+  },
+);
 
 /**
  * The PARAMS token for values already encoded in their format's layout

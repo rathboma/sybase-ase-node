@@ -37,7 +37,7 @@ import {
   readUInt8,
   readUIntN,
 } from './integer.ts';
-import { readBlob, writeBlob } from './lob.ts';
+import { readBlob, skipBlob, writeBlob } from './lob.ts';
 import { readMoney, readMoneyN, readShortMoney } from './money.ts';
 import { readNumeric } from './numeric.ts';
 
@@ -175,12 +175,35 @@ export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseCon
   return read(reader, format, ctx);
 }
 
-/** Frames and decodes one value of a datatype, after any column-status byte. */
+/**
+ * Steps over one value of a ROW, ALTROW or PARAMS token without decoding
+ * it: the same framing as {@link readValue}, with the data skipped. The
+ * parser uses it to find out whether a whole token has arrived before it
+ * decodes the token again (ARCHITECTURE "Token stream parser").
+ */
+export function skipValue(reader: ByteReader, format: ValueFormat, ctx: ParseContext): void {
+  if ((format.status & COLUMN_STATUS) !== 0 && (reader.u8() & STATUS_NULL) !== 0) return;
+  const skip = SKIPPERS[format.dataType];
+  if (skip === undefined) throw noFraming(format);
+  skip(reader, format, ctx);
+}
+
+/** Frames and decodes (or skips) one value of a datatype, after any column-status byte. */
 type ValueReader = (reader: ByteReader, format: ValueFormat, ctx: ParseContext) => Value;
 
-/** The reader for a datatype's layout and decoder, or `undefined` when its framing is unknown. */
-function valueReader(dataType: number): ValueReader | undefined {
-  const decode = DECODERS.get(dataType) ?? raw;
+/** Stands in for a value decoder when skipping: steps over the data. */
+const skipData = (reader: ByteReader, length: number): null => {
+  reader.skip(length);
+  return null;
+};
+
+/**
+ * The reader for a datatype's layout and decoder (or, with `skipping`,
+ * the one that steps over its values), or `undefined` when its framing is
+ * unknown.
+ */
+function valueReader(dataType: number, skipping: boolean): ValueReader | undefined {
+  const decode: ValueDecoder = skipping ? skipData : (DECODERS.get(dataType) ?? raw);
   switch (layoutOf(dataType)) {
     case 'fixed': {
       const fixed = FIXED_LENGTHS.get(dataType);
@@ -207,7 +230,12 @@ function valueReader(dataType: number): ValueReader | undefined {
         return decode(reader, reader.u32(), format, ctx);
       };
     case 'blob':
-      return (reader, format, ctx) => readBlob(reader, format.blobType ?? 0, ctx);
+      return skipping
+        ? (reader, format) => {
+            skipBlob(reader, format.blobType ?? 0);
+            return null;
+          }
+        : (reader, format, ctx) => readBlob(reader, format.blobType ?? 0, ctx);
     case undefined:
       return undefined;
   }
@@ -219,7 +247,12 @@ function valueReader(dataType: number): ValueReader | undefined {
  * repeated for each (docs/benchmarks.md).
  */
 const READERS: readonly (ValueReader | undefined)[] = Array.from({ length: 256 }, (_, code) =>
-  valueReader(code),
+  valueReader(code, false),
+);
+
+/** What steps over a value of every datatype by code, as `READERS` reads it. */
+const SKIPPERS: readonly (ValueReader | undefined)[] = Array.from({ length: 256 }, (_, code) =>
+  valueReader(code, true),
 );
 
 function noFraming(format: ValueFormat): AseError {

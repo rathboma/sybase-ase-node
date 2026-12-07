@@ -150,9 +150,19 @@ messages). Rules:
 - For length-prefixed tokens the parser waits until the whole body is
   buffered, so a huge token is decoded once, not re-parsed for every
   incoming packet. No-length tokens (`ROW`, `PARAMS`...) are read straight
-  from the stream and re-attempted from the token byte when more data
-  arrives. Rows are small relative to packets except for LOBs, which is
-  acceptable in v1, and the cost is bounded by row size.
+  from the stream: most rows fit in what has arrived, so the first try
+  decodes as it goes. A try that runs out of bytes rewinds to the token
+  byte and notes how many more bytes the read that stopped needed
+  (`ByteReader.shortfall()`); the parser tries again only once those have
+  arrived, and then first runs the decoder's `frame` (a walk over the
+  value lengths, `skipValue`, that decodes and copies nothing). Only when
+  the walk finds the whole token buffered is it decoded, once. Without
+  this, a row of several big LOBs was decoded again for every packet,
+  quadratic in its size (#90). Retries are now at value boundaries, not
+  packets, and each costs a walk, not a decode. A walk starts again from
+  the token byte, so a BLOB value of many small chunks (Java objects,
+  locators) still costs a walk per chunk; streaming LOBs (#48) would want
+  the walk to resume where it stopped.
 - Parse context (`ctx`) carries the byte order, the charset decoder, the
   current param format (set by `PARAMFMT`/`PARAMFMT2`, needed for `PARAMS`),
   the current row format (set by `ROWFMT`/`ROWFMT2`, needed for `ROW` and
@@ -565,7 +575,10 @@ jConnect's. For APM tools, `conn.query()` runs through the
 (`tracing:sybase-ase-node:query:start`, `:end`, `:asyncStart`, `:asyncEnd`,
 `:error`) while it has subscribers, with a `QueryTraceContext` of `{ sql,
 connection, host, port, user, database, spid }` plus the `result` or
-`error`.
+`error`. `callProcedure()`, `executeMany()` and prepared statements are
+traced the same way. `execute()` and `ping()` aren't (#94): a stream
+has no single result to report, and a ping is no query, so APM tools don't
+see streamed queries.
 
 ## Repository layout
 

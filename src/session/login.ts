@@ -102,14 +102,27 @@ export function interpretLoginResponse(tokens: readonly Token[]): LoginOutcome {
 }
 
 /**
- * The error a refused login stands for: the first error-severity message,
- * which says why (4002 "Login failed.", or a more specific one before it:
- * 1640 password encryption required, 4024 bad packet size).
+ * The error a refused login stands for: the first error-severity message
+ * (4002 "Login failed.", or a more specific error before it, such as 1640
+ * password encryption required). When that is 4002 and a message came
+ * before it, whatever its severity, that one says why, and its text is
+ * added: 4024, a packet size the server refuses, is severity 10 (LIVE,
+ * 16.0 and 15.7). The number stays 4002.
  */
 function refusal(messages: readonly ServerMessage[]): ServerError | undefined {
-  const error = messages.find(isErrorMessage);
-  return error === undefined ? undefined : new ServerError(error, { code: 'ELOGIN', messages });
+  const index = messages.findIndex(isErrorMessage);
+  const error = messages[index];
+  if (error === undefined) return undefined;
+  const reason = error.number === LOGIN_FAILED ? messages[index - 1] : undefined;
+  const headline =
+    reason === undefined
+      ? error
+      : { ...error, message: `${error.message.replace(/\.$/, '')}: ${reason.message}` };
+  return new ServerError(headline, { code: 'ELOGIN', messages });
 }
+
+/** EED: the login was refused, whatever the reason. */
+const LOGIN_FAILED = 4002;
 
 /** EED 1638: "Execution of login script '...' failed with last error = N." (01 §6.4). */
 export const LOGIN_SCRIPT_FAILED = 1638;

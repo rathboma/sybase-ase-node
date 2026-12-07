@@ -55,6 +55,8 @@ export class ByteReader {
   private markIndex = -1;
   private markOffset = 0;
   private markRemaining = 0;
+  /** How many bytes the last read that threw `NEED_MORE_DATA` lacked. */
+  private lacked = 0;
   /** Where the last fixed-size read's bytes are: a chunk, or `scratch` if they straddled two. */
   private src: Buffer = EMPTY;
   private readonly scratch: Buffer = Buffer.alloc(8);
@@ -75,6 +77,15 @@ export class ByteReader {
   /** Bytes that can be read without `NEED_MORE_DATA`. */
   available(): number {
     return this.remaining;
+  }
+
+  /**
+   * How many more bytes the last read that threw `NEED_MORE_DATA` needed:
+   * at least 1. A parser that rewinds can wait for that many before it
+   * tries again.
+   */
+  shortfall(): number {
+    return this.lacked;
   }
 
   /** Remembers the position for `reset()`. Chunks from the mark on survive `compact()`. */
@@ -124,7 +135,7 @@ export class ByteReader {
   }
 
   u8(): number {
-    if (this.remaining === 0) throw NEED_MORE_DATA;
+    if (this.remaining === 0) this.short(1);
     this.remaining--;
     if (this.offset === this.chunk.length) this.nextChunk();
     return this.chunk[this.offset++] as number;
@@ -240,7 +251,12 @@ export class ByteReader {
 
   private need(n: number): void {
     if (!(Number.isInteger(n) && n >= 0)) throw new RangeError(`invalid byte count: ${n}`);
-    if (n > this.remaining) throw NEED_MORE_DATA;
+    if (n > this.remaining) this.short(n);
+  }
+
+  private short(n: number): never {
+    this.lacked = n - this.remaining;
+    throw NEED_MORE_DATA;
   }
 
   private nextChunk(): void {
@@ -250,7 +266,7 @@ export class ByteReader {
 
   /** Consumes `n` (1-8) bytes and returns their offset in `this.src`. */
   private take(n: number): number {
-    if (n > this.remaining) throw NEED_MORE_DATA;
+    if (n > this.remaining) this.short(n);
     this.remaining -= n;
     if (this.offset === this.chunk.length) this.nextChunk();
     const at = this.offset;

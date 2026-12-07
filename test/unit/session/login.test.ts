@@ -59,6 +59,8 @@ describe('interpretLoginResponse', () => {
   });
 
   it('a refusal stands for its first error, with every message attached', () => {
+    // Hypothetical: ASE sends 4024 as severity 10 (LIVE), which the
+    // session test of a refused packet size covers. 1640 is like this.
     const outcome = interpretLoginResponse(
       tokens(
         eedBytes('le', { number: 4024, severity: 16, message: 'The packet size (8192)…' }),
