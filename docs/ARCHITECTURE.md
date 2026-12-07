@@ -24,7 +24,9 @@ Goals:
 Target runtime: Node `>=22.12` (Electron 44 / Node 24 for Beekeeper). See
 `docs/research/ecosystem.md` §5 for the toolchain.
 
-Non-goals (for 1.0): Kerberos/LDAP/PAM auth, ASE Cluster Edition
+Non-goals (for 1.0): Kerberos/GSSAPI and SSO auth (LDAP and PAM work:
+they are server-side, the client sends an ordinary password, 01 §7.5),
+ASE Cluster Edition
 failover/HA login redirection, bulk copy (planned post-1.0), server-side
 cursors (only if streaming proves insufficient), TDS 7.x / MS SQL Server
 (use `tedious`), SAP IQ / Replication Server specifics (may work, untested).
@@ -213,13 +215,14 @@ because it needs an extra round trip. Full byte layout:
 ## Data types
 
 `src/types/` has one module per family (integers, floats, money, datetime,
-numeric, character, binary, lob, bit, ...). Each exports:
-
-- `readTypeInfo(reader, ctx)`: the per-column format info in ROWFMT/PARAMFMT
-  (length, precision/scale, locale...);
-- `readValue(reader, typeInfo, ctx)`: value decoding for ROW/PARAMS;
-- `writeTypeInfo` / `writeValue`: for parameters;
-- the JS type mapping and its options.
+numeric, character, binary, lob, bit, ...), each decoding its values and
+mapping them to JS. `readTypeInfo()`/`writeTypeInfo()`
+(`datatypes.ts`) read and write the per-column format info in
+ROWFMT/PARAMFMT (length, precision/scale, locale...), `readValue()`
+(`values.ts`) decodes a value for ROW/PARAMS by its family, and
+`writeValue()` frames encoded bytes by the type's layout. Turning JS
+values into those bytes is all in `param-encoder.ts` (and
+`param-batch.ts` for `executeMany`).
 
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
 (`src/types/type-options.ts`) changes it on the connection and per request,

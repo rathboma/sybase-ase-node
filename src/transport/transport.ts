@@ -68,7 +68,12 @@ export class Transport {
     return this.done;
   }
 
-  /** Reading is paused: see {@link pause}. */
+  /**
+   * Reading is paused: see {@link pause}. For the tests: the session
+   * keeps its own account.
+   *
+   * @internal
+   */
   get paused(): boolean {
     return this.isPaused;
   }

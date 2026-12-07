@@ -929,8 +929,10 @@ export class PooledConnection extends Connection {
   /** What the session said as it was given back: the next holder's isn't this one's to see. */
   private left: { readonly inTransaction: boolean; readonly database: string } | undefined;
 
-  /** Pools make these. */
-  /** `giveBack` calls `freeze` once the holder's requests are over: from then on the handle shows the session as it was. */
+  /**
+   * Pools make these. `giveBack` calls `freeze` once the holder's
+   * requests are over: from then on the handle shows the session as it was.
+   */
   constructor(session: Session, giveBack: (freeze: () => void) => Promise<void>) {
     super(session, false);
     this.giveBack = giveBack;

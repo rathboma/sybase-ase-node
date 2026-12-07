@@ -9,7 +9,12 @@ import type { Charset } from './index.ts';
 
 const NONE = 0xfffd;
 
-/** The ASE charsets with a table. */
+/**
+ * The ASE charsets with a table: for the tests, which check it against
+ * the recorded fixtures.
+ *
+ * @internal
+ */
 export const TABLE_CHARSETS: ReadonlySet<string> = new Set(HIGH_HALVES.keys());
 
 /** The charset with ASE's table for `name`, or `undefined` when there is none. */
