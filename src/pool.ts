@@ -734,10 +734,11 @@ export class Pool implements AsyncDisposable {
   /** A member's session closed: forget it, and open another if one is needed. */
   private closed(member: Member, error: AseError | undefined): void {
     this.forget(member);
-    member.holder?.emit('close', error);
     this.fillToMin();
     this.dispense();
     this.checkEmpty();
+    // Last: a listener that throws mustn't stop the bookkeeping above.
+    member.holder?.emit('close', error);
   }
 
   /**

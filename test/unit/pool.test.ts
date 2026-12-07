@@ -411,6 +411,21 @@ describe('acquire() and release()', () => {
     await pool.end();
   });
 
+  it('hears of a close only after replacing the connection, so a listener that throws can’t stop that', async () => {
+    const { pool, made } = fakePool({ max: 1 });
+    const conn = await pool.acquire();
+    const waiting = pool.acquire();
+    // A throw here would escape to the socket's close handler: what matters
+    // is that the pool has done its part before the listener runs.
+    const seen = new Promise((resolve) => conn.once('close', () => resolve(pool.stats)));
+    made[0]?.server.send([], true);
+    expect(await seen).toMatchObject({ total: 1, pending: 1 });
+    const next = await waiting;
+    expect(await whichServer(next, made)).toBe(1);
+    await next.release();
+    await pool.end();
+  });
+
   it('a pooled connection closed by its holder is forgotten', async () => {
     const { pool } = fakePool();
     const conn = await pool.acquire();

@@ -559,7 +559,9 @@ jConnect's. For APM tools, `conn.query()` runs through the
 (`tracing:sybase-ase-node:query:start`, `:end`, `:asyncStart`, `:asyncEnd`,
 `:error`) while it has subscribers, with a `QueryTraceContext` of `{ sql,
 connection, host, port, user, database, spid }` plus the `result` or
-`error`.
+`error`. `callProcedure()`, `executeMany()` and prepared statements are
+traced the same way. `execute()` and `ping()` aren't: a stream has no
+single result to report (#94), so APM tools don't see streamed queries.
 
 ## Repository layout
 

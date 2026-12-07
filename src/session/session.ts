@@ -1165,14 +1165,16 @@ export class Session {
       (error: unknown) => {
         // Cut short (a cancel, a timeout, the connection lost): the rows
         // counted so far ran, which the caller needs to know to go on.
+        // A new error: `error` may be shared (the session's close reason,
+        // the caller's own from destroy()), and isn't ours to change.
         if (
           error instanceof AseError &&
           !(error instanceof ServerError) &&
           error.partial === undefined
         ) {
-          Object.defineProperty(error, 'partial', {
-            value: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
-            enumerable: true,
+          throw new AseError(error.code, error.message, {
+            cause: error,
+            partial: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
           });
         }
         throw error;

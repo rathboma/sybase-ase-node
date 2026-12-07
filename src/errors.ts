@@ -87,9 +87,23 @@ export class AseError extends Error {
    */
   declare readonly partial?: QueryResult<unknown> | undefined;
 
-  constructor(code: AseErrorCode, message: string, options?: ErrorOptions) {
+  /** `partial`: see above; given, it is set as an own property. */
+  constructor(
+    code: AseErrorCode,
+    message: string,
+    options?: ErrorOptions & { partial?: QueryResult<unknown> | undefined },
+  ) {
     super(message, options);
     this.code = code;
+    if (options?.partial !== undefined) {
+      // Configurable and writable, so ServerError's own field can take it over.
+      Object.defineProperty(this, 'partial', {
+        value: options.partial,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
 }
 

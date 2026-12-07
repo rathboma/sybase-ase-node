@@ -157,7 +157,8 @@ export interface ConnectOptions {
   /**
    * `set textsize`: the most bytes of a text, image or unitext value the
    * server sends. ASE's default, 32768, truncates large values silently.
-   * Default 2147483647 (D8).
+   * 1 to 2147483647; default 2147483647 (D8). Not 0, which ASE reads as
+   * its 32 KB default (LIVE).
    */
   readonly textSize?: number | undefined;
   readonly session?: SessionOptions | undefined;
@@ -272,7 +273,19 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     options.cancelTimeoutMs ?? DEFAULT_CANCEL_TIMEOUT_MS,
   );
   const textSize = options.textSize ?? MAX_TEXT_SIZE;
-  checkInteger('textSize', textSize, 0, MAX_TEXT_SIZE);
+  // 0 would be ASE's 32 KB default (LIVE): what this option exists to avoid.
+  checkInteger('textSize', textSize, 1, MAX_TEXT_SIZE);
+  checkOptionalString('password', options.password);
+  checkOptionalString('appName', options.appName);
+  checkOptionalString('clientHostName', options.clientHostName);
+  checkOptionalString('language', options.language);
+  if (typeof session !== 'object' || session === null) {
+    throw new TypeError('session must be an object');
+  }
+  checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
+  checkOptionalBoolean('session.chained', session.chained);
+  checkOptionalBoolean('session.ansiNull', session.ansiNull);
+  checkOptionalString('session.init', session.init);
   const passwordEncryption = options.passwordEncryption ?? 'auto';
   if (!PASSWORD_ENCRYPTION.includes(passwordEncryption)) {
     throw new RangeError(
@@ -292,9 +305,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   if (typeof charset !== 'string' || charset === '') {
     throw new TypeError('charset must be a non-empty string');
   }
-  if (options.newPassword !== undefined && typeof options.newPassword !== 'string') {
-    throw new TypeError('newPassword must be a string');
-  }
+  checkOptionalString('newPassword', options.newPassword);
   if (options.codec !== undefined && typeof options.codec !== 'function') {
     throw new TypeError('codec must be a function from a charset name to { encode, decode }');
   }
@@ -333,6 +344,20 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     byteOrder: 'le',
     debug: options.debug,
   };
+}
+
+/** Throws a `TypeError` unless `value` is a string or undefined. */
+function checkOptionalString(name: string, value: unknown): void {
+  if (value !== undefined && typeof value !== 'string') {
+    throw new TypeError(`${name} must be a string`);
+  }
+}
+
+/** Throws a `TypeError` unless `value` is a boolean or undefined. */
+function checkOptionalBoolean(name: string, value: unknown): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new TypeError(`${name} must be a boolean`);
+  }
 }
 
 /** `value` if it is a {@link RowMode}; throws a `RangeError` otherwise. */

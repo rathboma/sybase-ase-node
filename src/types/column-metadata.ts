@@ -191,6 +191,8 @@ const BY_LENGTH: ReadonlyMap<number, ReadonlyMap<number, AseTypeName>> = new Map
   ],
   [
     DataType.UINTN,
+    // No length 1: ASE's tinyint is unsigned already and travels as INTN(1);
+    // a UINTN(1) was never seen (#94), and would have no name.
     new Map<number, AseTypeName>([
       [2, 'unsigned smallint'],
       [4, 'unsigned int'],

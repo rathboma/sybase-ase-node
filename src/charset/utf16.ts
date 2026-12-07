@@ -9,8 +9,11 @@ import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 /**
  * The string of UTF-16 code units in `order`. A lone surrogate stays as it
  * is, where `TextDecoder` would replace it with U+FFFD. ASE refuses to make
- * one (LIVE), so that's only defensive. An odd byte count is `EPROTOCOL`:
- * half a code unit is no text, and ASE cuts and pads to whole code units.
+ * one (LIVE), so that's only defensive. An odd byte count is `EPROTOCOL`,
+ * fatal to the connection: half a code unit is no text, and ASE cuts and
+ * pads to whole code units (unichar, univarchar and unitext, under
+ * `textsize` too: LIVE, #94), so one means the stream is being misread,
+ * not a value to repair by dropping a byte.
  */
 export function decodeUtf16(bytes: Buffer, order: ByteOrder): string {
   if (bytes.length % 2 !== 0) {
