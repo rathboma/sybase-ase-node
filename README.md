@@ -302,8 +302,11 @@ await conn.ping();                                 // is the server still there?
 ```
 
 There is no request timeout by default: a report may run as long as it
-needs. `timeoutMs` counts from when the request is sent, not while it
-waits behind others; `AbortSignal.timeout(ms)` bounds the whole wait. A
+needs. `timeoutMs` counts the server's time: from when the request is
+sent, not while it waits behind others, and not while a streamed result
+waits for a slow reader (an export writing to a slow disk isn't timed
+out). `signal: AbortSignal.timeout(ms)` bounds the whole thing, waiting
+and reading included. A
 cancel doesn't undo the statements that had finished, but stopping one
 that changes data can make ASE roll back the whole transaction (the
 error's message then says so), so check `conn.inTransaction` after a
