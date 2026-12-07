@@ -21,7 +21,7 @@ import {
 } from '../../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../../src/protocol/tokens/eed.ts';
 import { EnvChangeType } from '../../../../src/protocol/tokens/envchange.ts';
-import { TokenCode } from '../../../../src/protocol/tokens/index.ts';
+import { TokenCode, tokenLength } from '../../../../src/protocol/tokens/index.ts';
 import {
   type LoginAckToken,
   LoginStatus,
@@ -525,7 +525,10 @@ describe('DONE helpers', () => {
 
   it('decodeDoneAt reads a DONE from exactly its bytes, in either byte order', () => {
     const le = Buffer.from([TokenCode.DONEPROC, 0x21, 0x00, 0x03, 0x00, 0xff, 0xff, 0xff, 0xff]);
-    expect(le.length).toBe(DONE_LENGTH);
+    // The token byte and the fixed 8 bytes that tokenLength() gives every DONE code.
+    for (const code of [TokenCode.DONE, TokenCode.DONEPROC, TokenCode.DONEINPROC]) {
+      expect(tokenLength(code)).toEqual({ kind: 'fixed', size: DONE_LENGTH - 1 });
+    }
     expect(decodeDoneAt(le, 'le')).toEqual({
       type: 'DONEPROC',
       status: DoneStatus.ATTN | DoneStatus.MORE,
