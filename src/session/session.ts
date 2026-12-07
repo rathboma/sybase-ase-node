@@ -832,8 +832,7 @@ export class Session {
       `set transaction isolation level ${isolationLevel}`,
     ];
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
-    await this.own(statements.join('
-'));
+    await this.own(statements.join('\n'));
     if (init !== undefined) await this.own(init);
     // A message that came behind the last answer, read as it came, may
     // have closed the session: a failed login script's (01 §6.4), say.
