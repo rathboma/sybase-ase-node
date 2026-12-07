@@ -6,7 +6,13 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { AseError } from '../../src/errors.ts';
-import { createPool, type Pool, type PooledConnection, type PoolOptions } from '../../src/pool.ts';
+import {
+  createPool,
+  type Pool,
+  type PoolConnectionError,
+  type PooledConnection,
+  type PoolOptions,
+} from '../../src/pool.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../src/protocol/tokens/index.ts';
@@ -818,6 +824,106 @@ describe('end()', () => {
       stats = pooled;
     }
     expect((stats as Pool).stats.total).toBe(0);
+  });
+});
+
+describe("'connectionError': the pool's own failures, which no caller hears (#100)", () => {
+  function heard(pool: Pool): PoolConnectionError[] {
+    const events: PoolConnectionError[] = [];
+    pool.on('connectionError', (event) => events.push(event));
+    return events;
+  }
+
+  it('onRelease: a function that throws', async () => {
+    const bug = new Error('reset bug');
+    const { pool } = fakePool({
+      onRelease: async () => {
+        throw bug;
+      },
+    });
+    const events = heard(pool);
+    const conn = await pool.acquire();
+    await conn.release();
+    expect(events).toEqual([{ error: bug, phase: 'onRelease' }]);
+    await pool.end();
+  });
+
+  it('reset: the pool’s own reset fails (here its `use`)', async () => {
+    const refuse = (statement: string): Buffer[] | undefined =>
+      statement === 'use [master]'
+        ? [
+            eedBytes('le', { number: 911, severity: 11, message: 'no such database' }),
+            doneBytes('le', DoneStatus.ERROR),
+          ]
+        : undefined;
+    const { pool } = fakePool({}, () => transactional(undefined, { extra: refuse }));
+    const events = heard(pool);
+    const conn = await pool.acquire();
+    await conn.query('use [tempdb]');
+    await conn.release();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ phase: 'reset', error: { number: 911 } });
+    expect(pool.stats.total).toBe(0);
+    await pool.end();
+  });
+
+  it('validate: a ping that fails', async () => {
+    let pings = 0;
+    const { pool } = fakePool({ validate: 'onAcquire' }, () =>
+      transactional(undefined, {
+        login: { ping: (option) => (++pings === 1 ? [[]] : [optionInfo(option)]) },
+      }),
+    );
+    const events = heard(pool);
+    await (await pool.acquire()).release();
+    const next = await pool.acquire();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.phase).toBe('validate');
+    expect(events[0]?.error).toBeInstanceOf(AseError);
+    await next.release();
+    await pool.end();
+  });
+
+  it('connect: a connection for min that fails to open', async () => {
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      min: 1,
+      socket: async () => {
+        throw new AseError('ECONNECT', 'refused');
+      },
+    });
+    const events = heard(pool);
+    while (events.length === 0) await sleep(1);
+    expect(events[0]).toMatchObject({ phase: 'connect', error: { code: 'ECONNECT' } });
+    await pool.end();
+  });
+
+  it('connect: not when a waiting caller hears of it', async () => {
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      socket: async () => {
+        throw new AseError('ECONNECT', 'refused');
+      },
+    });
+    const events = heard(pool);
+    expect(await rejection(pool.acquire())).toMatchObject({ code: 'ECONNECT' });
+    expect(events).toEqual([]);
+    await pool.end();
+  });
+
+  it('idle: an idle connection the server drops; not one the pool closes itself', async () => {
+    const { pool, made } = fakePool({ idleTimeoutMs: 20 });
+    const events = heard(pool);
+    await (await pool.acquire()).release();
+    made[0]?.server.send([], true);
+    while (events.length === 0) await sleep(1);
+    expect(events[0]).toMatchObject({ phase: 'idle', error: { code: 'ECLOSED' } });
+    await (await pool.acquire()).release();
+    await sleep(60); // closed for idleTimeoutMs: no event
+    expect(events).toHaveLength(1);
+    await pool.end();
   });
 });
 

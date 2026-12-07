@@ -347,7 +347,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * loop early (`break`, `return`, a throw) cancels the request: the
    * server is told to stop, and the next request goes ahead once it has.
    * `options.signal` and `options.timeoutMs` cancel it as they do
-   * {@link query}; the loop then throws `ECANCEL` or `ETIMEOUT`.
+   * {@link query}; the loop then throws `ECANCEL` or `ETIMEOUT`. The
+   * timeout doesn't count the time reading is stopped for the loop: a
+   * slow reader isn't timed out, only a slow server.
    *
    * Errors the server reports arrive as `message` events, and the loop
    * throws the `ServerError` at the end, after every event (its

@@ -302,8 +302,13 @@ await conn.ping();                                 // is the server still there?
 ```
 
 There is no request timeout by default: a report may run as long as it
-needs. `timeoutMs` counts from when the request is sent, not while it
-waits behind others; `AbortSignal.timeout(ms)` bounds the whole wait. A
+needs. `timeoutMs` counts the server's time: from when the request is
+sent, not while it waits behind others, and not while a streamed result
+waits for a slow reader (an export writing to a slow disk isn't timed
+out). So it won't free a connection whose execution nobody reads, or
+whose reader stopped (a client that went away mid-download):
+`signal: AbortSignal.timeout(ms)` bounds the whole thing, waiting and
+reading included. A
 cancel doesn't undo the statements that had finished, but stopping one
 that changes data can make ASE roll back the whole transaction (the
 error's message then says so), so check `conn.inTransaction` after a
@@ -449,6 +454,18 @@ connection goes back is rolled back. Callers wait in order, for at most
 `acquireTimeoutMs` (30 s, then `EPOOL_TIMEOUT`). Idle connections beyond
 `min` close after `idleTimeoutMs`; `maxLifetimeMs` retires old ones;
 `validate: 'onAcquire'` pings an idle connection before handing it out.
+
+When the pool's own work on a connection fails where no caller would see
+it, the pool closes that connection and emits `'connectionError'` with the
+error and a `phase`: `connect` (opening one for `min`), `validate` (the
+ping), `reset` (deallocating statements, the rollback or `use` after a
+release), `onRelease` (your
+function threw) or `idle` (the server dropped an idle connection). It
+isn't `'error'`, so a pool without a listener doesn't crash; log it:
+
+```ts
+pool.on('connectionError', ({ error, phase }) => log.warn({ error, phase }, 'pool connection failed'));
+```
 
 ## COMPUTE rows
 

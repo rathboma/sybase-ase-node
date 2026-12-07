@@ -323,7 +323,8 @@ are UTF-16 on the wire regardless of charset, in the session byte order
 - **Cancel** (M6.2, D41; 03 §8): every streamed request can be cancelled,
   by its `Execution` (`cancel()`, leaving the loop), by its `signal`, by
   its timeout (`timeoutMs`, or the connection's `requestTimeoutMs`, counted
-  from the send) and by `conn.cancel()`. All four end in
+  from the send, stopped while reading is paused for the execution, D51)
+  and by `conn.cancel()`. All four end in
   `ExecutionStream.abort(reason)`, which drops the events waiting and asks
   the session to stop the request. One still queued is never sent and
   fails at once. For one in flight the session sends the attention (never
@@ -442,7 +443,11 @@ they have closed, so the server never sees more. `end()` rejects the
 waiters, aborts the connects under way, logs the idle sessions out, and
 the held ones once they come back; it resolves when the last one is
 closed. A `pool.execute()` nobody reads is cancelled once it fills
-(D50), so it can't hold `end()`. A released `PooledConnection` reports `inTransaction` and
+(D50), so it can't hold `end()`. Failures of the pool's own work that no caller
+would hear of (a connect for `min`, a failed validation or reset, an
+`onRelease` that throws, an idle connection dropped) are emitted as
+`'connectionError'` `{ error, phase }`, not `'error'`, which would crash
+an application with no listener (#100). A released `PooledConnection` reports `inTransaction` and
 `database` as they were at release.
 
 `pool.query()`, `callProcedure()`, `executeMany()` and `withConnection()` are acquire,

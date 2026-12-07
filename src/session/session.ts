@@ -79,6 +79,7 @@ import {
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { BatchTracker } from './batch.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
+import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
 import {
@@ -173,7 +174,10 @@ export interface ResultOptions {
   readonly highWaterMark?: number | undefined;
   /** Cancels the request when it aborts: never sent if it is still queued. */
   readonly signal?: AbortSignal | undefined;
-  /** Time allowed from the send to the end of the response; 0 for none. Default: the config's. */
+  /**
+   * Time allowed from the send to the end of the response, not counting
+   * time reading is paused for the execution (D51); 0 for none. Default: the config's.
+   */
   readonly timeoutMs?: number | undefined;
   /**
    * Called when the request's turn comes, before anything is sent: what
@@ -1248,7 +1252,8 @@ export class Session {
    * with what failed the request.
    *
    * It can be cancelled (M6.2): by the execution, by `options.signal`, and
-   * after `options.timeoutMs` from its send. Cancelled before its turn, it
+   * after `options.timeoutMs` from its send, not counting the time reading
+   * is paused for the execution (D51). Cancelled before its turn, it
    * is never sent; in flight, an attention stops it ({@link interrupt}),
    * and it fails with the cancel's reason once the connection is back in
    * step.
@@ -1290,6 +1295,13 @@ export class Session {
       unread: () => !execution.claimed,
     };
     const inFlight = (): boolean => this.pending !== undefined && this.pending.turn === turn;
+    const deadline =
+      timeoutMs > 0
+        ? new Deadline(timeoutMs, () => {
+            const took = `the request took over ${timeoutMs} ms and was cancelled`;
+            void execution.abort(new AseError('ETIMEOUT', took));
+          })
+        : undefined;
     const execution: ExecutionStream<R> = new ExecutionStream<R>(
       { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
       {
@@ -1297,6 +1309,8 @@ export class Session {
           if (!inFlight()) return;
           turn.paused = true;
           this.transport.pause();
+          // The server only waits on TCP now: its time is what counts (D51).
+          deadline?.pause();
           // Left unread when the connection is closing: nobody will read it
           // now (D50), so cancel it rather than wait. Not from inside the
           // push that paused it. A reader that has it is waited for.
@@ -1307,6 +1321,7 @@ export class Session {
         },
         resume: () => {
           turn.paused = false;
+          deadline?.resume();
           if (inFlight()) this.transport.resume();
         },
         cancel: (reason) => {
@@ -1317,10 +1332,6 @@ export class Session {
         },
       },
     );
-    const timedOut = (): void => {
-      const took = `the request took over ${timeoutMs} ms and was cancelled`;
-      void execution.abort(new AseError('ETIMEOUT', took));
-    };
     this.serialize(async () => {
       if (turn.cancelled !== undefined) return;
       turn.started = true;
@@ -1336,19 +1347,22 @@ export class Session {
                   observe(token);
                   execution.push(token);
                 };
-          let timer: ReturnType<typeof setTimeout> | undefined;
           try {
+            // A batch's next message goes out with reading as the last one
+            // left it: onPacket resumes the transport at a response's end,
+            // so a batch read through pauses would need to pause it again
+            // here. executeMany collects, so it never pauses (D51).
             for (const [index, payload] of payloads.entries()) {
               // Cancelled since its turn began (by the debug hook on hearing
               // of it, or during the message before): not sent after all.
               if (turn.cancelled !== undefined) throw turn.cancelled;
               if (batch !== undefined && !batch.proceed(index)) break;
               const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
-              if (timer === undefined && timeoutMs > 0) timer = setTimeout(timedOut, timeoutMs);
+              deadline?.start();
               await response;
             }
           } finally {
-            clearTimeout(timer);
+            deadline?.clear();
           }
           return noop;
         });

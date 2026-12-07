@@ -160,8 +160,35 @@ describeIntegration('createPool()', () => {
     await expect(p.query('select 1')).rejects.toMatchObject({ code: 'ECLOSED' });
   });
 
+  it("'connectionError': an onRelease that throws; each acquire is then a new login (#100)", async () => {
+    const bug = new Error('onRelease bug');
+    const { pool: p } = pool({
+      max: 1,
+      onRelease: async () => {
+        throw bug;
+      },
+    });
+    const events: unknown[] = [];
+    p.on('connectionError', (event) => events.push(event));
+    const spids = new Set<number>();
+    for (let i = 0; i < 3; i++) {
+      const conn = await p.acquire();
+      spids.add(conn.spid);
+      await conn.release();
+    }
+    expect(spids.size).toBe(3);
+    expect(events).toEqual([
+      { error: bug, phase: 'onRelease' },
+      { error: bug, phase: 'onRelease' },
+      { error: bug, phase: 'onRelease' },
+    ]);
+    await p.end();
+  });
+
   it('replaces a connection the server killed while idle', async () => {
     const { pool: p } = pool({ max: 1 });
+    const events: { phase: string }[] = [];
+    p.on('connectionError', (event) => events.push(event));
     const conn = await p.acquire();
     const spid = conn.spid;
     await conn.release();
@@ -169,6 +196,7 @@ describeIntegration('createPool()', () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     const { rows } = await p.query<{ spid: number }>('select @@spid as spid');
     expect(rows[0]?.spid).not.toBe(spid);
+    expect(events.map((e) => e.phase)).toEqual(['idle']);
     await p.end();
   });
 

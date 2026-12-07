@@ -133,9 +133,12 @@ export interface ConnectOptions {
    * response has been read, unless the request says otherwise (`timeoutMs`).
    * A request that runs out is cancelled and fails with `ETIMEOUT`; the
    * connection stays usable. Time spent waiting for the requests before
-   * it doesn't count; reading a streamed result does, so leave it unset
-   * for results read slowly. 0 for none, the default: a query may run as
-   * long as it likes.
+   * it doesn't count, nor does time reading is paused for a streamed
+   * result's slow reader (D51): it catches a hung server, not a slow
+   * export. Nor does it free a connection held by an execution that is
+   * never read, or whose reader stopped for good: bound that with
+   * `signal: AbortSignal.timeout(ms)`. 0 for none, the default: a query
+   * may run as long as it likes.
    */
   readonly requestTimeoutMs?: number | undefined;
   /**
