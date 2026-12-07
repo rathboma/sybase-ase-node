@@ -17,7 +17,7 @@ import {
   FakeServer as FakeServerClass,
   serverMessage,
 } from '../helpers/fake-server.ts';
-import { doneBytes, envChangeBytes, loginAckBytes } from '../helpers/tokens.ts';
+import { doneBytes, eedBytes, envChangeBytes, loginAckBytes } from '../helpers/tokens.ts';
 
 /** A successful login's response. */
 function loginPackets(): Buffer[] {
@@ -131,6 +131,26 @@ describe('acquire() and release()', () => {
     const next = await pool.acquire();
     expect(await whichServer(next, made)).toBe(bServer);
     await next.release();
+    await pool.end();
+  });
+
+  it("shows its session's loginMessages, to every holder", async () => {
+    const said = (statement: string): Buffer[] | undefined =>
+      statement === "print 'opened'"
+        ? [
+            eedBytes('le', { number: 0, severity: 10, message: 'opened', sqlState: '' }),
+            doneBytes('le'),
+          ]
+        : undefined;
+    const { pool } = fakePool({ max: 1, session: { init: "print 'opened'" } }, () =>
+      transactional(undefined, { extra: said }),
+    );
+    const first = await pool.acquire();
+    expect(first.loginMessages.map((m) => m.message)).toEqual(['opened']);
+    await first.release();
+    const second = await pool.acquire();
+    expect(second.loginMessages.map((m) => m.message)).toEqual(['opened']);
+    await second.release();
     await pool.end();
   });
 

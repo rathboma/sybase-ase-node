@@ -151,7 +151,7 @@ should show, such as 4023 (the password expires soon) or 4017 (the
 
 ```ts
 const expiring = conn.loginMessages.find((m) => m.number === 4023);
-if (expiring) console.warn(expiring.message); // 'Your password will expire in 1.0 days.'
+if (expiring) console.warn(expiring.message); // 'Your password will expire in    1.0 days.'
 ```
 
 `close()` logs out; `destroy()` drops the socket. Both connections and
