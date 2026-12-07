@@ -254,11 +254,14 @@ string the server's charset can't hold as UTF-16, a `Date` as
 BIGDATETIMEN, and NULL as VARBINARY, the type that converts into the most
 others. So the encoder knows the server's charset as well as the
 session's, and the capabilities the server granted: a type it didn't
-grant is `EPARAM` (D38). The token encoders
-(`encodeParamFormat`, `encodeParams` in `src/protocol/tokens/`) frame them,
-PARAMFMT2 only when PARAMFMT's length can't hold the format, and
-`encodeLanguageWithParams` (`src/protocol/requests/language.ts`) makes the
-message. The session builds it when the request's turn comes, in the
+grant is `EPARAM` (D38). `encodeParamTokens()`
+(`src/protocol/tokens/params.ts`, on `encodeParamFormat()`) frames them
+as PARAMFMT and PARAMS, PARAMFMT2 only when PARAMFMT's length can't hold
+the format, for the language command (`encodeLanguageWithParams`,
+`src/protocol/requests/language.ts`), the procedure call, the prepared
+statement's execution and the login's password reply, which always
+takes PARAMFMT (01 §7.2). `executeMany`'s batch
+(`encodeLanguageBatch`) writes one format and a PARAMS per row. The session builds it when the request's turn comes, in the
 charset the session is in by then (D38).
 
 Character data: the login asks for client charset **`utf8`**, or the

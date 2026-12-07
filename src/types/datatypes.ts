@@ -59,6 +59,13 @@ export const DataType = {
 } as const;
 
 /**
+ * The longest length a format can declare: a `u32` the server reads as
+ * signed. A long parameter whose length isn't given declares it, as
+ * CT-Lib's and jConnect's do.
+ */
+export const MAX_DECLARED_LENGTH = 0x7fff_ffff;
+
+/**
  * The system usertypes the driver acts on (02 §2.3): a format's usertype
  * tells unichar from binary on the wire, and a procedure call's BLOB
  * parameter declares one. Most user-defined types arrive with their own

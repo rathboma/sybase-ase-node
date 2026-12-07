@@ -6,6 +6,7 @@
 
 import { AseError } from '../errors.ts';
 import type { AseTypeName } from './column-metadata.ts';
+import { MAX_DECLARED_LENGTH } from './datatypes.ts';
 import { MAX_PRECISION } from './numeric.ts';
 
 /** The SQL types a parameter can be sent as: ASE's own names, as {@link AseTypeName} has them. */
@@ -94,9 +95,6 @@ export function takesLength(type: ParamTypeName): boolean {
 export function takesPrecision(type: ParamTypeName): boolean {
   return DECIMAL.has(type);
 }
-
-/** The longest length a format can declare: a `u32` the server reads as signed. */
-const MAX_LENGTH = 0x7fff_ffff;
 
 /**
  * A SQL type to send a parameter as: what `sql.Int`, `sql.VarChar(20)`
@@ -295,8 +293,8 @@ function check(
   const { length, precision, scale } = type;
   if (length !== undefined) {
     if (!SIZED.has(type.type)) throw fail(`${type.type} takes no length`);
-    if (!(Number.isInteger(length) && length >= 1 && length <= MAX_LENGTH)) {
-      throw fail(`a ${type.type}'s length is 1 to ${MAX_LENGTH}, not ${length}`);
+    if (!(Number.isInteger(length) && length >= 1 && length <= MAX_DECLARED_LENGTH)) {
+      throw fail(`a ${type.type}'s length is 1 to ${MAX_DECLARED_LENGTH}, not ${length}`);
     }
   }
   if (precision !== undefined || scale !== undefined) {
