@@ -94,7 +94,7 @@ describeIntegration('set char_convert', () => {
   });
 
   it('mentioned under noexec or parseonly: nothing runs, and the connection carries on', async () => {
-    // The check after SQL naming char_convert gets a bare DONE there (no row).
+    // The check after `set char_convert` gets a bare DONE there (nothing printed).
     const conn = await connect({ host, port, user, password, database });
     open.push(conn);
     for (const mode of ['noexec', 'parseonly']) {
@@ -107,6 +107,27 @@ describeIntegration('set char_convert', () => {
       expect(conn.charset).toBe('utf8');
       expect((await conn.query("select 'é' as e")).rows).toEqual([{ e: 'é' }]);
     }
+  });
+
+  it('chained mode: the driver’s own charset check opens no transaction (15.7 begins one for a select)', async () => {
+    const conn = await connect({
+      host,
+      port,
+      user,
+      password,
+      database,
+      session: { chained: true },
+    });
+    open.push(conn);
+    await conn.query("print 'char_convert'");
+    expect(conn.inTransaction).toBe(false);
+    for (const sql of ['set char_convert off', 'set char_convert on']) {
+      await conn.query(sql);
+      expect(conn.inTransaction).toBe(false);
+    }
+    expect(conn.charset).toBe('utf8');
+    expect((await conn.query("select 'é' as e")).rows).toEqual([{ e: 'é' }]);
+    await conn.query('commit');
   });
 });
 

@@ -1243,8 +1243,8 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
    * A server on iso_1 that converts to utf8 until `set char_convert`
    * changes it, sending the ENVCHANGEs ASE 16 sends (LIVE): `utf8 → ""`
    * for `off`, `"" → iso_1` for `on` (though it converts to utf8 again),
-   * and none for `set char_convert <charset>`. `@@client_csname` tells the
-   * truth.
+   * and none for `set char_convert <charset>`. `@@client_csname`, printed,
+   * tells the truth.
    */
   class CharsetServer extends FakeServer {
     actual = 'utf8';
@@ -1266,8 +1266,8 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
               tokens.push(envChangeBytes('le', EnvChangeType.CHARSET, 'iso_1', ''));
             } else if (statement.startsWith('set char_convert ')) {
               this.actual = statement.slice('set char_convert '.length);
-            } else if (statement === 'select @@client_csname') {
-              tokens.push(...textResult(Buffer.from(this.actual, 'latin1')));
+            } else if (statement === "print '%1!', @@client_csname") {
+              tokens.push(eedBytes('le', { number: 0, severity: 10, message: this.actual }));
             } else if (statement === 'select name') {
               const encoding = this.actual === 'utf8' ? 'utf8' : 'latin1';
               tokens.push(...textResult(Buffer.from('café', encoding)));
@@ -1316,7 +1316,7 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     const session = await openSession(config(server));
     await session.runSql('set char_convert off');
     await session.runSql('set char_convert utf8');
-    expect(server.requests().at(-1)?.toString()).toBe('select @@client_csname');
+    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
     expect(session.charset).toBe('utf8');
     expect(await rows(session, 'select name')).toEqual([['café']]);
     session.destroy();
@@ -1329,11 +1329,32 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     expect(session.charset).toBe('iso_1');
     // No ENVCHANGE for this one: only @@client_csname tells.
     await session.execute({ sql: 'set char_convert utf8' }).collect();
-    expect(server.requests().at(-1)?.toString()).toBe('select @@client_csname');
+    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
     expect(session.charset).toBe('utf8');
     expect(
       (await session.execute({ sql: 'select name', rowMode: 'array' }).collect()).rows,
     ).toEqual([['café']]);
+    session.destroy();
+  });
+
+  it('keeps the printed charset to itself: not in the result, not to onMessage', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    const heard: string[] = [];
+    session.onMessage = (message) => heard.push(message.message);
+    const result = await session.execute({ sql: 'set char_convert utf8' }).collect();
+    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
+    expect(result.messages).toEqual([]);
+    expect(heard).toEqual([]);
+    session.destroy();
+  });
+
+  it('asks nothing when char_convert is only a word in a comment or a string', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql("select name -- char_convert\nprint 'char_convert'");
+    // The last request is the SQL itself: no print after it.
+    expect(server.requests().map(String)).toHaveLength(1);
     session.destroy();
   });
 

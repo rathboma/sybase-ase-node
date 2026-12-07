@@ -303,7 +303,7 @@ const LOGOUT_GRACE_MS = 1000;
  * SQL that may change the session charset without a correct ENVCHANGE
  * (02 §5.1): after it, the session asks the server what the charset is.
  */
-const CHAR_CONVERT = /\bchar_convert\b/i;
+const CHAR_CONVERT = /\bset\s+char_convert\b/i;
 
 /**
  * Opens a session: the stream, the login with the password encrypted
@@ -803,7 +803,7 @@ export class Session {
    * been read, so the session stays usable. Its messages go to
    * {@link onMessage}, or to {@link loginMessages} while the session opens.
    *
-   * After SQL that mentions `char_convert`, or a response that changed the
+   * After SQL with `set char_convert`, or a response that changed the
    * charset, it asks the server which charset the session is in: ASE's
    * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
    *
@@ -845,8 +845,8 @@ export class Session {
    * request's turn comes (the transaction helpers' `begin tran` or `save
    * tran`): `build` makes it then, once the responses before it have been
    * read, so `inTransaction` is the server's. What `build` throws fails the
-   * request before anything is sent. Not for SQL that may mention
-   * `char_convert`, or parameters.
+   * request before anything is sent. Not for SQL that may run
+   * `set char_convert`, or parameters.
    */
   executeAtTurn<R>(build: () => string, options: ResultOptions = {}): ExecutionStream<R> {
     return this.stream<R>(() => this.encodeRequest({ sql: build() }), undefined, options);
@@ -1355,7 +1355,7 @@ export class Session {
    * charset the session is in by that time; what can't be sent rejects
    * before anything is. `read` sends the payload, reads the response, and
    * returns how to settle the request. Before settling, after `sql` that
-   * mentions `char_convert` or a response that changed the charset, asks
+   * has `set char_convert` or a response that changed the charset, asks
    * the server which charset the session is in (02 §5.1); also when the
    * request was cancelled, as it may have run that far.
    */
@@ -1491,22 +1491,25 @@ export class Session {
 
   /**
    * Switches to the charset the server says the session is in,
-   * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). NULL
-   * means no conversion, so the server's own charset. One the driver
-   * can't convert closes the session with `ECHARSET`, as its ENVCHANGE
-   * would: nothing after could be read right.
+   * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). Asked
+   * with `print`, not `select`: on ASE 15.7 in chained mode a select
+   * begins a transaction, and a print doesn't (LIVE). NULL, which prints
+   * as NUL characters, means no conversion, so the server's own charset.
+   * One the driver can't convert closes the session with `ECHARSET`, as
+   * its ENVCHANGE would: nothing after could be read right.
    *
-   * No row means the server ran nothing (`set noexec on`, `set parseonly
-   * on`: LIVE, a bare DONE), so no `set char_convert` ran either: the
-   * charset stays as it is, or as an ENVCHANGE in the response set it.
+   * No message means the server ran nothing (`set noexec on`, `set
+   * parseonly on`: LIVE, a bare DONE), so no `set char_convert` ran
+   * either: the charset stays as it is, or as an ENVCHANGE in the
+   * response set it.
    */
   private async syncCharset(): Promise<void> {
     this.charsetChanged = false;
-    const tokens = await this.language('select @@client_csname');
-    const row = tokens.find((t): t is RowToken => t.type === 'ROW');
-    if (row === undefined) return;
-    const [value] = row.values;
-    const name = typeof value === 'string' ? value.trim() : this.serverCharset;
+    const tokens = await this.language("print '%1!', @@client_csname");
+    const printed = serverMessages(tokens).find((m) => m.number === 0 && m.severity <= 10);
+    if (printed === undefined) return;
+    const value = printed.message.replaceAll('\0', '').trim();
+    const name = value === '' ? this.serverCharset : value;
     if (name === undefined || name === this.currentCharset.name) return;
     try {
       this.useCharset(name);
