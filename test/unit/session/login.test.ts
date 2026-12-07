@@ -5,12 +5,12 @@ import { describe, expect, it } from 'vitest';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import { RequestCapability } from '../../../src/protocol/capabilities.ts';
 import type { Token } from '../../../src/protocol/tokens/decoders.ts';
-import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
+import { DoneStatus, hasError } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { LOGIN_SECSESS_ACK, LoginStatus } from '../../../src/protocol/tokens/loginack.ts';
 import { MsgId } from '../../../src/protocol/tokens/msg.ts';
 import { interpretLoginResponse } from '../../../src/session/login.ts';
-import { responseError, serverMessages } from '../../../src/session/messages.ts';
+import { isDone, requestError, serverMessages } from '../../../src/session/messages.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import { doneBytes, eedBytes, loginAckBytes, parseMessage } from '../../helpers/tokens.ts';
 
@@ -177,7 +177,13 @@ describe('serverMessages', () => {
   });
 });
 
-describe('responseError', () => {
+/** The error a whole response stands for (03 §6.3), as the request path decides it. */
+function responseError(response: Token[]): ServerError | undefined {
+  const failed = response.some((t) => isDone(t) && hasError(t));
+  return requestError(serverMessages(response), failed);
+}
+
+describe('requestError, over a whole response', () => {
   it('is the first error-severity message, all messages attached', () => {
     const error = responseError(
       tokens(

@@ -82,13 +82,7 @@ import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
-import {
-  isDone,
-  isErrorMessage,
-  responseError,
-  serverMessage,
-  serverMessages,
-} from './messages.ts';
+import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import type { IsolationLevel } from './transaction.ts';
@@ -287,7 +281,7 @@ interface BatchHooks {
   proceed(index: number): boolean;
 }
 
-/** What a SQL request produced, for the requests the driver makes itself. */
+/** What {@link Session.runSql} produced, for tests: the response's tokens and messages. */
 export interface SqlResponse {
   readonly tokens: readonly Token[];
   readonly messages: readonly ServerMessage[];
@@ -799,7 +793,7 @@ export class Session {
       );
     }
     const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
-    await this.runSql(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
+    await this.own(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
     this.expired = undefined;
     return true;
   }
@@ -838,8 +832,8 @@ export class Session {
       `set transaction isolation level ${isolationLevel}`,
     ];
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
-    await this.runSql(statements.join('\n'));
-    if (init !== undefined) await this.runSql(init);
+    await this.own(statements.join('\n'));
+    if (init !== undefined) await this.own(init);
     // A message that came behind the last answer, read as it came, may
     // have closed the session: a failed login script's (01 §6.4), say.
     if (this.currentState === 'closed') throw this.closedError();
@@ -848,34 +842,54 @@ export class Session {
   }
 
   /**
-   * Runs `sql` as one LANGUAGE request, after any request before it.
-   * Resolves with the whole response, or rejects with the error it stands
-   * for (a `ServerError` for an error-severity message) once all of it has
-   * been read, so the session stays usable. Its messages go to
-   * {@link onMessage}, or to {@link loginMessages} while the session opens.
-   *
-   * After SQL with `set char_convert`, or a response that changed the
-   * charset, it asks the server which charset the session is in: ASE's
-   * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
-   *
-   * For the driver's own requests: values decode by the default mapping,
-   * whatever the connection's `types`.
+   * Runs the driver's own SQL (the setup batch, `init`, the password
+   * change) as one LANGUAGE request through the request path ({@link
+   * stream}), after any request before it. Resolves once the response has
+   * been read, or rejects with the error it stands for (a `ServerError`,
+   * no `partial`); rows are read and dropped. Its messages go to
+   * {@link onMessage}, or to {@link loginMessages} while the session
+   * opens, once the response has been read. Values decode by the default mapping, whatever the connection's
+   * `types`, and no request timeout applies (the connect timeout covers
+   * the setup).
    */
-  runSql(sql: string): Promise<SqlResponse> {
-    return this.request(
+  private async own(sql: string, observe?: (token: Token) => void): Promise<void> {
+    const messages: ServerMessage[] = [];
+    const execution = this.stream<Row>(
       () => this.encodeRequest({ sql }),
       sql,
-      async (payload) => {
-        const tokens = await this.exchange(PacketType.NORMAL, payload);
-        return () => {
-          const messages = serverMessages(tokens);
-          for (const message of messages) this.hear(message);
-          const error = responseError(tokens);
-          if (error !== undefined) throw error;
-          return { tokens, messages };
-        };
+      { types: DEFAULT_TYPE_MAPPING, errors: 'throw', timeoutMs: 0 },
+      {
+        observe: (token) => {
+          observe?.(token);
+          const message = serverMessage(token);
+          if (message !== undefined) messages.push(message);
+        },
       },
     );
+    try {
+      for await (const _ of execution.rows()) {
+        // Dropped: only the messages and the outcome matter.
+      }
+    } catch (error) {
+      // A response read to its end, with an error: its messages count.
+      // One cut short (the connection lost, a failed login script's
+      // message, 01 §6.4) says what happened in its error.
+      if (error instanceof ServerError && error.code === 'ESERVER') {
+        for (const message of messages) this.hear(message);
+      }
+      throw error;
+    }
+    for (const message of messages) this.hear(message);
+  }
+
+  /**
+   * {@link own}, keeping the response's tokens and messages: for tests,
+   * which look at the wire's datatypes and messages.
+   */
+  async runSql(sql: string): Promise<SqlResponse> {
+    const tokens: Token[] = [];
+    await this.own(sql, (token) => tokens.push(token));
+    return { tokens, messages: serverMessages(tokens) };
   }
 
   /**
@@ -884,8 +898,7 @@ export class Session {
    * returned execution's events arrive as the packets do. A parameter
    * that can't be sent, or SQL the session charset can't hold, fails the
    * execution before anything is sent (`EPARAM`, `ECHARSET`). Values
-   * decode as `types` says. Follows `set char_convert` as {@link runSql}
-   * does, before the execution ends.
+   * decode as `types` says. Follows `set char_convert` as every request does, before the execution ends.
    */
   execute<R>(request: SqlRequest): ExecutionStream<R> {
     return this.stream<R>(() => this.encodeRequest(request), request.sql, request);
@@ -920,7 +933,7 @@ export class Session {
    * read, as {@link query} does: with a `ServerError` carrying the results
    * as `partial`, output parameters included. A parameter or a name that
    * can't be sent rejects before anything is sent (`EPARAM`, `ECHARSET`).
-   * A charset changed by the procedure is followed as {@link runSql} does.
+   * A charset changed by the procedure is followed as every request does ({@link perform}).
    */
   callProcedure<R>(request: ProcedureRequest): Promise<ProcedureResult<R>> {
     const { params = [] } = request;
@@ -1427,24 +1440,15 @@ export class Session {
   }
 
   /**
-   * Runs a request once the requests before have finished (Rule 2), the
-   * session busy meanwhile. `encode` builds its message then, in the
-   * charset the session is in by that time; what can't be sent rejects
-   * before anything is. `read` sends the payload, reads the response, and
-   * returns how to settle the request. Before settling, after `sql` that
-   * has `set char_convert` or a response that changed the charset, asks
-   * the server which charset the session is in (02 §5.1); also when the
-   * request was cancelled, as it may have run that far.
+   * The body of a request, run in its turn (Rule 2), the session busy
+   * meanwhile. `encode` builds its message then, in the charset the
+   * session is in by that time; what can't be sent rejects before anything
+   * is. `read` sends the payload, reads the response, and returns how to
+   * settle the request. Before settling, after `sql` that has `set
+   * char_convert` or a response that changed the charset, asks the server
+   * which charset the session is in (02 §5.1); also when the request was
+   * cancelled, as it may have run that far.
    */
-  private request<T>(
-    encode: () => Uint8Array,
-    sql: string | undefined,
-    read: (payload: Uint8Array) => Promise<() => T>,
-  ): Promise<T> {
-    return this.serialize(() => this.perform(encode, sql, read));
-  }
-
-  /** The body of {@link request}, run in its turn. */
   private async perform<T, P = Uint8Array>(
     encode: () => P,
     sql: string | undefined,
@@ -1560,12 +1564,6 @@ export class Session {
     return this.serverCodec;
   }
 
-  /** Sends `sql` as a LANGUAGE request, in the session charset, and resolves with the response. */
-  private language(sql: string): Promise<Token[]> {
-    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
-    return this.exchange(PacketType.NORMAL, payload);
-  }
-
   /**
    * Switches to the charset the server says the session is in,
    * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). Asked
@@ -1583,10 +1581,16 @@ export class Session {
    */
   private async syncCharset(): Promise<void> {
     this.charsetChanged = false;
-    const tokens = await this.language(`print '${CSNAME_MARKER}%1!', @@client_csname`);
-    const printed = serverMessages(tokens).find(
-      (m) => m.number === 0 && m.severity <= 10 && m.message.startsWith(CSNAME_MARKER),
-    );
+    const sql = `print '${CSNAME_MARKER}%1!', @@client_csname`;
+    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+    let printed: ServerMessage | undefined;
+    await this.send(PacketType.NORMAL, payload, (token) => {
+      if (printed !== undefined) return;
+      const m = serverMessage(token);
+      if (m !== undefined && m.number === 0 && m.severity <= 10) {
+        if (m.message.startsWith(CSNAME_MARKER)) printed = m;
+      }
+    });
     if (printed === undefined) return;
     const value = printed.message.slice(CSNAME_MARKER.length).replaceAll('\0', '').trim();
     const name = value === '' ? this.serverCharset : value;
@@ -1667,7 +1671,11 @@ export class Session {
     this.destroy();
   }
 
-  /** Sends one message and resolves with the tokens of the response, up to EOM. */
+  /**
+   * Sends one message and resolves with the tokens of the response, up to
+   * EOM. Only for the login and the logout, which have no request turn of
+   * their own; requests go through {@link stream}.
+   */
   private async exchange(type: number, payload: Uint8Array): Promise<Token[]> {
     const tokens: Token[] = [];
     await this.send(type, payload, (token) => tokens.push(token));

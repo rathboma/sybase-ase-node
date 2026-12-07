@@ -192,7 +192,8 @@ describeIntegration('cancel, live', () => {
     })().catch((e: unknown) => e);
     expect(error).toMatchObject({ code: 'ETIMEOUT' });
     expect(read).toBeGreaterThan(10);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1250);
+    // Past the 1000 ms pause: the old rule would have run out within it.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1100);
     await expectInStep(conn);
   });
 

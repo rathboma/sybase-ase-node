@@ -1090,6 +1090,36 @@ describe('setup', () => {
     expect(error).toBeInstanceOf(ServerError);
     expect(error.number).toBe(911);
     expect(error.messages.map((m) => m.number)).toEqual([911]);
+    // The driver's own request keeps no results to attach.
+    expect(error.partial).toBeUndefined();
+  });
+
+  it('init takes no request timeout, and reads its rows by the default mapping, keeping none', async () => {
+    const order = 'le';
+    let answer: (() => void) | undefined;
+    const server = new FakeServer(
+      script(order, LOGIN_OK(order), (message) => {
+        if (message.payload[0] !== TokenCode.LANGUAGE || sqlOf(message) !== 'select v') {
+          return undefined;
+        }
+        answer = () =>
+          server.send(serverMessage([...textResult(Buffer.from('x')), doneBytes(order)]));
+        return null;
+      }),
+    );
+    const opening = openSession(
+      config(server, { init: 'select v', requestTimeoutMs: 20, rowMode: 'array' }),
+    );
+    for (let i = 0; i < 100 && answer === undefined; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    answer?.();
+    const session = await opening;
+    expect(session.state).toBe('ready');
+    // No attention was sent: 0 login, 1 setup, 2 init.
+    expect(server.received).toHaveLength(3);
+    session.destroy();
   });
 
   it('sends requests in packets of the negotiated size once logged in', async () => {
