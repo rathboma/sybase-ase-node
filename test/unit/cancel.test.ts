@@ -27,6 +27,7 @@ import {
 import { FakeServer } from '../helpers/fake-server.ts';
 import {
   doneBytes,
+  eedBytes,
   envChangeBytes,
   type ResultColumn,
   returnStatusBytes,
@@ -244,12 +245,10 @@ describe('cancelling a request in flight', () => {
   it('follows set char_convert in a request that was cancelled', async () => {
     const fake = scripted((sql) => {
       if (sql.includes('waitfor')) return null;
-      // NULL: no conversion, the server's own charset.
-      const csname: ResultColumn[] = [{ name: '', type: 'varchar', nullable: true }];
+      // NULL, which prints as NULs (LIVE): no conversion, the server's own charset.
       return [
-        rowFmt2Bytes('le', csname),
-        rowBytes('le', csname, [null]),
-        doneBytes('le', COUNT, 1),
+        eedBytes('le', { number: 0, severity: 10, message: 'sybase_ase_node_csname:\0\0\0' }),
+        doneBytes('le'),
       ];
     });
     const conn = await open(fake);
@@ -258,7 +257,7 @@ describe('cancelling a request in flight', () => {
     await untilSent(fake);
     await conn.cancel();
     expect(await rejection(queried)).toMatchObject({ code: 'ECANCEL' });
-    expect(sent(fake).at(-1)).toBe('select @@client_csname');
+    expect(sent(fake).at(-1)).toBe("print 'sybase_ase_node_csname:%1!', @@client_csname");
     expect(conn.charset).toBe('iso_1');
     await conn.close();
   });

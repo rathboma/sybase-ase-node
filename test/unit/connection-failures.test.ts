@@ -228,15 +228,13 @@ describe('a response that is not TDS', () => {
     other.destroy();
   });
 
-  it('no row for select @@client_csname (noexec, parseonly): the charset stays, the connection too', async () => {
+  it('nothing printed for @@client_csname (noexec, parseonly): the charset stays, the connection too', async () => {
     // Under `set noexec on` ASE runs nothing, and answers with a bare DONE (LIVE).
     const server = scripted(() => [doneBytes('le')]);
     const conn = await open(server);
     const heard = closes(conn);
-    expect(
-      (await conn.query("select name from sysobjects where name = 'char_convert'")).rows,
-    ).toEqual([]);
-    expect(sent(server).at(-1)).toBe('select @@client_csname');
+    expect((await conn.query('set noexec on\nset char_convert off')).rows).toEqual([]);
+    expect(sent(server).at(-1)).toBe("print 'sybase_ase_node_csname:%1!', @@client_csname");
     expect(conn.charset).toBe('utf8');
     expect(conn.state).toBe('ready');
     expect(heard).toEqual([]);

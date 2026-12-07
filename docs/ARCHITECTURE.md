@@ -258,7 +258,8 @@ enough. A side effect: `char` and `varchar` columns then arrive as
 `LONGCHAR` with their max length scaled by the charset expansion factor. If
 the server refuses the client charset, the session follows the server's
 (ENVCHANGE with an empty new value), and after `set char_convert` it asks
-`@@client_csname` (D26). A charset name resolves to a codec once per session
+`@@client_csname`, with `print` so that chained mode on 15.7 opens no
+transaction (D26). A charset name resolves to a codec once per session
 (`src/session/charsets.ts`): the `codec` hook first, then the built-in ones
 (`utf8`, `iso_1`, `ascii_8`, `ascii_7`, `src/charset/index.ts`, and every
 other single-byte charset from ASE's own tables, recorded on the wire,
