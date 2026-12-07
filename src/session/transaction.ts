@@ -9,8 +9,8 @@
 // refused once the transaction is over, so none runs outside it unawares.
 
 import { AseError, ServerError } from '../errors.ts';
-import type { SessionAccess } from '../session-access.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
+import type { SessionAccess } from './access.ts';
 import type { Session, WaitOptions } from './session.ts';
 
 /**
@@ -60,10 +60,6 @@ export interface TransactionState {
   savepoints: number;
 }
 
-function stateOf(session: Session): TransactionState {
-  return session.transactionState;
-}
-
 /**
  * Runs the SQL `build` makes when the request's turn comes; resolves once
  * its response is in. When the transaction ended with it, the session's
@@ -75,13 +71,13 @@ async function run(
   options: WaitOptions = {},
 ): Promise<void> {
   await session.executeAtTurn<never>(build, options).collect();
-  if (!session.inTransaction) stateOf(session).restoreIsolation = false;
+  if (!session.inTransaction) session.transactionState.restoreIsolation = false;
 }
 
 /** `begin tran`, at `isolationLevel` when given. */
 function beginSql(session: Session, isolationLevel: IsolationLevel | undefined): string {
   if (isolationLevel === undefined) return 'begin tran';
-  const state = stateOf(session);
+  const state = session.transactionState;
   if (isolationLevel !== session.config.isolationLevel) state.restoreIsolation = true;
   return `set transaction isolation level ${isolationLevel}\nbegin tran`;
 }
@@ -93,14 +89,14 @@ function beginSql(session: Session, isolationLevel: IsolationLevel | undefined):
  * transaction, in chained mode on 15.7 either (LIVE).
  */
 function commitSql(session: Session): string {
-  if (!stateOf(session).restoreIsolation) return 'commit tran';
+  if (!session.transactionState.restoreIsolation) return 'commit tran';
   const level = session.config.isolationLevel;
   return `commit tran\nif @@trancount = 0 set transaction isolation level ${level}`;
 }
 
 /** `rollback tran`, then the session's isolation level back if a transaction changed it. */
 function rollbackSql(session: Session): string {
-  if (!stateOf(session).restoreIsolation) return 'rollback tran';
+  if (!session.transactionState.restoreIsolation) return 'rollback tran';
   return `rollback tran\nset transaction isolation level ${session.config.isolationLevel}`;
 }
 
@@ -160,7 +156,7 @@ export function saveTransaction(
  */
 export async function resetSession(session: Session, database: string): Promise<void> {
   await session.drain();
-  const state = stateOf(session);
+  const state = session.transactionState;
   const rollback = session.inTransaction || state.restoreIsolation;
   const use = database !== '' && session.database !== database;
   if (session.state === 'closed' || !(rollback || use)) return;
@@ -251,14 +247,6 @@ export interface TransactionLock {
   running: boolean;
 }
 
-/** What the steps of `runTransaction` need of the handle it runs on. */
-interface TransactionHost<C> {
-  /** The session, for a request; throws once the handle can't be used (a released pooled one). */
-  live(): Session;
-  /** The connection to give `fn`: scoped to `scope`. */
-  open(scope: TransactionScope): C;
-}
-
 /**
  * Runs `fn` in a transaction (`conn.transaction(fn)`): begins one, runs
  * `fn` with a connection scoped to it, and commits once `fn` resolves, or
@@ -301,8 +289,7 @@ export async function runTransaction<C, T>(
       "a nested transaction can't have an isolation level of its own: set it on the outer one",
     );
   }
-  const host: TransactionHost<C> = { live: () => access.live(), open };
-  const session = host.live();
+  const session = access.live();
   parent?.checkActive();
   const owner: TransactionLock = parent ?? lock;
   if (owner.running) {
@@ -317,15 +304,16 @@ export async function runTransaction<C, T>(
   owner.running = true;
   try {
     return await (parent === undefined
-      ? topLevel(host, session, fn, isolationLevel)
-      : nested(host, parent, fn));
+      ? topLevel(access, open, session, fn, isolationLevel)
+      : nested(access, open, parent, fn));
   } finally {
     owner.running = false;
   }
 }
 
 async function topLevel<C, T>(
-  host: TransactionHost<C>,
+  access: SessionAccess,
+  open: (scope: TransactionScope) => C,
   session: Session,
   fn: (connection: C) => Promise<T>,
   isolationLevel: IsolationLevel | undefined,
@@ -345,16 +333,16 @@ async function topLevel<C, T>(
     });
   } catch (error) {
     // Cancelled or failed after the server began it: don't leave it open.
-    if (began && session.inTransaction) await undo(host, undefined);
+    if (began && session.inTransaction) await undo(access, undefined);
     throw error;
   }
 
   const scope = new TransactionScope(undefined);
-  const value = await runIn(host, scope, fn, undefined);
+  const value = await runIn(access, open, scope, fn, undefined);
 
   let wasOpen = false;
   try {
-    await run(host.live(), () => {
+    await run(access.live(), () => {
       wasOpen = session.inTransaction;
       return commitSql(session);
     });
@@ -367,7 +355,7 @@ async function topLevel<C, T>(
         { cause: error },
       );
     }
-    await undo(host, undefined);
+    await undo(access, undefined);
     throw error;
   }
   if (!wasOpen) {
@@ -380,7 +368,7 @@ async function topLevel<C, T>(
     );
   }
   if (session.inTransaction) {
-    await undo(host, undefined);
+    await undo(access, undefined);
     throw new AseError(
       'ETRANSACTION',
       'a transaction was still open after the commit: the function began one (begin tran) it did not end, ' +
@@ -391,12 +379,13 @@ async function topLevel<C, T>(
 }
 
 async function nested<C, T>(
-  host: TransactionHost<C>,
+  access: SessionAccess,
+  open: (scope: TransactionScope) => C,
   parent: TransactionScope,
   fn: (connection: C) => Promise<T>,
 ): Promise<T> {
-  const session = host.live();
-  const state = stateOf(session);
+  const session = access.live();
+  const state = session.transactionState;
   state.savepoints += 1;
   const savepoint = `sybase_ase_node_sp_${state.savepoints}`;
   await run(session, () => `save tran ${savepoint}`, {
@@ -404,8 +393,8 @@ async function nested<C, T>(
   });
 
   const scope = new TransactionScope(parent);
-  const value = await runIn(host, scope, fn, savepoint);
-  await host.live().drain();
+  const value = await runIn(access, open, scope, fn, savepoint);
+  await access.live().drain();
   if (session.state !== 'closed' && !session.inTransaction) {
     throw new AseError(
       'ETRANSACTION',
@@ -424,22 +413,23 @@ async function nested<C, T>(
  * ({@link undo}) and that rejects.
  */
 async function runIn<C, T>(
-  host: TransactionHost<C>,
+  access: SessionAccess,
+  open: (scope: TransactionScope) => C,
   scope: TransactionScope,
   fn: (connection: C) => Promise<T>,
   savepoint: string | undefined,
 ): Promise<T> {
   let value: T;
   try {
-    value = await fn(host.open(scope));
+    value = await fn(open(scope));
   } catch (error) {
     scope.active = false;
-    await undo(host, savepoint);
+    await undo(access, savepoint);
     throw error;
   }
   scope.active = false;
   if (scope.running) {
-    await undo(host, savepoint);
+    await undo(access, savepoint);
     throw new AseError(
       'ETRANSACTION',
       'the function returned while a transaction() nested in it was still running: await it; ' +
@@ -456,11 +446,11 @@ async function runIn<C, T>(
  * back the whole transaction instead, so nothing of `fn`'s is ever
  * committed. When even that fails, the connection is closed: the server
  * rolls back what was open on a disconnect. Nothing is sent once the
- * connection can't be used through `host` (a pooled one released: the
+ * connection can't be used through `access` (a pooled one released: the
  * pool's reset rolls back). Never throws.
  */
-async function undo<C>(host: TransactionHost<C>, savepoint: string | undefined): Promise<void> {
-  const session = owned(host);
+async function undo(access: SessionAccess, savepoint: string | undefined): Promise<void> {
+  const session = owned(access);
   if (session === undefined) return;
   if (savepoint !== undefined) {
     try {
@@ -474,10 +464,10 @@ async function undo<C>(host: TransactionHost<C>, savepoint: string | undefined):
     }
   }
   try {
-    if (owned(host) === undefined) return;
+    if (owned(access) === undefined) return;
     await run(session, () => rollbackSql(session));
   } catch (error) {
-    if (owned(host) !== undefined && session.state !== 'closed') {
+    if (owned(access) !== undefined && session.state !== 'closed') {
       session.destroy(
         new AseError(
           'ETRANSACTION',
@@ -489,10 +479,10 @@ async function undo<C>(host: TransactionHost<C>, savepoint: string | undefined):
   }
 }
 
-/** The session, while the connection can still be used through `host`. */
-function owned<C>(host: TransactionHost<C>): Session | undefined {
+/** The session, while the connection can still be used through `access`. */
+function owned(access: SessionAccess): Session | undefined {
   try {
-    return host.live();
+    return access.live();
   } catch {
     return undefined;
   }

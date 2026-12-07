@@ -29,6 +29,7 @@ import type {
   Row,
   TransactionOptions,
 } from './result.ts';
+import type { SessionAccess } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
 import {
@@ -52,7 +53,6 @@ import {
   saveTransaction,
   type TransactionScope,
 } from './session/transaction.ts';
-import type { SessionAccess } from './session-access.ts';
 import {
   type BoundParameter,
   bindParameters,

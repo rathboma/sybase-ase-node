@@ -4,9 +4,9 @@
 // and a pooled one's (refused once released) differ only here. Prepared
 // statements and transactions made through a handle run through its access.
 
-import type { PingOptions, QueryResult, RequestOptions } from './result.ts';
-import type { ResultOptions, Session, WaitOptions } from './session/session.ts';
-import type { TransactionScope } from './session/transaction.ts';
+import type { PingOptions, QueryResult, RequestOptions } from '../result.ts';
+import type { ResultOptions, Session, WaitOptions } from './session.ts';
+import type { TransactionScope } from './transaction.ts';
 
 export interface SessionAccess {
   /**

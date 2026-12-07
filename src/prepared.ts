@@ -5,9 +5,9 @@
 
 import { AseError } from './errors.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
+import type { SessionAccess } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import type { Prepared, ResultOptions, Session } from './session/session.ts';
-import type { SessionAccess } from './session-access.ts';
 import type { Params } from './sql/placeholders.ts';
 import { bindPrepared, type PreparedText } from './sql/prepared.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
