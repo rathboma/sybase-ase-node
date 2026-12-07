@@ -88,6 +88,12 @@ export interface ConnectOptions {
   readonly appName?: string | undefined;
   /** Shown in `sysprocesses.hostname`. Default: this machine's host name. */
   readonly clientHostName?: string | undefined;
+  /**
+   * Shown in `sysprocesses.hostprocess`, at most 30 bytes. Default: this
+   * process's id. An app that serves many users over its connections (a
+   * GUI's tabs, a web backend) can say which one each is for.
+   */
+  readonly clientProcessId?: string | undefined;
   /** Language for server messages. Default: the login's default language. */
   readonly language?: string | undefined;
   /**
@@ -287,6 +293,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkOptionalString('database', options.database);
   checkOptionalString('appName', options.appName);
   checkOptionalString('clientHostName', options.clientHostName);
+  checkOptionalString('clientProcessId', options.clientProcessId);
   checkOptionalString('language', options.language);
   checkObject('session', session);
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
@@ -326,7 +333,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     database: options.database || undefined,
     appName: options.appName ?? DEFAULT_APP_NAME,
     hostName: options.clientHostName ?? hostname(),
-    hostProcess: String(process.pid),
+    hostProcess: options.clientProcessId ?? String(process.pid),
     language: options.language ?? '',
     // ASE's names are lowercase; ENVCHANGE and @@client_csname report them so.
     charset: charset.toLowerCase(),

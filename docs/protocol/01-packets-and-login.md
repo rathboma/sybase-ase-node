@@ -167,7 +167,7 @@ The "spike sends" column is what the spike sent (the golden capture). It is also
 | 61 | 1 | `lusernlen` | len | |
 | 62 | 30 | `lpw` | password, or **empty** when encrypting | Plaintext password. 30 bytes is also all ASE keeps of a password (§7.1) |
 | 92 | 1 | `lpwnlen` | len, or 0 | |
-| 93 | 30 | `lhostproc` | `String(process.pid)` | ASCII process id (`sysprocesses.hostprocess`) |
+| 93 | 30 | `lhostproc` | `clientProcessId`, default `String(process.pid)` | ASCII process id (`sysprocesses.hostprocess`) |
 | 123 | 1 | `lhplen` | len | |
 | 124 | 1 | `lint2` | **3** | 2 = big-endian (`TDS_INT2_LSB_HI`), 3 = little-endian (`TDS_INT2_LSB_LO`) |
 | 125 | 1 | `lint4` | **1** | 0 = big-endian (`TDS_INT4_LSB_HI`), 1 = little-endian (`TDS_INT4_LSB_LO`) |

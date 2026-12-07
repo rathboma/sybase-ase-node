@@ -76,6 +76,19 @@ describeIntegration('connect(), live', () => {
     expect(conn.database).toBe(database);
   });
 
+  it('clientHostName and clientProcessId show in sysprocesses', async () => {
+    const conn = await connected({
+      ...AS_TEST_USER,
+      clientHostName: 'gui-host',
+      clientProcessId: 'tab 3',
+    });
+    const { rows } = await conn.query<{ hostname: string; hostprocess: string }>(
+      'select hostname, hostprocess from master..sysprocesses where spid = @@spid',
+    );
+    expect(rows[0]?.hostname.trim()).toBe('gui-host');
+    expect(rows[0]?.hostprocess.trim()).toBe('tab 3');
+  });
+
   it('the spid is @@spid', async () => {
     const s = await session(AS_TEST_USER);
     expect(await global(s, 'spid')).toBe(String(s.spid));
