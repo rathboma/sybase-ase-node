@@ -34,7 +34,6 @@ import {
 } from '../protocol/requests/dynamic.ts';
 import {
   encodeLanguage,
-  encodeLanguageBatch,
   encodeLanguageWithParams,
 } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
@@ -77,7 +76,7 @@ import {
   type ParamInput,
 } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
-import { BatchTracker } from './batch.ts';
+import { BatchTracker, packBatch } from './batch.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
@@ -85,6 +84,7 @@ import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } fro
 import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
+import { StatementRegistry, type StatementState } from './statements.ts';
 import type { IsolationLevel } from './transaction.ts';
 
 /** Everything a session needs, defaults applied (see `ConnectOptions` for the meanings). */
@@ -226,21 +226,6 @@ export interface PreparedExecRequest extends ResultOptions {
 }
 
 /** What the session knows of a statement it prepared. */
-interface StatementState {
-  /**
-   * The PARAMFMT the last execution sent, once it went through without
-   * an error: the server's for the statement, which the next execution
-   * may then leave out (03 §4.1).
-   */
-  lastFormat: Buffer | undefined;
-}
-
-/**
- * Statement ids: this, then a number never used before on the session,
- * so an id is never reused even when a statement's fate is unknown.
- */
-const STATEMENT_PREFIX = 'ase_node_s';
-
 /** "Prepared statement ... does not exist" (LIVE). */
 const NO_SUCH_STATEMENT = 590;
 
@@ -604,10 +589,8 @@ export class Session {
   private granted: Capabilities = { request: new Set(), response: new Set() };
   /** The probes sent after cancels so far: the next one's number is one more. */
   private syncProbes = 0;
-  /** The statements prepared on this session and not deallocated, by id. */
-  private readonly statements = new Map<string, StatementState>();
-  /** The statements prepared so far: the next one's id has one more. */
-  private statementCount = 0;
+  /** The statements prepared on this session and not deallocated. */
+  private readonly statements = new StatementRegistry();
 
   /**
    * Takes over `stream`. Use {@link openSession}, which also logs in.
@@ -964,7 +947,7 @@ export class Session {
    * in the background, whatever that answers.
    */
   async prepare(request: PrepareRequest): Promise<Prepared> {
-    const id = `${STATEMENT_PREFIX}${++this.statementCount}`;
+    const id = this.statements.newId();
     let params: readonly ParamFormat[] = [];
     let formatSeen = false;
     let sent = false;
@@ -975,7 +958,7 @@ export class Session {
         this.config.byteOrder,
         this.wideDynamic(),
       );
-      this.statements.set(id, { lastFormat: undefined });
+      this.statements.add(id);
       sent = true;
       return payload;
     };
@@ -1042,12 +1025,11 @@ export class Session {
         wide: this.wideDynamic(),
       };
       format = encoded.length === 0 ? undefined : encodeExecFormat(encoded, options);
-      const suppress =
-        format !== undefined &&
-        granted.has(RequestCapability.REQ_DYNAMIC_SUPPRESS_PARAMFMT) &&
-        state.lastFormat?.equals(format) === true;
-      // Until this execution is known to have gone through, the server's may be another.
-      state.lastFormat = undefined;
+      const suppress = this.statements.sending(
+        state,
+        format,
+        granted.has(RequestCapability.REQ_DYNAMIC_SUPPRESS_PARAMFMT),
+      );
       return encodeDynamicExec(id, encoded, { ...options, suppressFormat: suppress, format });
     };
     const observe = (token: Token): void => {
@@ -1059,13 +1041,8 @@ export class Session {
       if (message !== undefined && isErrorMessage(message)) failed = true;
     };
     const settled = (error: unknown): void => {
-      if (
-        error === undefined &&
-        !failed &&
-        state !== undefined &&
-        this.statements.get(id) === state
-      ) {
-        state.lastFormat = format;
+      if (error === undefined && !failed && state !== undefined) {
+        this.statements.succeeded(id, state, format);
       }
     };
     return this.stream<R>(encode, undefined, request, { observe, settled });
@@ -1081,15 +1058,15 @@ export class Session {
   deallocate(id: string, options: WaitOptions = {}): Promise<void> {
     let state: StatementState | undefined;
     const encode = (): Buffer => {
-      state = this.statements.get(id);
-      this.statements.delete(id);
+      state = this.statements.take(id);
       return encodeDynamicDealloc(id, this.config.byteOrder, this.wideDynamic());
     };
     return this.stream<never>(encode, undefined, { ...options, errors: 'throw' })
       .collect()
       .then(noop, (error: unknown) => {
         if (error instanceof ServerError && error.number === NO_SUCH_STATEMENT) return;
-        if (state !== undefined && this.currentState !== 'closed') this.statements.set(id, state);
+        if (state !== undefined && this.currentState !== 'closed')
+          this.statements.restore(id, state);
         throw error;
       });
   }
@@ -1101,7 +1078,7 @@ export class Session {
    */
   async deallocateAll(): Promise<void> {
     await this.drain();
-    for (const id of [...this.statements.keys()]) await this.deallocate(id);
+    for (const id of this.statements.ids()) await this.deallocate(id);
   }
 
   /** Statement `id` is prepared on this session and hasn't been deallocated, as far as it knows. */
@@ -1111,7 +1088,7 @@ export class Session {
 
   /** The ids of the statements prepared on this session that haven't been deallocated. */
   get preparedStatements(): readonly string[] {
-    return [...this.statements.keys()];
+    return this.statements.ids();
   }
 
   /** DYNAMIC2 where the server granted WIDETABLE, which lets the client send it (01 §5.2). */
@@ -1151,30 +1128,9 @@ export class Session {
         encodeText: charset.encode,
         allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
       };
-      // A request fits in one packet, or holds one row (D47, 03 §2.4):
-      // ASE 15.7 reads the packets after the one where a row stopped the
-      // batch as requests of their own, so row data there could run as SQL.
-      const room = this.currentPacketSize - HEADER_LENGTH;
-      const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
-      const payloads: Buffer[] = [];
-      starts = [];
-      let first = 0;
-      while (first < encoded.rows.length) {
-        let end = first + 1;
-        let size = header + 1 + (encoded.rows[first] as Buffer).length;
-        while (end < encoded.rows.length) {
-          size += 1 + (encoded.rows[end] as Buffer).length;
-          if (size > room) break;
-          end += 1;
-        }
-        starts.push(first);
-        payloads.push(
-          encodeLanguageBatch(text, encoded.formats, encoded.rows.slice(first, end), options),
-        );
-        first = end;
-      }
-      starts.push(first);
-      return payloads;
+      const packed = packBatch(text, encoded, options, this.currentPacketSize - HEADER_LENGTH);
+      starts = packed.starts;
+      return packed.payloads;
     };
     const hooks: BatchHooks = {
       observe: (token) => tracker.push(token),
