@@ -11,7 +11,8 @@ import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
-import { BatchTracker } from '../../../src/session/batch.ts';
+import { BatchTracker, packBatch } from '../../../src/session/batch.ts';
+import type { EncodedRows } from '../../../src/types/param-batch.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import { splitBatchRequest } from '../../helpers/params.ts';
 import { doneBytes, eedBytes, parseTokens } from '../../helpers/tokens.ts';
@@ -275,5 +276,32 @@ describe('BatchTracker', () => {
     ]);
     expect(tracker.rowCounts).toEqual([]);
     expect(errorsOf(tracker)).toEqual([[undefined, 208]]);
+  });
+});
+
+describe('packBatch (D47, 03 §2.4)', () => {
+  const options = {
+    byteOrder: 'le' as const,
+    encodeText: (s: string) => Buffer.from(s),
+    allowWide: false,
+  };
+  const text = Buffer.from('insert t values (?)');
+  const encoded = (sizes: number[]): EncodedRows => ({
+    formats: [],
+    rows: sizes.map((n) => Buffer.alloc(n)),
+  });
+
+  it('fills each request up to the room, and says where each starts', () => {
+    expect(packBatch(text, encoded([]), options, 1000)).toEqual({ payloads: [], starts: [0] });
+    const { payloads, starts } = packBatch(text, encoded([100, 100, 100, 100, 100]), options, 250);
+    expect(starts).toEqual([0, 2, 4, 5]);
+    expect(payloads).toHaveLength(3);
+    expect(payloads.every((p) => p.length <= 250)).toBe(true);
+  });
+
+  it('gives a row bigger than the room a request of its own', () => {
+    const { payloads, starts } = packBatch(text, encoded([10, 5000, 10]), options, 1000);
+    expect(starts).toEqual([0, 1, 2, 3]);
+    expect(payloads[1]?.length).toBeGreaterThan(1000);
   });
 });

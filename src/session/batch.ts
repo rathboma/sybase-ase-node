@@ -32,6 +32,7 @@
 //   apart.
 
 import type { ServerMessage } from '../errors.ts';
+import { encodeLanguageBatch, type LanguageParamsOptions } from '../protocol/requests/language.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import {
   type DoneToken,
@@ -43,6 +44,7 @@ import {
 } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { BatchRowError } from '../result.ts';
+import type { EncodedRows } from '../types/param-batch.ts';
 import { isErrorMessage, serverMessage } from './messages.ts';
 
 /** "Command has been aborted": the server ran the row's statement and it failed. */
@@ -69,6 +71,41 @@ const NO_MESSAGE: ServerMessage = {
   message: 'the server reported an error without a message',
   line: 0,
 };
+
+/**
+ * The batch's rows packed into requests (03 §2.4, D47): each fits in a
+ * packet of `room` bytes of payload, or holds one row, when a row needs
+ * more. ASE 15.7 reads the packets after the one where a row stopped the
+ * batch as requests of their own, so row data there could run as SQL.
+ * `starts` holds the first row of each request, then the row count.
+ */
+export function packBatch(
+  text: Uint8Array,
+  encoded: EncodedRows,
+  options: LanguageParamsOptions,
+  room: number,
+): { payloads: Buffer[]; starts: number[] } {
+  const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
+  const payloads: Buffer[] = [];
+  const starts: number[] = [];
+  let first = 0;
+  while (first < encoded.rows.length) {
+    let end = first + 1;
+    let size = header + 1 + (encoded.rows[first] as Buffer).length;
+    while (end < encoded.rows.length) {
+      size += 1 + (encoded.rows[end] as Buffer).length;
+      if (size > room) break;
+      end += 1;
+    }
+    starts.push(first);
+    payloads.push(
+      encodeLanguageBatch(text, encoded.formats, encoded.rows.slice(first, end), options),
+    );
+    first = end;
+  }
+  starts.push(first);
+  return { payloads, starts };
+}
 
 /** Counts and errors by row, from the tokens of a batch's responses. */
 export class BatchTracker {
