@@ -17,10 +17,11 @@ import {
   Connection,
   ConnectionAccess,
   type ConnectionState,
+  executeInto,
   isolationOf,
   resultOptionsOf,
 } from './connection.ts';
-import { AseError, type ServerMessage } from './errors.ts';
+import { AseError } from './errors.ts';
 import type {
   BatchOptions,
   BatchResult,
@@ -29,14 +30,18 @@ import type {
   ProcedureResult,
   QueryResult,
   RequestOptions,
-  ResultEvent,
   Row,
   TransactionOptions,
 } from './result.ts';
 import { abortError, onAbort } from './session/abort.ts';
-import { ExecutionStream } from './session/execution.ts';
+import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './session/execution.ts';
 import type { ProcedureParams } from './session/procedure.ts';
-import { openSession, type Session, type SessionConfig } from './session/session.ts';
+import {
+  openSession,
+  type ResultOptions,
+  type Session,
+  type SessionConfig,
+} from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
@@ -506,21 +511,56 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
+    let resolved: ResultOptions;
     try {
-      this.checkRequest(sql, options);
+      if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+      resolved = resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
     }
-    return new PooledExecution<R>(
-      (signal) => this.acquire({ signal }),
+    const {
+      rowMode = this.config.session.rowMode,
+      highWaterMark = DEFAULT_HIGH_WATER_MARK,
+      errors = 'throw',
+      signal,
+    } = resolved;
+    // The execution is the caller's at once; the session it runs on comes
+    // later. Until then a cancel (the signal's too) stops waiting for a
+    // connection, and the request is never sent.
+    const waiting = new AbortController();
+    const execution = new ExecutionStream<R>(
+      { rowMode, highWaterMark, errors },
+      {
+        pause: noop,
+        resume: noop,
+        cancel: (reason) => {
+          waiting.abort(reason);
+          return undefined;
+        },
+      },
+    );
+    if (signal !== undefined) execution.watch(signal);
+    this.acquire({ signal: waiting.signal }).then(
       (connection) => {
+        if (waiting.signal.aborted) {
+          void connection.release();
+          return;
+        }
         this.executing.add(connection);
         // end() may have come between the hand-over and now.
         if (this.ended) this.abandon(connection);
-        return connection.execute<R>(sql as string, params, options);
+        // Back as soon as the connection is done with the request, read or
+        // not: what the reader hasn't taken yet waits in the execution.
+        // The reading's end waits for it, so a caller that read it finds it
+        // free: held first, as the call below may fail the execution at once.
+        execution.holdReadingUntil(execution.settled.then(() => connection.release()));
+        executeInto<R>(connection, sql, params, options, execution);
       },
-      options?.signal,
+      (error: unknown) => {
+        if (!waiting.signal.aborted) execution.fail(error);
+      },
     );
+    return execution;
   }
 
   /**
@@ -960,158 +1000,6 @@ export class PooledConnection extends Connection {
 
   protected override createAccess(): ConnectionAccess {
     return new PooledAccess(this, this.session, () => this.released !== undefined);
-  }
-}
-
-/**
- * The execution `pool.execute()` returns: it waits for a connection, then
- * is the connection's execution, and gives the connection back once the
- * connection is done with it.
- */
-class PooledExecution<R> implements Execution<R> {
-  private readonly started: Promise<Execution<R>>;
-  private readonly acquireAborter = new AbortController();
-  private inner: Execution<R> | undefined;
-  private connection: PooledConnection | undefined;
-  private consumer: string | undefined;
-  /** Cancelled before a connection came: what the reading ends with. */
-  private cancelled: AseError | undefined;
-  private stopping: Promise<void> | undefined;
-
-  constructor(
-    acquire: (signal: AbortSignal) => Promise<PooledConnection>,
-    run: (connection: PooledConnection) => Execution<R>,
-    signal: AbortSignal | undefined,
-  ) {
-    let acquireSignal = this.acquireAborter.signal;
-    try {
-      if (signal !== undefined)
-        acquireSignal = AbortSignal.any([checkSignal(signal), acquireSignal]);
-    } catch {
-      // A signal that is none: the execution itself fails with it, below.
-    }
-    this.started = acquire(acquireSignal).then((connection) => {
-      if (this.cancelled !== undefined) {
-        void connection.release();
-        throw this.cancelled;
-      }
-      this.connection = connection;
-      const inner = run(connection);
-      this.inner = inner;
-      // Back as soon as the connection is done with the request, read or
-      // not: what the reader hasn't taken yet waits in the execution.
-      if (inner instanceof ExecutionStream) void inner.settled.then(() => this.giveBack());
-      return inner;
-    });
-    this.started.catch(noop);
-  }
-
-  get messages(): readonly ServerMessage[] {
-    return this.inner?.messages ?? [];
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<ResultEvent<R>> {
-    this.claim('as an async iterable');
-    return this.iterate((inner) => inner[Symbol.asyncIterator]());
-  }
-
-  rows(): AsyncIterableIterator<R> {
-    this.claim('with rows()');
-    return this.iterate((inner) => inner.rows());
-  }
-
-  collect(): Promise<QueryResult<R>> {
-    try {
-      this.claim('with collect()');
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    return this.execution().then(async (inner) => {
-      try {
-        return await inner.collect();
-      } finally {
-        await this.giveBack();
-      }
-    });
-  }
-
-  cancel(): Promise<void> {
-    this.stopping ??= this.stop();
-    return this.stopping;
-  }
-
-  [Symbol.asyncDispose](): Promise<void> {
-    return this.cancel();
-  }
-
-  private async stop(): Promise<void> {
-    if (this.inner === undefined) {
-      this.cancelled = new AseError('ECANCEL', 'the request was cancelled');
-      this.acquireAborter.abort(this.cancelled);
-      await this.started.catch(noop);
-    }
-    if (this.inner !== undefined) await this.inner.cancel();
-    await this.giveBack();
-  }
-
-  /** The connection's execution, once there is one; rejects with why there is none. */
-  private async execution(): Promise<Execution<R>> {
-    try {
-      return await this.started;
-    } catch (error) {
-      throw this.cancelled ?? error;
-    }
-  }
-
-  private async giveBack(): Promise<void> {
-    await this.connection?.release();
-  }
-
-  private claim(how: string): void {
-    if (this.consumer !== undefined) {
-      throw new TypeError(
-        `this Execution is already being read ${this.consumer}: it can be read only once`,
-      );
-    }
-    this.consumer = how;
-  }
-
-  private iterate<T>(
-    open: (inner: Execution<R>) => AsyncIterableIterator<T>,
-  ): AsyncIterableIterator<T> {
-    let iterator: AsyncIterableIterator<T> | undefined;
-    let finished = false;
-    const finish = async (): Promise<void> => {
-      finished = true;
-      await this.giveBack();
-    };
-    const result: AsyncIterableIterator<T> = {
-      next: async (): Promise<IteratorResult<T>> => {
-        if (finished) return { done: true, value: undefined };
-        let step: IteratorResult<T>;
-        try {
-          iterator ??= open(await this.execution());
-          step = await iterator.next();
-        } catch (error) {
-          await finish();
-          throw error;
-        }
-        if (step.done === true) await finish();
-        return step;
-      },
-      return: async (): Promise<IteratorResult<T>> => {
-        if (!finished) {
-          finished = true;
-          void iterator?.return?.();
-          await this.cancel();
-        }
-        return { done: true, value: undefined };
-      },
-      [Symbol.asyncIterator]() {
-        return result;
-      },
-    };
-    return result;
   }
 }
 
