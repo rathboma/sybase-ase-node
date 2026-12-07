@@ -109,6 +109,17 @@ describeIntegration('set char_convert', () => {
     }
   });
 
+  it('with statistics time on: its number-0 messages aren’t taken for the charset', async () => {
+    const conn = await connect({ host, port, user, password, database });
+    open.push(conn);
+    await conn.query('set statistics time on');
+    await conn.query('set char_convert off');
+    await conn.query('set char_convert on');
+    expect(conn.state).toBe('ready');
+    expect(conn.charset).toBe('utf8');
+    expect((await conn.query("select 'é' as e")).rows).toEqual([{ e: 'é' }]);
+  });
+
   it('chained mode: the driver’s own charset check opens no transaction (15.7 begins one for a select)', async () => {
     const conn = await connect({
       host,

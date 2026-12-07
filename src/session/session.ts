@@ -303,7 +303,17 @@ const LOGOUT_GRACE_MS = 1000;
  * SQL that may change the session charset without a correct ENVCHANGE
  * (02 §5.1): after it, the session asks the server what the charset is.
  */
-const CHAR_CONVERT = /\bset\s+char_convert\b/i;
+// Comments may sit between `set` and `char_convert`; a match too many only
+// costs a round trip, as the check opens no transaction.
+const CHAR_CONVERT = /\bset(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*\n)+char_convert\b/i;
+
+/**
+ * What {@link Session.syncCharset} prints before `@@client_csname`: other
+ * informational messages have number 0 too (`set statistics time on`'s
+ * "Adaptive Server cpu time: 0 ms.", LIVE), so the answer is the one that
+ * starts with this.
+ */
+const CSNAME_MARKER = 'sybase_ase_node_csname:';
 
 /**
  * Opens a session: the stream, the login with the password encrypted
@@ -1493,7 +1503,8 @@ export class Session {
    * Switches to the charset the server says the session is in,
    * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). Asked
    * with `print`, not `select`: on ASE 15.7 in chained mode a select
-   * begins a transaction, and a print doesn't (LIVE). NULL, which prints
+   * begins a transaction, and a print doesn't (LIVE). The answer is the
+   * message that starts with {@link CSNAME_MARKER}. NULL, which prints
    * as NUL characters, means no conversion, so the server's own charset.
    * One the driver can't convert closes the session with `ECHARSET`, as
    * its ENVCHANGE would: nothing after could be read right.
@@ -1505,10 +1516,12 @@ export class Session {
    */
   private async syncCharset(): Promise<void> {
     this.charsetChanged = false;
-    const tokens = await this.language("print '%1!', @@client_csname");
-    const printed = serverMessages(tokens).find((m) => m.number === 0 && m.severity <= 10);
+    const tokens = await this.language(`print '${CSNAME_MARKER}%1!', @@client_csname`);
+    const printed = serverMessages(tokens).find(
+      (m) => m.number === 0 && m.severity <= 10 && m.message.startsWith(CSNAME_MARKER),
+    );
     if (printed === undefined) return;
-    const value = printed.message.replaceAll('\0', '').trim();
+    const value = printed.message.slice(CSNAME_MARKER.length).replaceAll('\0', '').trim();
     const name = value === '' ? this.serverCharset : value;
     if (name === undefined || name === this.currentCharset.name) return;
     try {

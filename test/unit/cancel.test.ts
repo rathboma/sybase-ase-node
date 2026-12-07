@@ -246,7 +246,10 @@ describe('cancelling a request in flight', () => {
     const fake = scripted((sql) => {
       if (sql.includes('waitfor')) return null;
       // NULL, which prints as NULs (LIVE): no conversion, the server's own charset.
-      return [eedBytes('le', { number: 0, severity: 10, message: '\0\0\0' }), doneBytes('le')];
+      return [
+        eedBytes('le', { number: 0, severity: 10, message: 'sybase_ase_node_csname:\0\0\0' }),
+        doneBytes('le'),
+      ];
     });
     const conn = await open(fake);
     expect(conn.charset).toBe('utf8');
@@ -254,7 +257,7 @@ describe('cancelling a request in flight', () => {
     await untilSent(fake);
     await conn.cancel();
     expect(await rejection(queried)).toMatchObject({ code: 'ECANCEL' });
-    expect(sent(fake).at(-1)).toBe("print '%1!', @@client_csname");
+    expect(sent(fake).at(-1)).toBe("print 'sybase_ase_node_csname:%1!', @@client_csname");
     expect(conn.charset).toBe('iso_1');
     await conn.close();
   });

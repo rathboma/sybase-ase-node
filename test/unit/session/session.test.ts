@@ -1266,8 +1266,18 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
               tokens.push(envChangeBytes('le', EnvChangeType.CHARSET, 'iso_1', ''));
             } else if (statement.startsWith('set char_convert ')) {
               this.actual = statement.slice('set char_convert '.length);
-            } else if (statement === "print '%1!', @@client_csname") {
-              tokens.push(eedBytes('le', { number: 0, severity: 10, message: this.actual }));
+            } else if (statement === "print 'sybase_ase_node_csname:%1!', @@client_csname") {
+              // As with `set statistics time on`: other number-0 messages around it (LIVE).
+              const stat = { number: 0, severity: 10, message: 'Adaptive Server cpu time: 0 ms.' };
+              tokens.push(
+                eedBytes('le', stat),
+                eedBytes('le', {
+                  number: 0,
+                  severity: 10,
+                  message: `sybase_ase_node_csname:${this.actual}`,
+                }),
+                eedBytes('le', stat),
+              );
             } else if (statement === 'select name') {
               const encoding = this.actual === 'utf8' ? 'utf8' : 'latin1';
               tokens.push(...textResult(Buffer.from('café', encoding)));
@@ -1316,7 +1326,9 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     const session = await openSession(config(server));
     await session.runSql('set char_convert off');
     await session.runSql('set char_convert utf8');
-    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
+    expect(server.requests().at(-1)?.toString()).toBe(
+      "print 'sybase_ase_node_csname:%1!', @@client_csname",
+    );
     expect(session.charset).toBe('utf8');
     expect(await rows(session, 'select name')).toEqual([['café']]);
     session.destroy();
@@ -1329,7 +1341,9 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     expect(session.charset).toBe('iso_1');
     // No ENVCHANGE for this one: only @@client_csname tells.
     await session.execute({ sql: 'set char_convert utf8' }).collect();
-    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
+    expect(server.requests().at(-1)?.toString()).toBe(
+      "print 'sybase_ase_node_csname:%1!', @@client_csname",
+    );
     expect(session.charset).toBe('utf8');
     expect(
       (await session.execute({ sql: 'select name', rowMode: 'array' }).collect()).rows,
@@ -1343,9 +1357,22 @@ describe('the session charset after set char_convert (02 §5.1)', () => {
     const heard: string[] = [];
     session.onMessage = (message) => heard.push(message.message);
     const result = await session.execute({ sql: 'set char_convert utf8' }).collect();
-    expect(server.requests().at(-1)?.toString()).toBe("print '%1!', @@client_csname");
+    expect(server.requests().at(-1)?.toString()).toBe(
+      "print 'sybase_ase_node_csname:%1!', @@client_csname",
+    );
     expect(result.messages).toEqual([]);
     expect(heard).toEqual([]);
+    session.destroy();
+  });
+
+  it('follows set char_convert with a comment before char_convert', async () => {
+    const server = new CharsetServer();
+    const session = await openSession(config(server));
+    await session.runSql('set char_convert off');
+    await session.runSql('set /* x */ char_convert utf8');
+    expect(server.requests().at(-1)?.toString()).toBe(
+      "print 'sybase_ase_node_csname:%1!', @@client_csname",
+    );
     session.destroy();
   });
 

@@ -234,7 +234,7 @@ describe('a response that is not TDS', () => {
     const conn = await open(server);
     const heard = closes(conn);
     expect((await conn.query('set noexec on\nset char_convert off')).rows).toEqual([]);
-    expect(sent(server).at(-1)).toBe("print '%1!', @@client_csname");
+    expect(sent(server).at(-1)).toBe("print 'sybase_ase_node_csname:%1!', @@client_csname");
     expect(conn.charset).toBe('utf8');
     expect(conn.state).toBe('ready');
     expect(heard).toEqual([]);
