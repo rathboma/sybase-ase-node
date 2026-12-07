@@ -171,6 +171,18 @@ describe('resolveConfig', () => {
     );
   });
 
+  it('takes null as the default for the string and boolean options, as undefined', () => {
+    const config = resolveConfig({
+      ...BASE,
+      password: null as never,
+      appName: null as never,
+      language: null as never,
+      session: { chained: null as never, init: null as never },
+    });
+    expect(config).toMatchObject({ password: '', appName: 'sybase-ase-node', chained: false });
+    expect(resolveConfig({ ...BASE, session: null as never }).chained).toBe(false);
+  });
+
   it('treats an empty database or a blank init as none', () => {
     const config = resolveConfig({ ...BASE, database: '', session: { init: ' \n' } });
     expect(config.database).toBeUndefined();
@@ -201,6 +213,37 @@ describe('resolveConfig', () => {
       'a newPassword that is no string',
       { newPassword: 5 as never },
       /newPassword must be a string/,
+    ],
+    // ASE reads 0 as its 32 KB default (LIVE).
+    ['a textSize of 0', { textSize: 0 }, /textSize must be an integer from 1 to 2147483647, not 0/],
+    ['a password that is no string', { password: 123 as never }, /password must be a string/],
+    ['an appName that is no string', { appName: 123 as never }, /appName must be a string/],
+    [
+      'a clientHostName that is no string',
+      { clientHostName: {} as never },
+      /clientHostName must be a string/,
+    ],
+    ['a language that is no string', { language: 1 as never }, /language must be a string/],
+    ['a session that is no object', { session: 'x' as never }, /session must be an object/],
+    [
+      'a session.chained that is no boolean',
+      { session: { chained: 'no' as never } },
+      /session.chained must be a boolean/,
+    ],
+    [
+      'a session.quotedIdentifier that is no boolean',
+      { session: { quotedIdentifier: 1 as never } },
+      /session.quotedIdentifier must be a boolean/,
+    ],
+    [
+      'a session.ansiNull that is no boolean',
+      { session: { ansiNull: 'on' as never } },
+      /session.ansiNull must be a boolean/,
+    ],
+    [
+      'a session.init that is no string',
+      { session: { init: 5 as never } },
+      /session.init must be a string/,
     ],
     ['a tls that is neither', { tls: 'yes' as never }, /tls must be a boolean or options/],
     ['a null tls', { tls: null as never }, /tls must be a boolean or options/],

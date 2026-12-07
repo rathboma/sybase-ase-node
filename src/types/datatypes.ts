@@ -172,7 +172,8 @@ export function layoutOf(dataType: number): Layout | undefined {
 
 /**
  * The size of a value of each `fixed` datatype (02 §2.2). VOID has none:
- * it never carries a value, so it isn't here.
+ * it never carries a value, so it isn't here, and has no value reader
+ * either: ASE was never seen sending a VOID column (#94).
  */
 export const FIXED_LENGTHS: ReadonlyMap<number, number> = new Map([
   [DataType.INT1, 1],

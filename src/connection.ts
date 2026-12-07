@@ -73,7 +73,8 @@ export interface ConnectionEvents {
    * the socket failed (`ESOCKET`), the server sent something that isn't
    * TDS (`EPROTOCOL`) or a charset the driver can't convert (`ECHARSET`),
    * or it didn't acknowledge a cancel in time (`ECANCEL_TIMEOUT`). Emitted
-   * once, with the error the request in flight fails with.
+   * once, with the error the request in flight fails with (for
+   * `executeMany()`, a copy carrying `partial`, this one as its cause).
    */
   close: [error?: AseError];
   /**

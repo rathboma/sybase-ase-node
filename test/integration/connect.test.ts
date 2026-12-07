@@ -137,6 +137,17 @@ describeIntegration('connect(), live', () => {
     expect((await conn.query('select @@language l')).rows[0]).toEqual({ l: 'us_english' });
   });
 
+  it('a packet size the server refuses: ELOGIN 4002, with 4024’s reason in the message (#94)', async () => {
+    const error = await connect({ ...AS_TEST_USER, packetSize: 65_000 }).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error).toMatchObject({ code: 'ELOGIN', number: 4002 });
+    expect((error as Error).message).toMatch(/^Login failed: The packet size \(65000\)/);
+    expect((error as ServerError).messages.map((m) => m.number)).toEqual([4024, 4002]);
+  });
+
   it('a wrong password: ELOGIN with server message 4002', async () => {
     const error = await rejection(connect({ ...AS_TEST_USER, password: `${password}-wrong` }));
     expect(error).toBeInstanceOf(ServerError);

@@ -226,6 +226,24 @@ describeIntegration('executeMany()', () => {
     expect(await ids(conn, name)).toEqual([]);
   });
 
+  it('cut short by destroy(mine): rejects with a new error carrying partial; mine is left alone (#94)', async () => {
+    const conn = await connection();
+    const name = await table(conn, 'id int, v varchar(1000) null');
+    const rows = Array.from({ length: 20_000 }, (_, i) => [i, 'v'.repeat(100)]);
+    const closed: unknown[] = [];
+    conn.on('close', (error) => closed.push(error));
+    const mine = new AseError('ECLOSED', 'mine');
+    const batch = conn.executeMany(`insert ${name} values (?, ?)`, rows);
+    setTimeout(() => conn.destroy(mine), 30);
+    const error = (await rejection(batch)) as AseError;
+    expect(error).not.toBe(mine);
+    expect(error.cause).toBe(mine);
+    expect(error.partial).toBeDefined();
+    expect(mine.partial).toBeUndefined();
+    expect(closed).toEqual([mine]);
+    expect(closed[0]).not.toHaveProperty('partial');
+  });
+
   it('many rows go as several requests; an aborting error in one stops the ones after it', async () => {
     const conn = await connection();
     const name = await table(conn, 'id int, v varchar(1000) null');

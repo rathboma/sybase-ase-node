@@ -7,7 +7,7 @@ import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { describe, expect, expectTypeOf, it, onTestFinished } from 'vitest';
 import type { Connection } from '../../src/connection.ts';
 import type { QueryTraceContext } from '../../src/diagnostics.ts';
-import { type AseError, ServerError } from '../../src/errors.ts';
+import { AseError, ServerError } from '../../src/errors.ts';
 import { CANONICAL_CAPABILITIES, RequestCapability } from '../../src/protocol/capabilities.ts';
 import { PacketType } from '../../src/protocol/packet.ts';
 import { DoneStatus } from '../../src/protocol/tokens/done.ts';
@@ -333,6 +333,33 @@ describe('executeMany()', () => {
     expect(conn.state).toBe('ready');
     expect((await conn.executeMany('insert t values (?)', [[1]])).rowCounts).toEqual([1]);
     await conn.close();
+  });
+
+  it('cut short by destroy(error): a new error with partial, the caller’s own left alone', async () => {
+    let batches = 0;
+    const mine = new AseError('ECLOSED', 'mine');
+    let conn: Awaited<ReturnType<typeof open>> | undefined;
+    const server = scripted((_, message) => {
+      if (message.payload[5] !== 0x05) return [doneBytes('le')];
+      batches += 1;
+      if (batches === 2) {
+        setImmediate(() => conn?.destroy(mine));
+        return null;
+      }
+      return allRun(message);
+    }, granted);
+    conn = await open(server);
+    const closed: unknown[] = [];
+    conn.on('close', (error) => closed.push(error));
+    const rows = Array.from({ length: 2500 }, (_, i) => [i, 'x'.repeat(1000)]);
+    const error = (await rejection(conn.executeMany('insert t values (?, ?)', rows))) as AseError;
+    expect(error).not.toBe(mine);
+    expect(error).toMatchObject({ code: 'ECLOSED', message: 'mine' });
+    expect(error.cause).toBe(mine);
+    expect((error.partial as BatchResult).rowsRun).toBeGreaterThanOrEqual(1);
+    expect(mine.partial).toBeUndefined();
+    expect(Object.keys(mine)).not.toContain('partial');
+    expect(closed).toEqual([mine]);
   });
 
   it('is traced as the SQL given, on the query channel', async () => {
