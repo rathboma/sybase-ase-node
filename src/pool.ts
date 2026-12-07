@@ -6,6 +6,7 @@
 // runs one request at a time (ARCHITECTURE "Rule 2").
 
 import { EventEmitter } from 'node:events';
+import { checkObject, checkOneOf, checkOptionsObject } from './check.ts';
 import {
   type ConnectOptions,
   checkInteger,
@@ -17,6 +18,10 @@ import {
   Connection,
   ConnectionAccess,
   type ConnectionState,
+  checkBatchArgs,
+  checkFunction,
+  checkProcedureArgs,
+  checkSql,
   executeInto,
   isolationOf,
   resultOptionsOf,
@@ -40,7 +45,7 @@ import type { ProcedureParams } from './session/procedure.ts';
 import type { ResultOptions, Session, SessionConfig } from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
-import { isStatement, type Statement } from './sql/statement.ts';
+import type { Statement } from './sql/statement.ts';
 import { noop } from './util.ts';
 
 /**
@@ -150,9 +155,7 @@ export function createPool(options: PoolOptions): Pool {
 }
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {
-  if (typeof options !== 'object' || options === null) {
-    throw new TypeError('options must be an object');
-  }
+  checkObject('options', options);
   if ((options as ConnectOptions).signal !== undefined) {
     throw new TypeError('signal is not a pool option: pass one to acquire() or to a request');
   }
@@ -175,12 +178,7 @@ function resolvePoolConfig(options: PoolOptions): PoolConfig {
     options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
   );
   const maxLifetimeMs = checkTimeout('maxLifetimeMs', options.maxLifetimeMs ?? 0);
-  const validate = options.validate ?? 'never';
-  if (!VALIDATE_MODES.includes(validate)) {
-    throw new RangeError(
-      `validate must be one of ${VALIDATE_MODES.join(', ')}, not ${String(validate)}`,
-    );
-  }
+  const validate = checkOneOf('validate', options.validate ?? 'never', VALIDATE_MODES);
   const onRelease = options.onRelease ?? 'rollback';
   if (onRelease !== 'rollback' && onRelease !== 'none' && typeof onRelease !== 'function') {
     throw new RangeError(
@@ -306,9 +304,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   acquire(options?: AcquireOptions): Promise<PooledConnection> {
     let signal: AbortSignal | undefined;
     try {
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw new TypeError('options must be an object');
-      }
+      checkOptionsObject(options);
       signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
     } catch (error) {
       return Promise.reject(error);
@@ -362,7 +358,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     fn: (connection: PooledConnection) => Promise<T>,
     options?: AcquireOptions,
   ): Promise<T> {
-    if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+    checkFunction(fn);
     const connection = await this.acquire(options);
     try {
       return await fn(connection);
@@ -381,7 +377,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
     try {
-      if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+      checkFunction(fn);
       isolationOf(options);
     } catch (error) {
       return Promise.reject(error);
@@ -422,7 +418,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: RequestOptions,
   ): Promise<QueryResult<R>> {
     try {
-      this.checkRequest(sql, options);
+      this.checkRequest(sql, params, options);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -452,9 +448,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
     try {
-      if (typeof procedure !== 'string' || procedure === '') {
-        throw new TypeError('procedure must be the name of a procedure, a non-empty string');
-      }
+      checkProcedureArgs(procedure, options);
       resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return Promise.reject(error);
@@ -471,10 +465,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    */
   executeMany(sql: string, rows: readonly Params[], options?: BatchOptions): Promise<BatchResult> {
     try {
-      if (typeof sql !== 'string') throw new TypeError('sql must be a string');
-      if (!Array.isArray(rows)) {
-        throw new TypeError('rows must be an array of rows of values: arrays, or objects');
-      }
+      checkBatchArgs(sql, rows);
       resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return Promise.reject(error);
@@ -510,7 +501,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
     let resolved: ResultOptions;
     try {
-      if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+      checkSql(sql, params);
       resolved = resultOptionsOf(options, this.config.session.types);
     } catch (error) {
       return ExecutionStream.failed<R>(error);
@@ -923,8 +914,8 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   }
 
   /** Throws what a request with these arguments would fail with before it is sent, so no connection is taken for it. */
-  private checkRequest(sql: unknown, options: RequestOptions | undefined): void {
-    if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+  private checkRequest(sql: unknown, params: unknown, options: RequestOptions | undefined): void {
+    checkSql(sql, params);
     resultOptionsOf(options, this.config.session.types);
   }
 
@@ -1010,8 +1001,6 @@ function acquireOptions(options: RequestOptions | undefined): AcquireOptions | u
 function isClosed(session: Session): boolean {
   return session.state === 'closed';
 }
-
-const SQL_TYPE_ERROR = 'sql must be a string, or a Statement from the sql tag';
 
 function endedError(): AseError {
   return new AseError('ECLOSED', 'the pool has been ended');

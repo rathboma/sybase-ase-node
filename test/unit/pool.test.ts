@@ -17,6 +17,7 @@ import { DoneStatus } from '../../src/protocol/tokens/done.ts';
 import { EnvChangeType } from '../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../src/protocol/tokens/loginack.ts';
+import { sql } from '../../src/sql/statement.ts';
 import { optionInfo, rejection, sent } from '../helpers/connections.ts';
 import {
   type FakeServer,
@@ -605,6 +606,12 @@ describe('what the review found (M8)', () => {
     await expect(pool.executeMany('x', {} as never)).rejects.toBeInstanceOf(TypeError);
     await expect(pool.execute({} as never).collect()).rejects.toBeInstanceOf(TypeError);
     await expect(pool.transaction('x' as never)).rejects.toBeInstanceOf(TypeError);
+    await expect(pool.query(sql`select 1`, [1] as never)).rejects.toThrow(
+      'a Statement carries its own parameters',
+    );
+    await expect(pool.callProcedure('p', undefined, { recompile: 'x' as never })).rejects.toThrow(
+      'options.recompile must be a boolean',
+    );
     expect(made).toHaveLength(0);
     await pool.end();
   });

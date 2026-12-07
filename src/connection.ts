@@ -2,6 +2,7 @@
 // the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
+import { checkOptionsObject } from './check.ts';
 import {
   type ConnectOptions,
   checkErrorMode,
@@ -413,19 +414,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     params: Params | undefined,
     options: RequestOptions | undefined,
   ): [string, SqlRequest] {
-    let text: string;
-    let values: Params | undefined = params;
-    if (typeof sql === 'string') {
-      text = sql;
-    } else if (isStatement(sql)) {
-      if (params !== undefined) {
-        throw new TypeError('a Statement carries its own parameters: leave params out');
-      }
-      text = sql.sql;
-      values = sql.params;
-    } else {
-      throw new TypeError('sql must be a string, or a Statement from the sql tag');
-    }
+    checkSql(sql, params);
+    const [text, values] = typeof sql === 'string' ? [sql, params] : [sql.sql, sql.params];
     const resultOptions = this.access.resultOptions(options);
     const bound = values === undefined ? undefined : bindParameters(text, values);
     return [
@@ -506,13 +496,8 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let session: Session;
     try {
       session = this.access.forRequest();
-      if (typeof procedure !== 'string' || procedure === '') {
-        throw new TypeError('procedure must be the name of a procedure, a non-empty string');
-      }
+      checkProcedureArgs(procedure, options);
       const recompile = options?.recompile;
-      if (recompile !== undefined && typeof recompile !== 'boolean') {
-        throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
-      }
       request = {
         procedure,
         params: bindProcedureParams(params),
@@ -646,10 +631,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let session: Session;
     try {
       session = this.access.forRequest();
-      if (typeof sql !== 'string') throw new TypeError('sql must be a string');
-      if (!Array.isArray(rows)) {
-        throw new TypeError('rows must be an array of rows of values: arrays, or objects');
-      }
+      checkBatchArgs(sql, rows);
       const resultOptions = this.access.resultOptions(options);
       if (rows.length === 0) return Promise.resolve(emptyBatch());
       const bind = parameterBinder(sql);
@@ -866,7 +848,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   transaction<T>(fn: (tx: Connection) => Promise<T>, options?: TransactionOptions): Promise<T> {
     try {
-      if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+      checkFunction(fn);
       const isolationLevel = isolationOf(options);
       const { access } = this;
       const open = (scope: TransactionScope): Connection =>
@@ -1125,20 +1107,57 @@ function ownedByTransaction(what: string, instead: string): AseError {
   );
 }
 
+/**
+ * Throws a `TypeError` unless `sql` is a string, or a `Statement` from the
+ * `sql` tag without `params` (it carries its own).
+ */
+export function checkSql(sql: unknown, params: unknown): asserts sql is string | Statement {
+  if (typeof sql === 'string') return;
+  if (!isStatement(sql)) {
+    throw new TypeError('sql must be a string, or a Statement from the sql tag');
+  }
+  if (params !== undefined) {
+    throw new TypeError('a Statement carries its own parameters: leave params out');
+  }
+}
+
+/** Throws a `TypeError` unless `procedure` is a non-empty string and `options.recompile` a boolean, if given. */
+export function checkProcedureArgs(
+  procedure: unknown,
+  options: ProcedureOptions | undefined,
+): void {
+  if (typeof procedure !== 'string' || procedure === '') {
+    throw new TypeError('procedure must be the name of a procedure, a non-empty string');
+  }
+  const recompile = options?.recompile;
+  if (recompile !== undefined && typeof recompile !== 'boolean') {
+    throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
+  }
+}
+
+/** Throws a `TypeError` unless `executeMany()` got SQL text and an array of rows. */
+export function checkBatchArgs(sql: unknown, rows: unknown): void {
+  if (typeof sql !== 'string') throw new TypeError('sql must be a string');
+  if (!Array.isArray(rows)) {
+    throw new TypeError('rows must be an array of rows of values: arrays, or objects');
+  }
+}
+
+/** Throws a `TypeError` unless `fn` is a function. */
+export function checkFunction(fn: unknown): void {
+  if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+}
+
 /** `options.isolationLevel`, checked. */
 export function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
-  if (options !== undefined && (typeof options !== 'object' || options === null)) {
-    throw new TypeError('options must be an object');
-  }
+  checkOptionsObject(options);
   const level = options?.isolationLevel;
   return level === undefined ? undefined : checkIsolationLevel('isolationLevel', level);
 }
 
 /** `options.signal` and `options.timeoutMs`, checked. */
 function waitOptions(options: PingOptions | undefined): PingOptions {
-  if (options !== undefined && (typeof options !== 'object' || options === null)) {
-    throw new TypeError('options must be an object');
-  }
+  checkOptionsObject(options);
   const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
   const timeoutMs =
     options?.timeoutMs === undefined ? undefined : checkTimeout('timeoutMs', options.timeoutMs);
