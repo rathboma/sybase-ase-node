@@ -38,20 +38,16 @@ import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import {
-  DoneStatus,
   type DoneToken,
   hasError,
   hasMore,
   inTransaction,
   isAttentionAck,
-  TranState,
 } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
-import { TokenCode } from '../protocol/tokens/index.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
-import type { RowToken } from '../protocol/tokens/row.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import type {
   BatchResult,
@@ -74,6 +70,7 @@ import {
 } from '../types/param-encoder.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
 import { BatchTracker, packBatch } from './batch.ts';
+import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionControl, ExecutionStream } from './execution.ts';
@@ -426,7 +423,7 @@ interface PendingResponse {
   /** A transaction was open when the request was sent. */
   readonly inTransaction: boolean;
   /** The cancel under way, once an attention has been sent for it. */
-  attention: Attention | undefined;
+  attention: Cancel | undefined;
   /**
    * While the session opens, the messages of the message being read: one
    * that ends without a final DONE may be a failed login script's (01
@@ -457,52 +454,8 @@ interface Turn {
   readonly unread: () => boolean;
 }
 
-/**
- * A cancel on the wire (03 §8): the attention has been sent, and the
- * response is read and dropped up to the server's acknowledgement; then
- * probes go out until one is answered, which puts the connection back in
- * step whatever the server made of the attention (03 §8.4).
- */
-interface Attention {
-  /** What the request fails with once the cancel is over. */
-  readonly reason: AseError;
-  /** Closes the connection if the cancel takes too long. */
-  readonly timer: NodeJS.Timeout | undefined;
-  /** The acknowledgement is in: a DONE with ATTN, or a packet with ATTNACK. */
-  acked: boolean;
-  /** The DONE that acknowledged, which says what became of the transaction (03 §8.3). */
-  ack: DoneToken | undefined;
-  /**
-   * Why the message being read can't be parsed, once it can't: the rest
-   * of it is only looked at for the acknowledgement at its end (03 §8.1).
-   */
-  unreadable: unknown;
-  /** The probes sent since, by their numbers: each one's answer names it. */
-  readonly probes: number[];
-  /** The probe the message being read answers, if it answers one. */
-  answer: number | undefined;
-  /** Once a probe has been answered: the answers still due to the probes sent after it. */
-  remaining: number | undefined;
-}
-
-/**
- * The most probes one cancel sends before the connection is given up:
- * the servers needed three at most (03 §8.4).
- */
-const MAX_SYNC_PROBES = 6;
-
-/**
- * A probe is `select @sybase_ase_node_sync_<n>`: a variable never
- * declared, so the server answers with error 137 naming it and runs
- * nothing. It does so whatever the session's state (`set noexec on`,
- * chained mode, a transaction, which stays as it was), which no
- * statement that has to run can promise (LIVE, 03 §8.4).
- */
-const SYNC_VARIABLE = '@sybase_ase_node_sync_';
-const UNDECLARED_VARIABLE = 137;
 /** EED: the password has expired, but the login is allowed, to change it (01 §7.4). */
 const PASSWORD_EXPIRED = 4022;
-const SYNC_ANSWER = new RegExp(`${SYNC_VARIABLE}(\\d+)`);
 
 export class Session {
   /**
@@ -1348,21 +1301,12 @@ export class Session {
     const pending = this.pending;
     if (pending === undefined || pending.turn !== turn || pending.attention !== undefined) return;
     if (this.transport.closed) return;
-    const { cancelTimeoutMs } = this.config;
-    const giveUp = (): void => {
-      const late = `the server did not acknowledge the cancel within ${cancelTimeoutMs} ms, so the connection was closed`;
-      this.destroy(new AseError('ECANCEL_TIMEOUT', late, { cause: reason }));
-    };
-    pending.attention = {
-      reason,
-      timer: cancelTimeoutMs > 0 ? setTimeout(giveUp, cancelTimeoutMs) : undefined,
-      acked: false,
-      ack: undefined,
-      unreadable: undefined,
-      probes: [],
-      answer: undefined,
-      remaining: undefined,
-    };
+    pending.attention = new Cancel(reason, {
+      byteOrder: this.config.byteOrder,
+      timeoutMs: this.config.cancelTimeoutMs,
+      onTimeout: (error) => this.destroy(error),
+      probe: () => this.probe(),
+    });
     if (this.currentState === 'busy') this.setState('cancelling');
     this.transport.attention();
     // The acknowledgement comes after whatever the execution left unread.
@@ -1665,45 +1609,28 @@ export class Session {
     const { parser } = this;
     pending.tail = messageTail(pending.tail, packet.payload);
     if (pending.attention !== undefined && (packet.status & PacketStatus.ATTNACK) !== 0) {
-      // The spec's acknowledgement, which ASE never sends (01 §10).
-      pending.attention.acked = true;
+      pending.attention.packetAcked();
     }
-    if (pending.attention?.unreadable === undefined) {
+    if (pending.attention === undefined || pending.attention.parsing) {
       try {
         parser.push(packet.payload);
         this.readTokens(pending);
         if (packet.eom) parser.endMessage();
       } catch (error) {
-        // A response being dropped may not parse to its end: ASE cuts a
-        // text value it was converting short, and what follows it in the
-        // message is out of place (03 §8.1). Anything else must parse.
-        const attention = pending.attention;
-        if (attention === undefined || attention.probes.length > 0) throw error;
-        attention.unreadable = error;
+        // A response being dropped may not parse to its end (03 §8.1).
+        if (pending.attention?.unparsable(error) !== true) throw error;
       }
     }
     if (!packet.eom) return;
 
     const attention = pending.attention;
-    if (attention !== undefined && attention.probes.length === 0) {
-      // The acknowledgement ends its message, readable or not.
-      const ack = attentionAck(pending.tail, this.config.byteOrder);
-      if (ack !== undefined) {
-        attention.acked = true;
-        attention.ack = ack;
-        if (attention.unreadable !== undefined) pending.last = ack;
-      } else if (attention.unreadable !== undefined) {
-        throw attention.unreadable;
-      }
-      if (attention.unreadable !== undefined) {
-        attention.unreadable = undefined;
-        parser.reset();
-      }
-    }
+    const step = attention?.messageEnd(pending.tail);
+    if (step?.last !== undefined) pending.last = step.last;
+    if (step?.resetParser === true) parser.reset();
     pending.tail = NO_BYTES;
     const last = pending.last;
-    if (attention !== undefined) {
-      if (!this.cancelStep(attention)) return;
+    if (step !== undefined) {
+      if (!step.over) return;
     } else if (pending.unasked || !(last !== undefined && isFinalDone(last))) {
       // A failed login script's message: a lone EED 1638, no DONE (01 §6.4).
       const messages = pending.messages ?? [];
@@ -1743,15 +1670,9 @@ export class Session {
       pending.resolve();
       return;
     }
-    clearTimeout(attention.timer);
+    attention.stop();
     if (this.currentState === 'cancelling') this.setState('busy');
-    // Stopping a statement that was changing data can cost the whole
-    // transaction, and the server says so nowhere but in the DONE (03 §8.3).
-    const rolledBack =
-      pending.inTransaction &&
-      !this.transactionOpen &&
-      attention.ack?.tranState === TranState.ABORTED;
-    pending.reject(rolledBack ? withRollback(attention.reason) : attention.reason);
+    pending.reject(attention.failure(pending.inTransaction, this.transactionOpen));
   }
 
   /** Takes the tokens that are complete so far: to the request, or dropped once it is being cancelled. */
@@ -1778,69 +1699,19 @@ export class Session {
           );
         }
         pending.onToken(token);
-      } else if (isDone(token)) {
-        if (isAttentionAck(token)) {
-          attention.acked = true;
-          attention.ack = token;
-        }
       } else {
-        const probe = probeAnswered(token);
-        if (probe !== undefined) attention.answer = probe;
+        attention.token(token);
       }
     }
   }
 
-  /**
-   * A message has ended while a cancel is under way. Returns whether the
-   * cancel is over, the connection back in step with the server.
-   *
-   * First the response is dropped up to the message with the
-   * acknowledgement (03 §8.2). A message without it is the request's own
-   * response, complete before the attention reached the server: the
-   * acknowledgement follows in a message of its own.
-   *
-   * Then the probes (03 §8.4). After the acknowledgement ASE may send one
-   * more DONE unasked (15.7), or throw away the next request and answer it
-   * with a bare DONE (16.0 any request, 15.7 a language one): taken for
-   * the next request's response, either would leave every later request
-   * one answer out of step, or lose a statement without a word. So a
-   * probe goes out, whose answer names it, and another for every message
-   * that answers none; once one is answered, only the answers to the
-   * probes sent after it are still due.
-   */
-  private cancelStep(attention: Attention): boolean {
-    const { probes, answer } = attention;
-    attention.answer = undefined;
-    if (probes.length === 0) {
-      if (attention.acked) this.probe(attention);
-      return false;
-    }
-    if (attention.remaining === undefined) {
-      const answered = answer === undefined ? -1 : probes.indexOf(answer);
-      if (answered === -1) {
-        if (probes.length === MAX_SYNC_PROBES) {
-          throw new AseError(
-            'EPROTOCOL',
-            `the server answered none of the ${probes.length} requests sent to resynchronise after a cancel`,
-          );
-        }
-        this.probe(attention);
-        return false;
-      }
-      attention.remaining = probes.length - 1 - answered;
-    } else {
-      attention.remaining -= 1;
-    }
-    return attention.remaining === 0;
-  }
-
-  /** Sends the next probe of a cancel, numbered as no probe of this session before it. */
-  private probe(attention: Attention): void {
+  /** Sends the next probe of a cancel (03 §8.4), numbered as no probe of this session before it. */
+  private probe(): number {
     this.syncProbes += 1;
-    attention.probes.push(this.syncProbes);
-    const sql = `select ${SYNC_VARIABLE}${this.syncProbes}`;
+    const sql = probeSql(this.syncProbes);
     const payload = encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
     this.transport.send(PacketType.NORMAL, payload);
+    return this.syncProbes;
   }
 
   /** Database, charset and packet size changes (03 §7.1); other kinds are ignored. */
@@ -1902,7 +1773,7 @@ export class Session {
     // First: nothing is in flight any more, whoever hears of the close.
     const pending = this.pending;
     this.pending = undefined;
-    clearTimeout(pending?.attention?.timer);
+    pending?.attention?.stop();
     this.setState('closed');
     pending?.reject(error ?? new AseError('ECLOSED', 'the connection was closed'));
     this.closed.resolve();
@@ -1910,60 +1781,7 @@ export class Session {
   }
 }
 
-/**
- * `reason`, saying also that the cancel cost the open transaction: the
- * same code and cause, for a caller who would otherwise carry on as if
- * the transaction's earlier work were still there.
- */
-function withRollback(reason: AseError): AseError {
-  const message = `${reason.message}; the transaction that was open has been rolled back`;
-  return new AseError(reason.code, message, { cause: reason.cause });
-}
-
 const NO_BYTES: Buffer = Buffer.alloc(0);
-
-/** A DONE token's length, its token byte included (03 §5.5). */
-const DONE_LENGTH = 9;
-
-/** The last bytes of a message, up to a DONE token's worth, after `payload` is added to it. */
-function messageTail(tail: Buffer, payload: Buffer): Buffer {
-  if (payload.length >= DONE_LENGTH) return payload.subarray(payload.length - DONE_LENGTH);
-  return Buffer.concat([tail, payload]).subarray(-DONE_LENGTH);
-}
-
-/**
- * The DONE, DONEPROC or DONEINPROC with ATTN that a message's last bytes
- * are, if they are one: a cancel's acknowledgement, which ASE puts at the
- * very end of the message even when what comes before can't be parsed
- * (03 §8.1).
- */
-function attentionAck(tail: Buffer, byteOrder: ByteOrder): DoneToken | undefined {
-  if (tail.length !== DONE_LENGTH) return undefined;
-  const code = tail[0];
-  const type =
-    code === TokenCode.DONE
-      ? 'DONE'
-      : code === TokenCode.DONEPROC
-        ? 'DONEPROC'
-        : code === TokenCode.DONEINPROC
-          ? 'DONEINPROC'
-          : undefined;
-  if (type === undefined) return undefined;
-  const le = byteOrder === 'le';
-  const status = le ? tail.readUInt16LE(1) : tail.readUInt16BE(1);
-  if ((status & DoneStatus.ATTN) === 0) return undefined;
-  const tranState = le ? tail.readUInt16LE(3) : tail.readUInt16BE(3);
-  const count = le ? tail.readInt32LE(5) : tail.readInt32BE(5);
-  return { type, status, tranState, count };
-}
-
-/** The number of the probe `token` answers: error 137 for a probe's variable. */
-function probeAnswered(token: Token): number | undefined {
-  const message = serverMessage(token);
-  if (message?.number !== UNDECLARED_VARIABLE) return undefined;
-  const probe = SYNC_ANSWER.exec(message.message)?.[1];
-  return probe === undefined ? undefined : Number(probe);
-}
 
 /** What ends a response: a DONE or DONEPROC without MORE (03 §5.6). */
 function isFinalDone(token: Token): token is DoneToken {
