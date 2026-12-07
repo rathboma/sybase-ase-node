@@ -120,16 +120,15 @@ export function encodeLoginMessage(
 
 /**
  * The 568-byte login record (01 §4.1). Each string field is a zero-padded
- * array followed by a u8 "used length", written as Latin-1 (01 §6.3),
- * except the user name and the password, which are in the client charset
- * (01 §6.3, §7.1).
+ * array followed by a u8 "used length". The language and charset names are
+ * Latin-1; every other string is in the client charset (01 §6.3, §7.1).
  *
  * Fields that change what the login means must fit, or this throws a
  * `RangeError`: the user name in the client charset, the language and
  * charset names in Latin-1; the password must fit the client charset, and
- * is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields
- * (host, process, app, server and program names) are cut to fit, with `?`
- * for characters outside Latin-1.
+ * is cut to {@link MAX_PASSWORD_LENGTH}. Descriptive fields (host,
+ * process, app, server and program names) are cut to fit, with `?` for
+ * characters the client charset can't hold.
  */
 export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
   const {
@@ -169,10 +168,10 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
     at += values.length;
   };
 
-  field(descriptive(hostName, 30), 30); // 0 lhostname, 30 lhostnlen
+  field(descriptive(hostName, 30, charset), 30); // 0 lhostname, 30 lhostnlen
   field(userBytes(user, charset), 30); // 31 lusername, 61 lusernlen
   field(pw, 30); // 62 lpw, 92 lpwnlen
-  field(descriptive(hostProcess, 30), 30); // 93 lhostproc, 123 lhplen
+  field(descriptive(hostProcess, 30, charset), 30); // 93 lhostproc, 123 lhplen
   u8(order.int2, order.int4, CHAR_ASCII, order.flt, order.date); // 124 lint2 lint4 lchar lflt ldate
   u8(1); // 129 lusedb: report `use` as ENVCHANGE (01 §4.1 note 1)
   u8(1); // 130 ldmpld, as CT-Lib (note 2)
@@ -180,8 +179,8 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
   u8(0); // 132 ltype: an ordinary client
   at += 4; // 133 lbufsize: "never specified by TDS"
   at += 3; // 137 lspare
-  field(descriptive(appName, 30), 30); // 140 lappname, 170 lappnlen
-  field(descriptive(serverName, 30), 30); // 171 lservname, 201 lservnlen
+  field(descriptive(appName, 30, charset), 30); // 140 lappname, 170 lappnlen
+  field(descriptive(serverName, 30, charset), 30); // 171 lservname, 201 lservnlen
   // 202 lrempw, 457 lrempwlen: one "universal" remote password, an entry
   // with an empty server name, as CT-Lib and jConnect send it (01 §4.3).
   if (pw.length > 0) {
@@ -191,7 +190,7 @@ export function encodeLoginRecord(options: LoginRecordOptions): Buffer {
   }
   at += 256;
   u8(...TDS_VERSION); // 458 ltds
-  field(descriptive(programName, 10), 10); // 462 lprogname, 472 lprognlen
+  field(descriptive(programName, 10, charset), 10); // 462 lprogname, 472 lprognlen
   u8(...programVersion); // 473 lprogvers
   u8(0); // 477 lnoshort: keep 4-byte datetime, money and real
   u8(order.flt4, order.date4); // 478 lflt4 ldate4
@@ -235,17 +234,17 @@ export function passwordBytes(password: string, charset: Charset = DEFAULT_CHARS
 }
 
 /**
- * The login name in the client charset, which ASE compares it in as it
- * does the password (01 §6.3, LIVE): Latin-1 bytes fail on a utf8 server
- * with a utf8 client. A `RangeError` for a name the charset can't hold or
- * longer than 30 bytes.
+ * The login name in the client charset, which ASE converts it from to the
+ * server's before it looks the login up (01 §6.3, LIVE): Latin-1 bytes
+ * fail on a utf8 server with a utf8 client. A `RangeError` for a name the
+ * charset can't hold or longer than 30 bytes.
  */
 function userBytes(user: string, charset: Charset): Buffer {
   let bytes: Buffer;
   try {
     bytes = charset.encode(user);
-  } catch {
-    throw new RangeError(`user name has characters outside ${charset.name}`);
+  } catch (error) {
+    throw new RangeError(`user name has characters outside ${charset.name}`, { cause: error });
   }
   if (bytes.length > 30) {
     throw new RangeError(
@@ -269,10 +268,33 @@ function latin1(name: string, value: string): Buffer {
   return Buffer.from(value, 'latin1');
 }
 
-/** A field only shown to people: cut to fit. */
-function descriptive(value: string, size: number): Buffer {
-  return Buffer.from(value.replace(/[^\0-\xff]/g, '?'), 'latin1').subarray(0, size);
+/**
+ * A field only shown to people, in the client charset, which ASE converts
+ * it from (01 §6.3, LIVE), cut to fit at a character boundary. `?` for a
+ * character the charset can't hold, and for one it holds in more than a
+ * byte: ASE keeps the length from before the conversion, so a name that
+ * shrinks (UTF-8 to iso_1) shows junk after it, where `?` shows nothing
+ * wrong but the `?` (LIVE).
+ */
+function descriptive(value: string, size: number, charset: Charset): Buffer {
+  const parts: Buffer[] = [];
+  let length = 0;
+  for (const character of value) {
+    let bytes: Buffer;
+    try {
+      bytes = charset.encode(character);
+    } catch {
+      bytes = QUESTION_MARK;
+    }
+    if (bytes.length > 1) bytes = QUESTION_MARK;
+    if (length + bytes.length > size) break;
+    parts.push(bytes);
+    length += bytes.length;
+  }
+  return Buffer.concat(parts, length);
 }
+
+const QUESTION_MARK = Buffer.from('?', 'latin1');
 
 function isByte(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= 0xff;
