@@ -36,6 +36,8 @@ export const decodeParams: TokenDecoder<ParamsToken> = withFraming(
  * The PARAMS token for values already encoded in their format's layout
  * (`EncodedParam.data`, src/types/param-encoder.ts), in the format's
  * order: the token byte, then the values back to back. It has no length.
+ *
+ * @internal Only the tests build PARAMS tokens this way (#103).
  */
 export function encodeParams(values: readonly Uint8Array[]): Buffer {
   return Buffer.concat([Uint8Array.of(TokenCode.PARAMS), ...values]);

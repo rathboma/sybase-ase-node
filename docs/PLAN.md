@@ -827,7 +827,7 @@ Tasks:
 - Bulk copy (`insert bulk`, packet type 0x07), estimated at 2-4 weeks (03 §10)
 - Server-side cursors (`TDS_CURDECLARE`...), only if needed beyond streaming (03 §9)
 - LOB locators (`set send_locator on`, BLOB types 6/7/8, capability 101)
-- Kerberos / LDAP / SSO auth; ODCE (ENCRYPT4 + command encryption)
+- Kerberos / GSSAPI / SSO auth (LDAP and PAM already work: server-side, 01 §7.5); ODCE (ENCRYPT4 + command encryption)
 - HA failover / login redirection (Cluster Edition), `TDS_EVENTNOTICE`
 
 ---

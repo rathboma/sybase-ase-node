@@ -381,7 +381,6 @@ export function checkSignal(value: AbortSignal): AbortSignal {
   return value;
 }
 
-/** The options for `tls.connect`, or `undefined` for no TLS. */
 /**
  * The options for `tls.connect`, with the secure context made from them
  * (`secureContextFor`), or `undefined` for no TLS.

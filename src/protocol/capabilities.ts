@@ -303,6 +303,8 @@ export const CANONICAL_CAPABILITIES: Capabilities = Object.freeze({
  * Request bits never to send: expedited attentions (39), urgent events
  * (44), cluster and migration features (81, 89, 96, 97), SINT1 (82), and
  * command encryption (106). 01 §5.4.
+ *
+ * @internal Exported for the tests.
  */
 export const FORBIDDEN_REQUEST_CAPABILITIES: readonly number[] = Object.freeze([
   R.CON_OOB,
@@ -315,7 +317,11 @@ export const FORBIDDEN_REQUEST_CAPABILITIES: readonly number[] = Object.freeze([
   R.REQ_COMMAND_ENCRYPTION,
 ]);
 
-/** Response bits never to send: NOEED (2). */
+/**
+ * Response bits never to send: NOEED (2).
+ *
+ * @internal Exported for the tests.
+ */
 export const FORBIDDEN_RESPONSE_CAPABILITIES: readonly number[] = Object.freeze([
   ResponseCapability.RES_NOEED,
 ]);
