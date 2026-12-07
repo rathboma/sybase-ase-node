@@ -84,6 +84,25 @@ describe('Cancel', () => {
     expect(c.failure(true, false).code).toBe('ECANCEL');
   });
 
+  it('a rollback without an aborted transaction state: the reason as it is', () => {
+    const { c } = cancel();
+    message(c, doneBytes('le', ATTN, 0, { tranState: TranState.COMPLETED }));
+    message(c, answer(41), doneBytes('le'));
+    expect(c.failure(true, false)).toBe(REASON);
+  });
+
+  it('reads a big-endian acknowledgement from the tail', () => {
+    const big = new Cancel(REASON, {
+      byteOrder: 'be',
+      timeoutMs: 0,
+      onTimeout() {},
+      probe: () => 1,
+    });
+    expect(big.unparsable(new Error('cut short'))).toBe(true);
+    const step = big.messageEnd(doneBytes('be', ATTN, 7, { tranState: TranState.ABORTED }));
+    expect(step.last).toMatchObject({ status: ATTN, tranState: TranState.ABORTED, count: 7 });
+  });
+
   it('a message that does not parse and has no acknowledgement throws why', () => {
     const { c } = cancel();
     const why = new Error('cut short');

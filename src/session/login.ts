@@ -1,6 +1,7 @@
 // The server's answer to a login message → what it means
-// (docs/protocol/01 §6-7). Pure: the session sends and receives, this only
-// reads the tokens of one response message.
+// (docs/protocol/01 §6-7), and the answer to its key offer (the password
+// reply). No I/O: the session sends and receives; this reads the tokens
+// of one response message, and builds one message.
 
 import { randomBytes } from 'node:crypto';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
