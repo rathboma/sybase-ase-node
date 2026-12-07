@@ -13,6 +13,7 @@ import {
   connect as tlsConnect,
 } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
+import { errorMessage } from '../util.ts';
 import type { SocketOptions } from './socket.ts';
 
 /**
@@ -219,10 +220,11 @@ function handshakeError(
 
 /** An error's message, or OpenSSL's reason for one of its errors: their message is a long trace. */
 function describe(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
-  const { code, reason } = error as NodeTlsError;
-  if (reason !== undefined && (code?.startsWith('ERR_SSL_') || code?.startsWith('ERR_OSSL_'))) {
-    return reason;
+  if (error instanceof Error) {
+    const { code, reason } = error as NodeTlsError;
+    if (reason !== undefined && (code?.startsWith('ERR_SSL_') || code?.startsWith('ERR_OSSL_'))) {
+      return reason;
+    }
   }
-  return error.message;
+  return errorMessage(error);
 }

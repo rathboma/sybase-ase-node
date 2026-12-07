@@ -5,6 +5,7 @@
 
 import { AseError, type AseErrorCode } from '../../errors.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../../types/type-options.ts';
+import { errorMessage } from '../../util.ts';
 import { type ByteOrder, ByteReader, isNeedMoreData } from '../bytes/byte-reader.ts';
 import type { AltFormat } from './altfmt.ts';
 import { TokenCode, type TokenLength, tokenLength, tokenName } from './index.ts';
@@ -363,7 +364,7 @@ export class TokenStreamParser<T extends { readonly type: string }> {
     const at = `${tokenName(code)} at byte ${this.offset}`;
     if (thrown instanceof AseError)
       return this.fail(`${at}: ${thrown.message}`, thrown.code, thrown);
-    const message = thrown instanceof Error ? thrown.message : String(thrown);
+    const message = errorMessage(thrown);
     return this.fail(`${at} couldn't be decoded: ${message}`, 'EPROTOCOL', thrown);
   }
 

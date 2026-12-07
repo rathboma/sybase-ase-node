@@ -10,6 +10,7 @@ import { AseError, isAseError } from '../errors.ts';
 import type { Packet } from '../protocol/packet-reader.ts';
 import { PacketReader } from '../protocol/packet-reader.ts';
 import { PacketWriter } from '../protocol/packet-writer.ts';
+import { errorMessage } from '../util.ts';
 
 export interface TransportHandler {
   /**
@@ -182,7 +183,7 @@ export class Transport {
       this.finish(
         isAseError(error)
           ? error
-          : new AseError('EPROTOCOL', `the response couldn't be handled: ${describe(error)}`, {
+          : new AseError('EPROTOCOL', `the response couldn't be handled: ${errorMessage(error)}`, {
               cause: error,
             }),
       );
@@ -278,8 +279,4 @@ export class Transport {
       { cause },
     );
   }
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

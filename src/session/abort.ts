@@ -4,6 +4,7 @@
 // never trips Node's warning about too many listeners on one target.
 
 import { AseError } from '../errors.ts';
+import { noop } from '../util.ts';
 
 const watchers = new WeakMap<AbortSignal, Set<() => void>>();
 
@@ -56,5 +57,3 @@ function runAll(callbacks: readonly (() => void)[]): void {
 export function abortError(signal: AbortSignal): AseError {
   return new AseError('ECANCEL', 'the request was aborted', { cause: signal.reason });
 }
-
-function noop(): void {}

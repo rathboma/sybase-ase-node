@@ -4,7 +4,11 @@
 // needs to know of the session for the other requests.
 
 import { RequestCapability as Capability } from '../protocol/capabilities.ts';
-import { encodeLanguage, encodeLanguageWithParams } from '../protocol/requests/language.ts';
+import {
+  encodeLanguage,
+  encodeLanguageWithParams,
+  type LanguageParamsOptions,
+} from '../protocol/requests/language.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
 import {
   type EncodedParam,
@@ -35,9 +39,26 @@ export class RequestEncoder {
     this.granted = granted;
   }
 
-  /** DYNAMIC2 where the server granted WIDETABLE, which lets the client send it (01 §5.2). */
+  /**
+   * The server granted WIDETABLE, which lets the client send PARAMFMT2
+   * and DYNAMIC2 (01 §5.2).
+   */
   wideDynamic(): boolean {
     return this.granted().has(Capability.WIDETABLE);
+  }
+
+  /** How the parameter formats of a request are written: in the session charset, wide if granted. */
+  options(): LanguageParamsOptions {
+    return {
+      byteOrder: this.config.byteOrder,
+      encodeText: this.charsets.current.encode,
+      allowWide: this.wideDynamic(),
+    };
+  }
+
+  /** A LANGUAGE message for SQL without parameters, in the session charset (03 §2.1). */
+  language(sql: string): Buffer {
+    return encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
   }
 
   /**
@@ -48,15 +69,9 @@ export class RequestEncoder {
    * knowing its charset and capabilities (src/types/param-encoder.ts).
    */
   sql({ sql, params, types = this.config.types }: SqlRequest): Buffer {
-    const { byteOrder } = this.config;
-    const charset = this.charsets.current;
-    const text = charset.encode(sql);
-    if (params === undefined || params.length === 0) return encodeLanguage(text, byteOrder);
-    return encodeLanguageWithParams(text, this.params(params, types), {
-      byteOrder,
-      encodeText: charset.encode,
-      allowWide: this.granted().has(Capability.WIDETABLE),
-    });
+    if (params === undefined || params.length === 0) return this.language(sql);
+    const text = this.charsets.current.encode(sql);
+    return encodeLanguageWithParams(text, this.params(params, types), this.options());
   }
 
   /**
@@ -70,14 +85,10 @@ export class RequestEncoder {
     recompile,
     types = this.config.types,
   }: ProcedureRequest): Buffer {
-    const charset = this.charsets.current;
-    const name = charset.encode(procedure);
-    const granted = this.granted();
+    const name = this.charsets.current.encode(procedure);
     return encodeRpc(name, params.length === 0 ? [] : this.params(params, types, 'rpc'), {
-      byteOrder: this.config.byteOrder,
-      encodeText: charset.encode,
-      allowWide: granted.has(Capability.WIDETABLE),
-      allowDbRpc2: granted.has(Capability.REQ_DBRPC2),
+      ...this.options(),
+      allowDbRpc2: this.granted().has(Capability.REQ_DBRPC2),
       recompile,
     });
   }

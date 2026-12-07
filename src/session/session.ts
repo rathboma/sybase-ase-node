@@ -22,7 +22,6 @@ import {
   encodeDynamicPrepare,
   encodeExecFormat,
 } from '../protocol/requests/dynamic.ts';
-import { encodeLanguage } from '../protocol/requests/language.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
@@ -43,6 +42,7 @@ import { quoteIdentifier } from '../sql/identifier.ts';
 import { Transport } from '../transport/transport.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
 import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
+import { noop } from '../util.ts';
 import { BatchTracker, packBatch } from './batch.ts';
 import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
@@ -664,15 +664,9 @@ export class Session {
       if (state === undefined) {
         throw new AseError('ECLOSED', `the prepared statement ${id} has been deallocated`);
       }
-      const charset = this.charsets.current;
       const granted = this.granted.request;
       const encoded = this.encoder.params(params, types, 'dynamic');
-      const options = {
-        byteOrder: this.config.byteOrder,
-        encodeText: charset.encode,
-        allowWide: granted.has(RequestCapability.WIDETABLE),
-        wide: this.encoder.wideDynamic(),
-      };
+      const options = { ...this.encoder.options(), wide: this.encoder.wideDynamic() };
       format = encoded.length === 0 ? undefined : encodeExecFormat(encoded, options);
       const suppress = this.statements.sending(
         state,
@@ -763,16 +757,10 @@ export class Session {
           `the server can't run a statement once per row: it didn't grant request capability ${RequestCapability.REQ_LANG_BATCH} (REQ_LANG_BATCH). Run the rows one by one`,
         );
       }
-      const { byteOrder } = this.config;
-      const charset = this.charsets.current;
-      const text = charset.encode(request.sql);
+      const text = this.charsets.current.encode(request.sql);
       const encoded = encodeParamRows(rows, this.encoder.paramContext(types));
-      const options = {
-        byteOrder,
-        encodeText: charset.encode,
-        allowWide: this.granted.request.has(RequestCapability.WIDETABLE),
-      };
-      const packed = packBatch(text, encoded, options, this.currentPacketSize - HEADER_LENGTH);
+      const room = this.currentPacketSize - HEADER_LENGTH;
+      const packed = packBatch(text, encoded, this.encoder.options(), room);
       starts = packed.starts;
       return packed.payloads;
     };
@@ -1078,7 +1066,7 @@ export class Session {
   private async syncCharset(): Promise<void> {
     try {
       await this.charsets.sync(async (sql, onMessage) => {
-        const payload = encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
+        const payload = this.encoder.language(sql);
         await this.send(PacketType.NORMAL, payload, (token) => {
           const message = serverMessage(token);
           if (message !== undefined) onMessage(message);
@@ -1360,7 +1348,7 @@ export class Session {
   private probe(): number {
     this.syncProbes += 1;
     const sql = probeSql(this.syncProbes);
-    const payload = encodeLanguage(this.charsets.current.encode(sql), this.config.byteOrder);
+    const payload = this.encoder.language(sql);
     this.transport.send(PacketType.NORMAL, payload);
     return this.syncProbes;
   }
@@ -1446,5 +1434,3 @@ function plural(count: number, noun: string): string {
 function onOff(value: boolean): string {
   return value ? 'on' : 'off';
 }
-
-function noop(): void {}
