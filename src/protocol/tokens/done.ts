@@ -1,7 +1,8 @@
 // TDS_DONE (0xFD), TDS_DONEPROC (0xFE) and TDS_DONEINPROC (0xFF): the end
 // of a statement, a procedure or a request (docs/protocol/03 §5.5-5.6).
 
-import type { ByteReader } from '../bytes/byte-reader.ts';
+import { type ByteOrder, ByteReader } from '../bytes/byte-reader.ts';
+import { TokenCode } from './index.ts';
 import type { TokenDecoder } from './token-stream-parser.ts';
 
 /** DONE status bits (03 §5.5). */
@@ -57,18 +58,44 @@ export interface DoneToken {
 }
 
 /** `u16 status`, `u16 tranState`, `i32 count`. */
+function readDone(reader: ByteReader, type: DoneToken['type']): DoneToken {
+  const status = reader.u16();
+  const tranState = reader.u16();
+  const count = reader.i32();
+  return { type, status, tranState, count };
+}
+
 function decoder(type: DoneToken['type']): TokenDecoder<DoneToken> {
-  return (reader: ByteReader) => {
-    const status = reader.u16();
-    const tranState = reader.u16();
-    const count = reader.i32();
-    return { type, status, tranState, count };
-  };
+  return (reader: ByteReader) => readDone(reader, type);
 }
 
 export const decodeDone: TokenDecoder<DoneToken> = decoder('DONE');
 export const decodeDoneProc: TokenDecoder<DoneToken> = decoder('DONEPROC');
 export const decodeDoneInProc: TokenDecoder<DoneToken> = decoder('DONEINPROC');
+
+/** A DONE token's length, its token byte included: the code and 8 fixed bytes (03 §5.5). */
+export const DONE_LENGTH: number = 9;
+
+const DONE_TYPES: ReadonlyMap<number, DoneToken['type']> = new Map([
+  [TokenCode.DONE, 'DONE'],
+  [TokenCode.DONEPROC, 'DONEPROC'],
+  [TokenCode.DONEINPROC, 'DONEINPROC'],
+]);
+
+/**
+ * The DONE, DONEPROC or DONEINPROC that `bytes` are, token byte first, or
+ * `undefined` if they aren't exactly one: for reading the token that ends
+ * a message from its last {@link DONE_LENGTH} bytes, without parsing what
+ * comes before it (a cancel's acknowledgement, 03 §8.1).
+ */
+export function decodeDoneAt(bytes: Buffer, byteOrder: ByteOrder): DoneToken | undefined {
+  if (bytes.length !== DONE_LENGTH) return undefined;
+  const type = DONE_TYPES.get(bytes[0] as number);
+  if (type === undefined) return undefined;
+  const reader = new ByteReader(byteOrder);
+  reader.push(bytes.subarray(1));
+  return readDone(reader, type);
+}
 
 /** More results follow in this response: this isn't its last DONE. */
 export function hasMore(done: DoneToken): boolean {

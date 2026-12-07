@@ -8,9 +8,10 @@
 import { decodeUtf16 } from '../charset/utf16.ts';
 import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
+import { UserType } from './datatypes.ts';
 
 /** The usertypes of unichar (34) and univarchar (35), and of the user types based on them (02 §2.3). */
-const UNICHAR_USER_TYPES: ReadonlySet<number> = new Set([34, 35]);
+const UNICHAR_USER_TYPES: ReadonlySet<number> = new Set([UserType.UNICHAR, UserType.UNIVARCHAR]);
 
 /**
  * Whether a LONGBINARY with this usertype holds UTF-16 text: the one place

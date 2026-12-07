@@ -8,8 +8,10 @@ import type { ByteOrder } from '../../../../src/protocol/bytes/byte-reader.ts';
 import type { ByteWriter } from '../../../../src/protocol/bytes/byte-writer.ts';
 import { CapabilityKind } from '../../../../src/protocol/tokens/capability.ts';
 import {
+  DONE_LENGTH,
   DoneStatus,
   type DoneToken,
+  decodeDoneAt,
   hasError,
   hasMore,
   inTransaction,
@@ -19,7 +21,7 @@ import {
 } from '../../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../../src/protocol/tokens/eed.ts';
 import { EnvChangeType } from '../../../../src/protocol/tokens/envchange.ts';
-import { TokenCode } from '../../../../src/protocol/tokens/index.ts';
+import { TokenCode, tokenLength } from '../../../../src/protocol/tokens/index.ts';
 import {
   type LoginAckToken,
   LoginStatus,
@@ -519,6 +521,31 @@ describe('DONE helpers', () => {
     expect(rowCount(done(DoneStatus.MORE | DoneStatus.COUNT, 3))).toBe(3);
     // The count field is stale or the spid without the bit (03 §5.5, 01 §6.2).
     expect(rowCount(done(DoneStatus.FINAL, 55))).toBeUndefined();
+  });
+
+  it('decodeDoneAt reads a DONE from exactly its bytes, in either byte order', () => {
+    const le = Buffer.from([TokenCode.DONEPROC, 0x21, 0x00, 0x03, 0x00, 0xff, 0xff, 0xff, 0xff]);
+    // The token byte and the fixed 8 bytes that tokenLength() gives every DONE code.
+    for (const code of [TokenCode.DONE, TokenCode.DONEPROC, TokenCode.DONEINPROC]) {
+      expect(tokenLength(code)).toEqual({ kind: 'fixed', size: DONE_LENGTH - 1 });
+    }
+    expect(decodeDoneAt(le, 'le')).toEqual({
+      type: 'DONEPROC',
+      status: DoneStatus.ATTN | DoneStatus.MORE,
+      tranState: TranState.ABORTED,
+      count: -1,
+    });
+    const be = Buffer.from([TokenCode.DONE, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05]);
+    expect(decodeDoneAt(be, 'be')).toEqual({
+      type: 'DONE',
+      status: DoneStatus.ATTN,
+      tranState: TranState.COMPLETED,
+      count: 5,
+    });
+    // Not a DONE-family token, or not exactly one token's worth.
+    expect(decodeDoneAt(Buffer.from([TokenCode.EED, ...le.subarray(1)]), 'le')).toBeUndefined();
+    expect(decodeDoneAt(le.subarray(1), 'le')).toBeUndefined();
+    expect(decodeDoneAt(Buffer.concat([le, Buffer.from([0])]), 'le')).toBeUndefined();
   });
 });
 

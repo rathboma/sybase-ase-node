@@ -11,7 +11,7 @@
 
 import { AseError } from '../errors.ts';
 import { type ParamFormat, ParamStatus } from '../protocol/tokens/paramfmt.ts';
-import { DataType, type TypeInfo } from './datatypes.ts';
+import { DataType, type TypeInfo, UserType } from './datatypes.ts';
 import { BlobType } from './lob.ts';
 import { MAX_PRECISION } from './numeric.ts';
 import {
@@ -189,9 +189,6 @@ type Family =
   | 'binary'
   | 'other';
 
-const UNICHAR = 34;
-const UNIVARCHAR = 35;
-
 function familyOf({ info, userType = 0 }: Encoded): Family {
   switch (info.dataType) {
     case DataType.INTN:
@@ -215,7 +212,9 @@ function familyOf({ info, userType = 0 }: Encoded): Family {
     case DataType.VARBINARY:
       return 'binary';
     case DataType.LONGBINARY:
-      return userType === UNICHAR || userType === UNIVARCHAR ? 'unichar' : 'binary';
+      return userType === UserType.UNICHAR || userType === UserType.UNIVARCHAR
+        ? 'unichar'
+        : 'binary';
     case DataType.BLOB:
       if (info.blobType === BlobType.LONG_CHAR) return 'char';
       if (info.blobType === BlobType.UNICHAR) return 'unichar';
@@ -469,8 +468,8 @@ function widenUnichar(
   });
   if (values.some((encoded) => level(encoded) === 2)) return values;
   const length = maxLength(values);
-  const allUnichar = values.every(({ userType }) => userType === UNICHAR);
-  const userType = allUnichar ? UNICHAR : UNIVARCHAR;
+  const allUnichar = values.every(({ userType }) => userType === UserType.UNICHAR);
+  const userType = allUnichar ? UserType.UNICHAR : UserType.UNIVARCHAR;
   return values.map(({ data }) => ({
     info: { dataType: DataType.LONGBINARY, length },
     userType,

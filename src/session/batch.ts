@@ -42,10 +42,9 @@ import {
   rowCount,
   TranState,
 } from '../protocol/tokens/done.ts';
-import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { BatchRowError } from '../result.ts';
 import type { EncodedRows } from '../types/param-batch.ts';
-import { isErrorMessage, serverMessage } from './messages.ts';
+import { EedExtraData, isErrorMessage, NO_MESSAGE, serverMessage } from './messages.ts';
 
 /** "Command has been aborted": the server ran the row's statement and it failed. */
 const COMMAND_ABORTED = 3621;
@@ -61,14 +60,6 @@ const ROLLED_BACK: ServerMessage = {
   state: 0,
   message:
     "a trigger rolled the transaction back: this row's statement was undone, and no later row ran",
-  line: 0,
-};
-
-const NO_MESSAGE: ServerMessage = {
-  number: 0,
-  severity: 0,
-  state: 0,
-  message: 'the server reported an error without a message',
   line: 0,
 };
 
@@ -119,8 +110,8 @@ export class BatchTracker {
   private count = 0;
   /** Rows of the current request that have ended. */
   private ended = 0;
-  /** In an EED's extra data, which a DONE that ends no row closes (03 §6.1). */
-  private eedData = false;
+  /** An EED's extra data, which a DONE that ends no row closes (03 §6.1). */
+  private readonly eedData = new EedExtraData();
   /** The current row's errors so far, and its last message. */
   private rowErrorCount = 0;
   private last: ServerMessage | undefined;
@@ -137,7 +128,7 @@ export class BatchTracker {
     this.first = first;
     this.count = count;
     this.ended = 0;
-    this.eedData = false;
+    this.eedData.close();
     this.rowErrorCount = 0;
     this.resetRow();
   }
@@ -170,7 +161,7 @@ export class BatchTracker {
     }
     const message = serverMessage(token);
     if (message === undefined) return;
-    if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.eedData = true;
+    this.eedData.token(token);
     this.last = message;
     if (message.number === COMMAND_ABORTED) this.aborted = true;
     else this.cause ??= message;
@@ -181,10 +172,7 @@ export class BatchTracker {
   }
 
   private done(token: DoneToken): void {
-    if (this.eedData) {
-      this.eedData = false;
-      return;
-    }
+    if (this.eedData.close()) return;
     if (this.stopped || isAttentionAck(token)) return;
     const flagged = hasError(token);
     const counted = rowCount(token) !== undefined;

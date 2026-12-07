@@ -7,7 +7,6 @@
 import type { ServerError, ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { hasError, hasMore, inTransaction, rowCount } from '../protocol/tokens/done.ts';
-import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import { ColumnStatus } from '../protocol/tokens/rowfmt.ts';
 import type { ComputeInfo, DoneEvent, QueryResult, ResultSet, Row, RowMode } from '../result.ts';
@@ -17,7 +16,7 @@ import {
   computeColumnMetadata,
 } from '../types/column-metadata.ts';
 import type { Value } from '../types/values.ts';
-import { isErrorMessage, requestError, serverMessage } from './messages.ts';
+import { EedExtraData, isErrorMessage, requestError, serverMessage } from './messages.ts';
 
 /** Where a {@link ResponseReader} puts what a response returns, in order. */
 export interface ResultSink {
@@ -73,8 +72,8 @@ export class ResponseReader {
   private outputs: OutputParam[] = [];
   /** The format of the output parameters' PARAMS. */
   private outputFormat: readonly ParamFormat[] | undefined;
-  /** In an EED's extra data: its PARAMFMT and PARAMS, up to the next DONE (03 §6.1). */
-  private eedData = false;
+  /** An EED's extra data: its PARAMFMT and PARAMS, up to the next DONE (03 §6.1). */
+  private readonly eedData = new EedExtraData();
   /** The names of the current row format's columns, hidden ones included, by position. */
   private rowFormatNames: readonly string[] = [];
   /** The current row format's result sets. */
@@ -150,7 +149,7 @@ export class ResponseReader {
       case 'DONEINPROC': {
         const error = hasError(token);
         if (error) this.failed = true;
-        this.eedData = false;
+        this.eedData.close();
         const count = rowCount(token);
         this.sink.done({
           kind: 'done',
@@ -171,10 +170,10 @@ export class ResponseReader {
       case 'PARAMFMT':
       case 'PARAMFMT2':
         // An EED's extra data is the message's, not output parameters (03 §6.1).
-        if (!this.eedData) this.outputFormat = token.params;
+        if (!this.eedData.active) this.outputFormat = token.params;
         break;
       case 'PARAMS':
-        if (!this.eedData && this.outputFormat !== undefined) {
+        if (!this.eedData.active && this.outputFormat !== undefined) {
           const { values } = token;
           for (const [i, format] of this.outputFormat.entries()) {
             this.outputs.push({ name: format.name, value: values[i] ?? null });
@@ -188,7 +187,7 @@ export class ResponseReader {
       default: {
         // CONTROL, ORDERBY and browse-mode tokens aren't part of the
         // result yet.
-        if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.eedData = true;
+        this.eedData.token(token);
         const message = serverMessage(token);
         if (message !== undefined) {
           this.last = message;

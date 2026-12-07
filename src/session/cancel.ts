@@ -7,8 +7,13 @@
 import { AseError } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
-import { DoneStatus, type DoneToken, isAttentionAck, TranState } from '../protocol/tokens/done.ts';
-import { TokenCode } from '../protocol/tokens/index.ts';
+import {
+  DONE_LENGTH,
+  type DoneToken,
+  decodeDoneAt,
+  isAttentionAck,
+  TranState,
+} from '../protocol/tokens/done.ts';
 import { isDone, serverMessage } from './messages.ts';
 
 /**
@@ -226,9 +231,6 @@ function withRollback(reason: AseError): AseError {
   return new AseError(reason.code, message, { cause: reason.cause });
 }
 
-/** A DONE token's length, its token byte included (03 §5.5). */
-const DONE_LENGTH = 9;
-
 /** The last bytes of a message, up to a DONE token's worth, after `payload` is added to it. */
 export function messageTail(tail: Buffer, payload: Buffer): Buffer {
   if (payload.length >= DONE_LENGTH) return payload.subarray(payload.length - DONE_LENGTH);
@@ -242,23 +244,8 @@ export function messageTail(tail: Buffer, payload: Buffer): Buffer {
  * (03 §8.1).
  */
 function attentionAck(tail: Buffer, byteOrder: ByteOrder): DoneToken | undefined {
-  if (tail.length !== DONE_LENGTH) return undefined;
-  const code = tail[0];
-  const type =
-    code === TokenCode.DONE
-      ? 'DONE'
-      : code === TokenCode.DONEPROC
-        ? 'DONEPROC'
-        : code === TokenCode.DONEINPROC
-          ? 'DONEINPROC'
-          : undefined;
-  if (type === undefined) return undefined;
-  const le = byteOrder === 'le';
-  const status = le ? tail.readUInt16LE(1) : tail.readUInt16BE(1);
-  if ((status & DoneStatus.ATTN) === 0) return undefined;
-  const tranState = le ? tail.readUInt16LE(3) : tail.readUInt16BE(3);
-  const count = le ? tail.readInt32LE(5) : tail.readInt32BE(5);
-  return { type, status, tranState, count };
+  const done = decodeDoneAt(tail, byteOrder);
+  return done !== undefined && isAttentionAck(done) ? done : undefined;
 }
 
 /** The number of the probe `token` answers: error 137 for a probe's variable. */

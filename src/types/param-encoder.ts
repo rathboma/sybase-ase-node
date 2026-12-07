@@ -25,7 +25,7 @@ import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import { RequestCapability } from '../protocol/capabilities.ts';
 import { type ParamFormat, ParamStatus } from '../protocol/tokens/paramfmt.ts';
-import { DataType, type TypeInfo } from './datatypes.ts';
+import { DataType, type TypeInfo, UserType } from './datatypes.ts';
 import {
   BIG_DATETIME_UNIX_DAY,
   civilDays,
@@ -137,14 +137,11 @@ export const LONG_PARAM_MAX = 16_384;
 /** The length a LONGCHAR or LONGBINARY parameter declares when none is given, as jConnect's do. */
 const LONG_DECLARED = 0x7fff_ffff;
 
-const UNICHAR = 34;
-const UNIVARCHAR = 35;
-
 /** A BLOB's usertype in a procedure call, by blob type: text, image, unitext (02 §3.13, LIVE). */
 const RPC_BLOB_USERTYPES: ReadonlyMap<number, number> = new Map([
-  [BlobType.LONG_CHAR, 19],
-  [BlobType.LONG_BINARY, 20],
-  [BlobType.UNICHAR, 36],
+  [BlobType.LONG_CHAR, UserType.TEXT],
+  [BlobType.LONG_BINARY, UserType.IMAGE],
+  [BlobType.UNICHAR, UserType.UNITEXT],
 ]);
 
 /** A type and data to send: the encoder's result before it's framed. */
@@ -341,7 +338,9 @@ function neededCapabilities(info: TypeInfo, userType: number): readonly Capabili
     case DataType.BIGTIMEN:
       return ['DATA_BIGDATETIME', 'DATA_USECS'];
     case DataType.LONGBINARY:
-      return userType === UNICHAR || userType === UNIVARCHAR ? ['DATA_NLBIN'] : [];
+      return userType === UserType.UNICHAR || userType === UserType.UNIVARCHAR
+        ? ['DATA_NLBIN']
+        : [];
     case DataType.BLOB:
       if (info.blobType === BlobType.LONG_CHAR) return ['OBJECT_CHAR'];
       if (info.blobType === BlobType.LONG_BINARY) return ['OBJECT_BINARY'];
@@ -879,7 +878,7 @@ function unicodeData(
     const bytesLength = length === undefined ? undefined : Math.min(length * 2, LONG_DECLARED);
     return {
       info: { dataType: DataType.LONGBINARY, length: declared(bytesLength, size, LONG_DECLARED) },
-      userType: type === 'unichar' ? UNICHAR : UNIVARCHAR,
+      userType: type === 'unichar' ? UserType.UNICHAR : UserType.UNIVARCHAR,
       data: bytes,
     };
   }

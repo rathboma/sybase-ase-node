@@ -58,6 +58,20 @@ export const DataType = {
   LONGBINARY: 0xe1,
 } as const;
 
+/**
+ * The system usertypes the driver acts on (02 §2.3): a format's usertype
+ * tells unichar from binary on the wire, and a procedure call's BLOB
+ * parameter declares one. Most user-defined types arrive with their own
+ * usertype (100 and up), but one based on univarchar arrived as 35 (LIVE).
+ */
+export const UserType = {
+  TEXT: 19,
+  IMAGE: 20,
+  UNICHAR: 34,
+  UNIVARCHAR: 35,
+  UNITEXT: 36,
+} as const;
+
 export type DataTypeName = keyof typeof DataType;
 
 const NAMES: ReadonlyMap<number, DataTypeName> = new Map(
