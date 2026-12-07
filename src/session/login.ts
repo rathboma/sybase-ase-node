@@ -110,3 +110,25 @@ function refusal(messages: readonly ServerMessage[]): ServerError | undefined {
   const error = messages.find(isErrorMessage);
   return error === undefined ? undefined : new ServerError(error, { code: 'ELOGIN', messages });
 }
+
+/**
+ * The error a message the server sent while the session was opening, that
+ * ended without a final DONE, stands for: its first error-severity
+ * message, as `ELOGIN`, `earlier` and `messages` attached. `undefined`
+ * when it carried no error (a protocol error, then).
+ *
+ * ASE runs a login's login script (`sp_modifylogin ... 'login script'`)
+ * after its login response; when the script fails, it sends one message
+ * more, unasked, a lone EED 1638 "Execution of login script ... failed",
+ * and closes the connection (01 §6.4, LIVE). That message comes whenever
+ * the script ends: before the driver's setup batch, after it, or in the
+ * same read as the login response.
+ */
+export function partingError(
+  messages: readonly ServerMessage[],
+  earlier: readonly ServerMessage[],
+): ServerError | undefined {
+  const error = messages.find(isErrorMessage);
+  if (error === undefined) return undefined;
+  return new ServerError(error, { code: 'ELOGIN', messages: [...earlier, ...messages] });
+}

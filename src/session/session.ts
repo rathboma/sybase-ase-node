@@ -80,7 +80,7 @@ import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts
 import { BatchTracker } from './batch.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
-import { interpretLoginResponse, type LoginNegotiation } from './login.ts';
+import { interpretLoginResponse, type LoginNegotiation, partingError } from './login.ts';
 import {
   isDone,
   isErrorMessage,
@@ -456,6 +456,12 @@ interface PendingResponse {
   readonly inTransaction: boolean;
   /** The cancel under way, once an attention has been sent for it. */
   attention: Attention | undefined;
+  /**
+   * While the session opens, the messages of the message being read: if it
+   * ends without a final DONE, they may say why the server is leaving
+   * (`partingError`). `undefined` once the session is open.
+   */
+  messages: ServerMessage[] | undefined;
 }
 
 /** A streamed request's place in the queue. */
@@ -809,6 +815,8 @@ export class Session {
     await this.runSql(statements.join('\n'));
     if (init !== undefined) await this.runSql(init);
     this.starting = false;
+    // Paused after the last response while the session opened.
+    this.transport.resume();
     if (this.currentState === 'loggingIn') this.setState('ready');
   }
 
@@ -1641,7 +1649,10 @@ export class Session {
   ): Promise<void> {
     if (this.currentState === 'closed') return Promise.reject(this.closedError());
     const stray = this.transport.buffered;
-    if (stray > 0) {
+    // While the session opens, reading pauses between responses: what
+    // came since, a failed login script's message (01 §6.4), is read as
+    // this request's answer, and fails it as it should.
+    if (stray > 0 && !this.starting) {
       // Bytes that came while no request was in flight, short of a packet
       // (a whole one fails as it arrives): read as the start of this
       // request's answer, they would leave it waiting for good.
@@ -1659,11 +1670,14 @@ export class Session {
         turn,
         inTransaction: this.transactionOpen,
         attention: undefined,
+        messages: this.starting ? [] : undefined,
       };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
       this.parser.context.types = types;
       this.transport.send(type, payload);
+      // Paused after the previous response while the session opens.
+      if (this.starting) this.transport.resume();
     });
   }
 
@@ -1725,14 +1739,20 @@ export class Session {
     if (attention !== undefined) {
       if (!this.cancelStep(attention)) return;
     } else if (!(last !== undefined && isFinalDone(last))) {
+      // A failed login script's message, which has no DONE (01 §6.4).
+      const parting =
+        pending.messages === undefined ? undefined : partingError(pending.messages, this.startup);
+      if (parting !== undefined) throw parting;
       // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
       const what = last === undefined ? 'no token' : last.type;
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
     }
     // Nothing may follow a response until the next request is sent (Rule
     // 2): bytes already here would be read as the start of its answer.
+    // While the session opens, a failed login script's message may (01
+    // §6.4): it waits, and is read as the next request's answer.
     const extra = this.transport.buffered;
-    if (extra > 0) {
+    if (extra > 0 && !this.starting) {
       throw new AseError(
         'EPROTOCOL',
         `the server sent ${plural(extra, 'byte')} after the response, with no request in flight`,
@@ -1743,9 +1763,13 @@ export class Session {
     if (last !== undefined && isDone(last)) this.transactionOpen = inTransaction(last);
     // During login the size changes only once the whole login response is in.
     if (this.currentState !== 'loggingIn') this.adoptPacketSize();
-    // A streamed request may have paused reading in its last packet: what
-    // comes next is the next request's.
-    this.transport.resume();
+    // While the session opens, reading waits for the next request: the
+    // server may send a failed login script's message in between (01
+    // §6.4), and it must be read where the messages so far are known.
+    // Otherwise a streamed request may have paused reading in its last
+    // packet: what comes next is the next request's.
+    if (this.starting) this.transport.pause();
+    else this.transport.resume();
     if (attention === undefined) {
       pending.resolve();
       return;
@@ -1770,6 +1794,10 @@ export class Session {
       // Also in a response being dropped: what the request did stays done.
       if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
       pending.last = token;
+      if (pending.messages !== undefined) {
+        const message = serverMessage(token);
+        if (message !== undefined) pending.messages.push(message);
+      }
       // Read anew for each token: the debug hook may have cancelled the request.
       const attention = pending.attention;
       if (attention === undefined) {
