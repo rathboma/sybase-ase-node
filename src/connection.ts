@@ -65,6 +65,7 @@ import { preparedText } from './sql/prepared.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
 import type { ParamInput } from './types/param-encoder.ts';
 import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
+import { optionsFrom } from './url.ts';
 import { noop } from './util.ts';
 
 export interface ConnectionEvents {
@@ -102,9 +103,12 @@ export type ConnectionState = 'ready' | 'busy' | 'cancelling' | 'closing' | 'clo
  * message, 4002 for a wrong password), `ETIMEOUT` past
  * `connectTimeoutMs`, `ECANCEL` when `signal` aborts, a `ServerError`
  * when the setup fails (911: no such database).
+ *
+ * Takes a connection URL in place of options (see
+ * {@link parseConnectionUrl}): `connect('sybase://user:pw@host:5000/db')`.
  */
-export async function connect(options: ConnectOptions): Promise<Connection> {
-  return new Connection(await openSession(resolveConfig(options)));
+export async function connect(options: ConnectOptions | string | URL): Promise<Connection> {
+  return new Connection(await openSession(resolveConfig(optionsFrom<ConnectOptions>(options))));
 }
 
 /**

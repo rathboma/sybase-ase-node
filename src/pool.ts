@@ -47,6 +47,7 @@ import type { ResultOptions, Session, SessionConfig } from './session/session.ts
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import type { Statement } from './sql/statement.ts';
+import { optionsFrom } from './url.ts';
 import { noop } from './util.ts';
 
 /**
@@ -150,9 +151,15 @@ const VALIDATE_MODES: readonly ValidateMode[] = ['never', 'onAcquire'];
  * await pool.transaction(async (tx) => { await tx.query('...'); });
  * await pool.end();
  * ```
+ *
+ * Takes a connection URL in place of options (see
+ * {@link parseConnectionUrl}); for pool options as well, spread it:
+ * `createPool({ ...parseConnectionUrl(url), max: 5 })`.
  */
-export function createPool(options: PoolOptions): Pool {
-  return new Pool(resolvePoolConfig(options), (config) => openSession(config));
+export function createPool(options: PoolOptions | string | URL): Pool {
+  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options)), (config) =>
+    openSession(config),
+  );
 }
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {

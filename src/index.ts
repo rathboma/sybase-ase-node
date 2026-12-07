@@ -94,4 +94,5 @@ export type {
   TimeZoneMode,
   TypeOptions,
 } from './types/type-options.ts';
+export { parseConnectionUrl } from './url.ts';
 export { version } from './version.ts';

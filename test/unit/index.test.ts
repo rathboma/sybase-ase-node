@@ -6,7 +6,7 @@ describe('package entry point', () => {
     expect(entry.version).toMatch(/^\d+\.\d+\.\d+(?:-[\w.]+)?$/);
   });
 
-  it('exports connect(), createPool(), the error classes, the query channel name, IsolationLevel, iconvLiteCodecs and sql', () => {
+  it('exports connect(), createPool(), the error classes, the query channel name, IsolationLevel, iconvLiteCodecs, parseConnectionUrl and sql', () => {
     expect(Object.keys(entry).sort()).toEqual([
       'AseError',
       'IsolationLevel',
@@ -16,6 +16,7 @@ describe('package entry point', () => {
       'createPool',
       'iconvLiteCodecs',
       'isAseError',
+      'parseConnectionUrl',
       'sql',
       'version',
     ]);
