@@ -2,10 +2,19 @@
 // (docs/protocol/01 §6-7). Pure: the session sends and receives, this only
 // reads the tokens of one response message.
 
+import { randomBytes } from 'node:crypto';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
+import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { type Capabilities, capabilitiesFromToken } from '../protocol/capabilities.ts';
+import {
+  encodePasswordReply,
+  encryptWithNonce,
+  readKeyOffer,
+  SYMMETRIC_KEY_LENGTH,
+} from '../protocol/login/password-encryption.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { type LoginAckToken, LoginStatus, loginStatus } from '../protocol/tokens/loginack.ts';
+import { MsgId } from '../protocol/tokens/msg.ts';
 import type { Value } from '../types/values.ts';
 import { isDone, isErrorMessage, serverMessages } from './messages.ts';
 
@@ -147,4 +156,24 @@ export function loginScriptFailure(
   const failed = messages.find((m) => m.number === LOGIN_SCRIPT_FAILED && isErrorMessage(m));
   if (failed === undefined) return undefined;
   return new ServerError(failed, { code: 'ELOGIN', messages: [...earlier, ...messages] });
+}
+
+/**
+ * The answer to the server's key offer (01 §7.2): the password's first 30
+ * bytes (`password`, in the client charset), and for ENCRYPT4 a random
+ * session key, each encrypted with the nonce. Sent like the login, in
+ * 512-byte packets.
+ */
+export function passwordReply(
+  negotiation: LoginNegotiation,
+  password: Uint8Array,
+  byteOrder: ByteOrder,
+): Buffer {
+  const offer = readKeyOffer(negotiation.msgId, negotiation.params);
+  const encrypted = encryptWithNonce(offer, password);
+  const symmetricKey =
+    offer.msgId === MsgId.SEC_ENCRYPT4
+      ? encryptWithNonce(offer, randomBytes(SYMMETRIC_KEY_LENGTH))
+      : undefined;
+  return encodePasswordReply({ password: encrypted, symmetricKey }, byteOrder);
 }

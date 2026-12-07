@@ -16,7 +16,8 @@ import { EnvChangeType } from '../../../src/protocol/tokens/envchange.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { LoginStatus } from '../../../src/protocol/tokens/loginack.ts';
 import { MsgId } from '../../../src/protocol/tokens/msg.ts';
-import { openSession, type Session, type SessionConfig } from '../../../src/session/session.ts';
+import { openSession } from '../../../src/session/open.ts';
+import type { Session, SessionConfig } from '../../../src/session/session.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import {

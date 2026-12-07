@@ -9,7 +9,8 @@ import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { type ConnectOptions, resolveConfig } from '../../src/config.ts';
 import { type Connection, connect } from '../../src/connection.ts';
 import { AseError, ServerError } from '../../src/errors.ts';
-import { openSession, type Session } from '../../src/session/session.ts';
+import { openSession } from '../../src/session/open.ts';
+import type { Session } from '../../src/session/session.ts';
 import { describeIntegration, serverConfig } from '../helpers/server.ts';
 
 const { host, port, user, password, database, saPassword } = serverConfig;

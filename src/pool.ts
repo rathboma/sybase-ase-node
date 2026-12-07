@@ -35,13 +35,9 @@ import type {
 } from './result.ts';
 import { abortError, onAbort } from './session/abort.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './session/execution.ts';
+import { openSession } from './session/open.ts';
 import type { ProcedureParams } from './session/procedure.ts';
-import {
-  openSession,
-  type ResultOptions,
-  type Session,
-  type SessionConfig,
-} from './session/session.ts';
+import type { ResultOptions, Session, SessionConfig } from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import { isStatement, type Statement } from './sql/statement.ts';

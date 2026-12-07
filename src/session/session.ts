@@ -3,7 +3,6 @@
 // request at a time, and logs out. It works on tokens; the transport moves
 // the bytes.
 
-import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import type { ConnectionOptions } from 'node:tls';
 import type { CodecHook } from '../charset/index.ts';
@@ -11,13 +10,7 @@ import { type DebugHook, emitDebug, type SkippedDebugToken } from '../diagnostic
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { type Capabilities, RequestCapability } from '../protocol/capabilities.ts';
-import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
-import {
-  encodePasswordReply,
-  encryptWithNonce,
-  readKeyOffer,
-  SYMMETRIC_KEY_LENGTH,
-} from '../protocol/login/password-encryption.ts';
+import { passwordBytes } from '../protocol/login/login-record.ts';
 import {
   DEFAULT_PACKET_SIZE,
   HEADER_LENGTH,
@@ -58,7 +51,7 @@ import type {
   RowMode,
 } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
-import { openStream, type SocketFactory } from '../transport/socket.ts';
+import type { SocketFactory } from '../transport/socket.ts';
 import { Transport } from '../transport/transport.ts';
 import type { ColumnMetadata } from '../types/column-metadata.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
@@ -74,7 +67,7 @@ import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionControl, ExecutionStream } from './execution.ts';
-import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
+import { interpretLoginResponse, loginScriptFailure, passwordReply } from './login.ts';
 import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
@@ -279,128 +272,6 @@ const LOGOUT_TIMEOUT_MS = 2000;
 
 /** How long `close()` waits for the server to close the connection after the logout's DONE. */
 const LOGOUT_GRACE_MS = 1000;
-
-/**
- * Opens a session: the stream, the login with the password encrypted
- * unless `passwordEncryption` is `disable` (and a second stream and login,
- * the password in clear, for a server too old to encrypt it under `auto`),
- * then the setup batch (`set textsize` and the session options, `use` for
- * `config.database`) and `config.init`. The connect timeout and `config.signal` cover all of it;
- * they reject with `ETIMEOUT` and `ECANCEL`. A refused login rejects with
- * `ELOGIN`, a failed setup with the server's error. A client charset with
- * no codec rejects with `ECHARSET` before anything is sent, and so does a
- * server charset with none once the server falls back to it. Whatever
- * fails, the stream is closed.
- */
-export async function openSession(config: SessionConfig): Promise<Session> {
-  const { host, port, connectTimeoutMs, signal, passwordEncryption } = config;
-  // Before any traffic: a client charset with no codec is `ECHARSET`.
-  const charsets = charsetResolver(config.codec);
-  const clientCharset = charsets(config.charset);
-  const loginMessage = (encryptPassword: boolean): Buffer =>
-    encodeLoginMessage({
-      user: config.user,
-      password: config.password,
-      encryptPassword,
-      appName: config.appName,
-      hostName: config.hostName,
-      hostProcess: config.hostProcess,
-      language: config.language,
-      charset: clientCharset,
-      packetSize: config.packetSize,
-      byteOrder: config.byteOrder,
-    });
-  // First, so a user name or password that can't be sent fails before
-  // any traffic; an encrypted password is only encoded once the server
-  // offers its key.
-  const encrypt = passwordEncryption !== 'disable';
-  const login = loginMessage(encrypt);
-  passwordBytes(config.password, clientCharset);
-  if (config.newPassword !== undefined) passwordBytes(config.newPassword, clientCharset);
-
-  const controller = new AbortController();
-  const aborted = controller.signal;
-  let session: Session | undefined;
-  const onSignal = (): void =>
-    controller.abort(new AseError('ECANCEL', 'the connect was aborted', { cause: signal?.reason }));
-  const onAbort = (): void => session?.destroy(aborted.reason as AseError);
-  aborted.addEventListener('abort', onAbort, { once: true });
-  if (signal?.aborted) onSignal();
-  else signal?.addEventListener('abort', onSignal, { once: true });
-  const timer =
-    connectTimeoutMs > 0
-      ? setTimeout(() => {
-          const took = `connecting to ${host}:${port} took over ${connectTimeoutMs} ms`;
-          controller.abort(new AseError('ETIMEOUT', took));
-        }, connectTimeoutMs)
-      : undefined;
-
-  const start = async (message: Buffer, encrypted: boolean): Promise<[Session, LoginResult]> => {
-    const stream = await openStream(
-      { host, port, signal: aborted },
-      config.socket,
-      config.keepAliveDelayMs,
-      config.tls,
-    );
-    const started = new Session(stream, config, charsets);
-    session = started;
-    aborted.throwIfAborted();
-    return [started, await started.login(message, encrypted)];
-  };
-
-  try {
-    let [opened, result] = await start(login, encrypt);
-    if (result === 'retryInClear') {
-      // An old server: start again, the password in clear (`auto` only).
-      opened.destroy();
-      [opened] = await start(loginMessage(false), false);
-    }
-    const changed = await opened.renewExpiredPassword(config.newPassword);
-    try {
-      await opened.setup();
-    } catch (error) {
-      const failure = opened.loginScriptFailure ?? error;
-      throw changed ? afterPasswordChange(failure) : failure;
-    }
-    return opened;
-  } catch (error) {
-    session?.destroy();
-    // A failed login script's message (01 §6.4) may have come before the
-    // request that then failed: it says why.
-    throw aborted.aborted ? aborted.reason : (session?.loginScriptFailure ?? error);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onSignal);
-    aborted.removeEventListener('abort', onAbort);
-  }
-}
-
-/**
- * `error`, a failure after the expired password was changed, saying so:
- * the caller's next connect must use the new password. A new error with
- * the same code and fields, `cause: error`, as `error` may be shared.
- */
-function afterPasswordChange(error: unknown): unknown {
-  if (!(error instanceof AseError)) return error;
-  const message = `${error.message} (the expired password was changed to newPassword before this)`;
-  if (error instanceof ServerError) {
-    const { number, severity, state, procedure, line, server, sqlState, messages } = error;
-    return new ServerError(
-      {
-        number,
-        severity,
-        state,
-        line,
-        message,
-        ...(procedure !== undefined && { procedure }),
-        ...(server !== undefined && { server }),
-        ...(sqlState !== undefined && { sqlState }),
-      },
-      { code: error.code, messages, cause: error },
-    );
-  }
-  return new AseError(error.code, message, { cause: error });
-}
 
 /**
  * How a login went, when it didn't throw: `done`, or `retryInClear` when
@@ -641,7 +512,11 @@ export class Session {
       }
       const old = msgId === MsgId.SEC_ENCRYPT || msgId === MsgId.SEC_ENCRYPT2;
       if (old && this.config.passwordEncryption === 'auto') return 'retryInClear';
-      const reply = this.passwordReply(outcome);
+      const reply = passwordReply(
+        outcome,
+        passwordBytes(this.config.password, this.charsets.client),
+        this.config.byteOrder,
+      );
       outcome = interpretLoginResponse(await this.exchange(PacketType.NORMAL, reply));
       if (outcome.kind === 'negotiate') {
         throw new AseError('EPROTOCOL', 'the server negotiated the login a second time');
@@ -702,24 +577,6 @@ export class Session {
     await this.own(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
     this.expired = undefined;
     return true;
-  }
-
-  /**
-   * The answer to the server's key offer (01 §7.2): the password's first 30
-   * bytes, and for ENCRYPT4 a random session key, each encrypted with the
-   * nonce. Sent like the login, in 512-byte packets.
-   */
-  private passwordReply(negotiation: LoginNegotiation): Buffer {
-    const offer = readKeyOffer(negotiation.msgId, negotiation.params);
-    const password = encryptWithNonce(
-      offer,
-      passwordBytes(this.config.password, this.charsets.client),
-    );
-    const symmetricKey =
-      offer.msgId === MsgId.SEC_ENCRYPT4
-        ? encryptWithNonce(offer, randomBytes(SYMMETRIC_KEY_LENGTH))
-        : undefined;
-    return encodePasswordReply({ password, symmetricKey }, this.config.byteOrder);
   }
 
   /**

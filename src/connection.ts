@@ -31,16 +31,16 @@ import type {
 } from './result.ts';
 import type { SessionAccess } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
+import { openSession } from './session/open.ts';
 import { bindProcedureParams, type ProcedureParams } from './session/procedure.ts';
-import {
-  type BatchRequest,
-  openSession,
-  type ProcedureRequest,
-  type ResultOptions,
-  type ServerInfo,
-  type Session,
-  type SqlRequest,
-  type WaitOptions,
+import type {
+  BatchRequest,
+  ProcedureRequest,
+  ResultOptions,
+  ServerInfo,
+  Session,
+  SqlRequest,
+  WaitOptions,
 } from './session/session.ts';
 import {
   beginTransaction,
