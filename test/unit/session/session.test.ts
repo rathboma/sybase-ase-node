@@ -761,9 +761,9 @@ describe('an expired password (EED 4022, 01 §7.4)', () => {
           ? {
               packets: serverMessage([
                 eedBytes(order, {
-                  number: 10316,
+                  number: 17720,
                   severity: 16,
-                  message: 'New password too short.',
+                  message: 'Error:  Unable to set the Password.',
                 }),
                 doneBytes(order, DoneStatus.ERROR),
               ]),
