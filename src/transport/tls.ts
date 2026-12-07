@@ -13,7 +13,7 @@ import {
   connect as tlsConnect,
 } from 'node:tls';
 import { AseError, isAseError } from '../errors.ts';
-import { errorMessage } from '../util.ts';
+import { errorMessage, noop } from '../util.ts';
 import type { SocketOptions } from './socket.ts';
 
 /**
@@ -90,7 +90,7 @@ export function startTls(
     const fail = (error: unknown): void => {
       settle();
       // Errors after this one, the stream's own included, have no one to hear them.
-      socket.on('error', () => undefined);
+      socket.on('error', noop);
       socket.destroy();
       stream.destroy();
       reject(error);

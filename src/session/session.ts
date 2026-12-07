@@ -605,7 +605,7 @@ export class Session {
         id,
         this.charsets.current.encode(request.sql),
         this.config.byteOrder,
-        this.encoder.wideDynamic(),
+        this.encoder.wide(),
       );
       this.statements.add(id);
       sent = true;
@@ -666,7 +666,7 @@ export class Session {
       }
       const granted = this.granted.request;
       const encoded = this.encoder.params(params, types, 'dynamic');
-      const options = { ...this.encoder.options(), wide: this.encoder.wideDynamic() };
+      const options = { ...this.encoder.options(), wide: this.encoder.wide() };
       format = encoded.length === 0 ? undefined : encodeExecFormat(encoded, options);
       const suppress = this.statements.sending(
         state,
@@ -702,7 +702,7 @@ export class Session {
     let state: StatementState | undefined;
     const encode = (): Buffer => {
       state = this.statements.take(id);
-      return encodeDynamicDealloc(id, this.config.byteOrder, this.encoder.wideDynamic());
+      return encodeDynamicDealloc(id, this.config.byteOrder, this.encoder.wide());
     };
     return this.stream<never>(encode, undefined, { ...options, errors: 'throw' })
       .collect()

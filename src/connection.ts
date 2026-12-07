@@ -64,6 +64,7 @@ import { isStatement, type Statement } from './sql/statement.ts';
 import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
 import { isTypedParam } from './types/param-types.ts';
 import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
+import { noop } from './util.ts';
 
 export interface ConnectionEvents {
   /**
@@ -566,7 +567,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       const statement = new PreparedStatement(this.access, session, sql, text, prepared);
       if (prepared.params.length !== text.count) {
         // ASE saw other placeholders than the driver: the values would go to the wrong ones.
-        await statement.close().catch(() => undefined);
+        await statement.close().catch(noop);
         throw new AseError(
           'EPARAM',
           `the server found ${prepared.params.length} placeholders in the statement where the driver found ${text.count}`,

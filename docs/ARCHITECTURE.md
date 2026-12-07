@@ -306,7 +306,8 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   expired password's change, the setup, under the connect timeout),
   `login.ts` (reading the login's answer, the password reply),
   `encode.ts` (`RequestEncoder`: the messages of SQL requests and
-  procedure calls, and the parameter encoder's view of the session) and
+  procedure calls, the plain LANGUAGE ones of the charset sync and the
+  cancel probes, and the parameter encoder's view of the session) and
   `types.ts` (the config and the request types).
 - **One request path** (#97): every request, the driver's own included
   (the setup batch, `init`, `sp_password`), goes through `stream()` →
@@ -632,6 +633,7 @@ see streamed queries.
 src/
   index.ts  connection.ts  pool.ts  config.ts  errors.ts  result.ts
   diagnostics.ts (debug events, tracing)  debug.ts (sybase-ase-node/debug)
+  util.ts (noop, errorMessage: pure, so any layer may import it)
   protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts
   types/    charset/  sql/  session/  transport/
 test/

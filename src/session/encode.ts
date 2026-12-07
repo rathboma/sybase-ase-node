@@ -43,7 +43,7 @@ export class RequestEncoder {
    * The server granted WIDETABLE, which lets the client send PARAMFMT2
    * and DYNAMIC2 (01 §5.2).
    */
-  wideDynamic(): boolean {
+  wide(): boolean {
     return this.granted().has(Capability.WIDETABLE);
   }
 
@@ -52,7 +52,7 @@ export class RequestEncoder {
     return {
       byteOrder: this.config.byteOrder,
       encodeText: this.charsets.current.encode,
-      allowWide: this.wideDynamic(),
+      allowWide: this.wide(),
     };
   }
 
