@@ -169,6 +169,33 @@ describeIntegration('cancel, live', () => {
     expect((await bounded.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
   });
 
+  it("a slow reader isn't timed out: the clock counts the server's time (D51)", async () => {
+    const conn = await connection({ requestTimeoutMs: 300 });
+    // Some 3000 rows or more, many packets: the server waits on TCP while we don't read.
+    const some = `${ROWS.replace('a.number < 200', 'a.number < 3')}`;
+    const execution = conn.execute(some, undefined, { highWaterMark: 10 });
+    await sleep(1000);
+    let rows = 0;
+    for await (const _ of execution.rows()) {
+      if (++rows % 1000 === 0) await sleep(400);
+    }
+    expect(rows).toBeGreaterThanOrEqual(3000);
+    await expectInStep(conn);
+
+    // The server's own time still counts, before and after the pause.
+    const started = Date.now();
+    const stalled = conn.execute(`${some} ${WAIT}`, undefined, { highWaterMark: 10 });
+    await sleep(1000);
+    let read = 0;
+    const error = await (async () => {
+      for await (const _ of stalled.rows()) read += 1;
+    })().catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'ETIMEOUT' });
+    expect(read).toBeGreaterThan(10);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1250);
+    await expectInStep(conn);
+  });
+
   it('statements that had finished stay done, and a transaction left open by a waitfor stays open', async () => {
     const conn = await connection();
     await conn.query('create table #cancel (i int)');

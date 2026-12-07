@@ -686,6 +686,54 @@ describe('timeoutMs and requestTimeoutMs', () => {
     await conn.close();
   });
 
+  it('does not count the time reading is paused for a slow reader (D51)', async () => {
+    const fake = server();
+    const conn = await open(fake);
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 5, timeoutMs: 30 });
+    // Not read for 4 timeouts: the transport pauses once 5 events wait,
+    // with most of the response still to come.
+    await sleep(120);
+    let rows = 0;
+    for await (const _ of execution.rows()) {
+      if (++rows % 1000 === 0) await sleep(40);
+    }
+    expect(rows).toBe(3000);
+    expect(sent(fake)).toEqual(['select 3000']);
+    await expectInStep(conn);
+    await conn.close();
+  });
+
+  it("counts the server's time on either side of a pause", async () => {
+    // A server that sends part of a result, then stalls.
+    let stall: Buffer[] = [];
+    const fake = scripted((sql) => {
+      if (sql !== 'stall') return select(Number(sql.slice(7)));
+      stall = serverPackets(select(400).slice(0, -1), 0);
+      return null;
+    });
+    const conn = await open(fake);
+    const started = Date.now();
+    const execution = conn.execute('stall', undefined, { highWaterMark: 5, timeoutMs: 60 });
+    await untilSent(fake);
+    await sleep(20);
+    fake.send(stall);
+    // Paused for longer than the timeout: no cancel yet.
+    await sleep(100);
+    expect(sent(fake)).toEqual(['stall']);
+    const error = await rejection(
+      (async () => {
+        for await (const _ of execution.rows()) {
+          // The server stays quiet after these rows.
+        }
+      })(),
+    );
+    expect(error).toMatchObject({ code: 'ETIMEOUT' });
+    // 20 ms before the rows and about 40 after them, plus the 100 ms paused.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+    expect(sent(fake)).toEqual(['stall', 'ATTN', 'SYNC 1']);
+    await conn.close();
+  });
+
   it('rejects a timeout that is no time, before anything is sent', async () => {
     const fake = server();
     const conn = await open(fake);

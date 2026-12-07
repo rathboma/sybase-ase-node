@@ -323,7 +323,8 @@ are UTF-16 on the wire regardless of charset, in the session byte order
 - **Cancel** (M6.2, D41; 03 §8): every streamed request can be cancelled,
   by its `Execution` (`cancel()`, leaving the loop), by its `signal`, by
   its timeout (`timeoutMs`, or the connection's `requestTimeoutMs`, counted
-  from the send) and by `conn.cancel()`. All four end in
+  from the send, stopped while reading is paused for the execution, D51)
+  and by `conn.cancel()`. All four end in
   `ExecutionStream.abort(reason)`, which drops the events waiting and asks
   the session to stop the request. One still queued is never sent and
   fails at once. For one in flight the session sends the attention (never
