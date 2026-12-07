@@ -10,8 +10,16 @@ import type { ByteOrder } from '../../../../src/protocol/bytes/byte-reader.ts';
 import type { ByteWriter } from '../../../../src/protocol/bytes/byte-writer.ts';
 import { AltOperator } from '../../../../src/protocol/tokens/altfmt.ts';
 import { ColInfoStatus } from '../../../../src/protocol/tokens/browse.ts';
+import { TOKEN_DECODERS, type Token } from '../../../../src/protocol/tokens/decoders.ts';
 import { TokenCode } from '../../../../src/protocol/tokens/index.ts';
+import { decodeRow } from '../../../../src/protocol/tokens/row.ts';
 import { ColumnStatus } from '../../../../src/protocol/tokens/rowfmt.ts';
+import {
+  createParseContext,
+  type TokenFramer,
+  TokenStreamParser,
+  withFraming,
+} from '../../../../src/protocol/tokens/token-stream-parser.ts';
 import { DataType } from '../../../../src/types/datatypes.ts';
 import { parseTokens, text8, text16, tokenBytes } from '../../../helpers/tokens.ts';
 
@@ -314,6 +322,66 @@ describe.each(ORDERS)('result-set token decoders (%s)', (order) => {
       type: 'ROW',
       values: [null, 9],
     });
+  });
+
+  it('decodes a row of several big LOBs once, however many packets it spans (#90)', () => {
+    const ptr = { info: (i: ByteWriter) => text16(i.u32(0x7fff_ffff), 't') };
+    const fmt = rowFmt(
+      { dataType: DataType.TEXT, ...ptr },
+      { dataType: DataType.TEXT, ...ptr },
+      { dataType: DataType.IMAGE, ...ptr },
+      { dataType: DataType.BLOB, info: (i) => text16(i.u8(3), '') },
+      { dataType: DataType.INT4 },
+    );
+    const size = 64 * 1024;
+    const a = 'a'.repeat(size);
+    const b = 'b'.repeat(size);
+    const c = Buffer.alloc(size, 0xcc);
+    const textPtr = (w: ByteWriter, data: Buffer) =>
+      w.u8(16).bytes(Buffer.alloc(24, 0x11)).u32(data.length).bytes(data);
+    const input = Buffer.concat([
+      fmt,
+      row((w) => {
+        textPtr(w, Buffer.from(a));
+        textPtr(w, Buffer.from(b));
+        textPtr(w, c);
+        // A BLOB in 1 KiB chunks.
+        w.u8(0).u16(0);
+        for (let at = 0; at < size; at += 1024) w.u32(0x8000_0400).bytes(Buffer.alloc(1024, 0x64));
+        w.u32(0);
+        w.i32(42);
+      }),
+    ]);
+    const ctx = createParseContext(order);
+    let texts = 0;
+    ctx.decodeText = (bytes) => {
+      // The LOB texts, not the format's names.
+      if (bytes.length === size) texts++;
+      return bytes.toString('utf8');
+    };
+    let rows = 0;
+    const counted = withFraming((reader, context) => {
+      rows++;
+      return decodeRow(reader, context);
+    }, decodeRow.frame as TokenFramer);
+    const parser = new TokenStreamParser({
+      decoders: new Map([...TOKEN_DECODERS, [TokenCode.ROW, counted]]),
+      context: ctx,
+    });
+    const tokens: Token[] = [];
+    // 512-byte packets: the row spans about 500 of them.
+    for (let at = 0; at < input.length; at += 512) {
+      parser.push(input.subarray(at, at + 512));
+      for (let t = parser.next(); t !== undefined; t = parser.next()) tokens.push(t);
+    }
+    parser.endMessage();
+    expect(tokens[1]).toEqual({
+      type: 'ROW',
+      values: [a, b, c, 'd'.repeat(size), 42],
+    });
+    // One try on the first packet, then one decode once all of it is there.
+    expect(rows).toBe(2);
+    expect(texts).toBe(3);
   });
 
   it('reads every ROW and KEY with the latest row format', () => {

@@ -289,6 +289,20 @@ describe.each(ORDERS)('ByteReader (%s)', (order) => {
       expect(reader.view(2).toString('hex')).toBe('0203');
     });
 
+    it('shortfall() says how many more bytes the last incomplete read needed', () => {
+      const reader = readerWith(order, '0102', '03');
+      expectNeedMore(() => reader.skip(10));
+      expect(reader.shortfall()).toBe(7);
+      expectNeedMore(() => reader.bytes(4));
+      expect(reader.shortfall()).toBe(1);
+      reader.skip(2);
+      expectNeedMore(() => reader.u32());
+      expect(reader.shortfall()).toBe(3);
+      reader.skip(1);
+      expectNeedMore(() => reader.u8());
+      expect(reader.shortfall()).toBe(1);
+    });
+
     it('rejects negative and fractional counts', () => {
       const reader = readerWith(order, '0102');
       for (const n of [-1, 1.5, Number.NaN]) {

@@ -6,9 +6,9 @@
 
 import { AseError } from '../../errors.ts';
 import { readTypeInfo } from '../../types/datatypes.ts';
-import { readValue, type Value, type ValueFormat } from '../../types/values.ts';
+import { readValue, skipValue, type Value, type ValueFormat } from '../../types/values.ts';
 import { readText8 } from './text.ts';
-import type { TokenDecoder } from './token-stream-parser.ts';
+import { type ParseContext, type TokenDecoder, withFraming } from './token-stream-parser.ts';
 
 export interface AltNameToken {
   readonly type: 'ALTNAME';
@@ -91,11 +91,22 @@ export interface AltRowToken {
 }
 
 /** `u16` id, then the values its ALTFMT describes. The token has no length. */
-export const decodeAltRow: TokenDecoder<AltRowToken> = (reader, ctx) => {
-  const id = reader.u16();
+function altFormatOf(id: number, ctx: ParseContext): AltFormat {
   const format = ctx.altFormats.get(id);
   if (format === undefined) {
     throw new AseError('EPROTOCOL', `no ALTFMT came before it for compute id ${id}`);
   }
-  return { type: 'ALTROW', id, values: format.columns.map((c) => readValue(reader, c, ctx)) };
-};
+  return format;
+}
+
+/** `u16` id, then the values its ALTFMT describes. The token has no length. */
+export const decodeAltRow: TokenDecoder<AltRowToken> = withFraming(
+  (reader, ctx) => {
+    const id = reader.u16();
+    const format = altFormatOf(id, ctx);
+    return { type: 'ALTROW', id, values: format.columns.map((c) => readValue(reader, c, ctx)) };
+  },
+  (reader, ctx) => {
+    for (const column of altFormatOf(reader.u16(), ctx).columns) skipValue(reader, column, ctx);
+  },
+);

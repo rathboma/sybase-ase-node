@@ -20,7 +20,7 @@ import {
   type TypeMapping,
   type TypeOptions,
 } from '../../../src/types/type-options.ts';
-import { readValue, type Value, type ValueFormat } from '../../../src/types/values.ts';
+import { readValue, skipValue, type Value, type ValueFormat } from '../../../src/types/values.ts';
 import { parseAllSplits } from '../../helpers/chunked.ts';
 
 const ORDERS: readonly ByteOrder[] = ['le', 'be'];
@@ -45,14 +45,25 @@ function decodeBytes(
   bytes: Buffer,
   types: TypeMapping = DEFAULT_TYPE_MAPPING,
 ): Value {
+  const full = { status: 0, userType: 0, ...format };
   return parseAllSplits(bytes, (chunks) => {
+    const ctx = createParseContext(order, types);
+    // The framing walk steps over exactly the bytes the decoder reads...
+    const skipper = new ByteReader(order);
+    for (const chunk of chunks) skipper.push(chunk);
+    skipValue(skipper, full, ctx);
+    expect(skipper.available()).toBe(0);
+    // ...and wants more when any of them is missing, as the decoder does.
+    if (bytes.length > 0) {
+      const short = new ByteReader(order);
+      short.push(bytes.subarray(0, -1));
+      expect(() => skipValue(short, full, ctx)).toThrow(
+        expect.objectContaining({ name: 'NEED_MORE_DATA' }),
+      );
+    }
     const reader = new ByteReader(order);
     for (const chunk of chunks) reader.push(chunk);
-    const value = readValue(
-      reader,
-      { status: 0, userType: 0, ...format },
-      createParseContext(order, types),
-    );
+    const value = readValue(reader, full, ctx);
     expect(reader.available()).toBe(0);
     return value;
   });
