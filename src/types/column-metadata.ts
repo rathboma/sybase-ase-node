@@ -4,7 +4,7 @@
 
 import { type AltColumnFormat, AltOperator } from '../protocol/tokens/altfmt.ts';
 import { type ColumnFormat, ColumnStatus } from '../protocol/tokens/rowfmt.ts';
-import { DataType } from './datatypes.ts';
+import { DataType, UserType } from './datatypes.ts';
 
 /** The SQL type of a column, as ASE names it. */
 export type AseTypeName =
@@ -111,8 +111,8 @@ const USER_TYPES: ReadonlyMap<number, AseTypeName> = new Map<number, AseTypeName
   [12, 'datetime'],
   [16, 'bit'],
   [18, 'varchar'],
-  [19, 'text'],
-  [20, 'image'],
+  [UserType.TEXT, 'text'],
+  [UserType.IMAGE, 'image'],
   [21, 'smallmoney'],
   [22, 'smalldatetime'],
   [23, 'real'],
@@ -121,9 +121,9 @@ const USER_TYPES: ReadonlyMap<number, AseTypeName> = new Map<number, AseTypeName
   [26, 'decimal'],
   [27, 'decimal'],
   [28, 'numeric'],
-  [34, 'unichar'],
-  [35, 'univarchar'],
-  [36, 'unitext'],
+  [UserType.UNICHAR, 'unichar'],
+  [UserType.UNIVARCHAR, 'univarchar'],
+  [UserType.UNITEXT, 'unitext'],
   [37, 'date'],
   [38, 'time'],
   [42, 'varchar'],

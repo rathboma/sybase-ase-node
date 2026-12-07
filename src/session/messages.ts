@@ -51,8 +51,34 @@ export function isErrorMessage(message: ServerMessage): boolean {
   return message.severity > 10;
 }
 
+/**
+ * Whether the tokens being read are an EED's extra data: the PARAMFMT and
+ * PARAMS after an EED with `FOLLOWS`, which are the message's, not the
+ * response's, up to the DONE that closes them (03 §6.1).
+ */
+export class EedExtraData {
+  private open = false;
+
+  /** Inside an EED's extra data. */
+  get active(): boolean {
+    return this.open;
+  }
+
+  /** Opens the extra data if `token` is an EED that says some follows. */
+  token(token: Token): void {
+    if (token.type === 'EED' && (token.status & EedStatus.FOLLOWS) !== 0) this.open = true;
+  }
+
+  /** A DONE was read, which closes the extra data: whether it was open. */
+  close(): boolean {
+    const was = this.open;
+    this.open = false;
+    return was;
+  }
+}
+
 /** Stands in for the message of a failed statement the server said nothing about. */
-const NO_MESSAGE: ServerMessage = {
+export const NO_MESSAGE: ServerMessage = {
   number: 0,
   severity: 0,
   state: 0,
