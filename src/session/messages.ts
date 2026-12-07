@@ -4,7 +4,7 @@
 
 import { ServerError, type ServerMessage } from '../errors.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
-import { type DoneToken, hasError } from '../protocol/tokens/done.ts';
+import type { DoneToken } from '../protocol/tokens/done.ts';
 import { EedStatus } from '../protocol/tokens/eed.ts';
 import type { QueryResult } from '../result.ts';
 
@@ -49,15 +49,6 @@ export function serverMessage(token: Token): ServerMessage | undefined {
 /** Severity above 10 is an error; 10 and below is information (03 §6.3). */
 export function isErrorMessage(message: ServerMessage): boolean {
   return message.severity > 10;
-}
-
-/**
- * The error a response stands for, or `undefined` if it succeeded (03
- * §6.3): see {@link requestError}.
- */
-export function responseError(tokens: readonly Token[]): ServerError | undefined {
-  const failed = tokens.some((t) => isDone(t) && hasError(t));
-  return requestError(serverMessages(tokens), failed);
 }
 
 /** Stands in for the message of a failed statement the server said nothing about. */

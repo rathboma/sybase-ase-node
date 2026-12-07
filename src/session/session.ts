@@ -82,13 +82,7 @@ import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { Deadline } from './deadline.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
-import {
-  isDone,
-  isErrorMessage,
-  responseError,
-  serverMessage,
-  serverMessages,
-} from './messages.ts';
+import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import type { IsolationLevel } from './transaction.ts';
@@ -287,7 +281,7 @@ interface BatchHooks {
   proceed(index: number): boolean;
 }
 
-/** What a SQL request produced, for the requests the driver makes itself. */
+/** What {@link Session.runSql} produced: the response's tokens and messages. */
 export interface SqlResponse {
   readonly tokens: readonly Token[];
   readonly messages: readonly ServerMessage[];
@@ -848,34 +842,37 @@ export class Session {
   }
 
   /**
-   * Runs `sql` as one LANGUAGE request, after any request before it.
-   * Resolves with the whole response, or rejects with the error it stands
+   * Runs `sql` as one LANGUAGE request through the request path
+   * ({@link stream}), after any request before it. Resolves with the
+   * response's tokens and messages, or rejects with the error it stands
    * for (a `ServerError` for an error-severity message) once all of it has
    * been read, so the session stays usable. Its messages go to
    * {@link onMessage}, or to {@link loginMessages} while the session opens.
+   * Follows `set char_convert` as every request does ({@link perform}).
    *
-   * After SQL with `set char_convert`, or a response that changed the
-   * charset, it asks the server which charset the session is in: ASE's
-   * ENVCHANGE can be missing or wrong after `set char_convert` (02 §5.1).
-   *
-   * For the driver's own requests: values decode by the default mapping,
-   * whatever the connection's `types`.
+   * For the driver's own requests (the setup batch, `init`, the password
+   * change) and tests: values decode by the default mapping, whatever the
+   * connection's `types`, and no request timeout applies (the connect
+   * timeout covers the setup).
    */
-  runSql(sql: string): Promise<SqlResponse> {
-    return this.request(
+  async runSql(sql: string): Promise<SqlResponse> {
+    const tokens: Token[] = [];
+    const messages: ServerMessage[] = [];
+    const observe = (token: Token): void => {
+      tokens.push(token);
+      const message = serverMessage(token);
+      if (message === undefined) return;
+      messages.push(message);
+      this.hear(message);
+    };
+    const execution = this.stream<Row>(
       () => this.encodeRequest({ sql }),
       sql,
-      async (payload) => {
-        const tokens = await this.exchange(PacketType.NORMAL, payload);
-        return () => {
-          const messages = serverMessages(tokens);
-          for (const message of messages) this.hear(message);
-          const error = responseError(tokens);
-          if (error !== undefined) throw error;
-          return { tokens, messages };
-        };
-      },
+      { types: DEFAULT_TYPE_MAPPING, errors: 'throw', timeoutMs: 0 },
+      { observe },
     );
+    await execution.collect();
+    return { tokens, messages };
   }
 
   /**
@@ -1427,24 +1424,15 @@ export class Session {
   }
 
   /**
-   * Runs a request once the requests before have finished (Rule 2), the
-   * session busy meanwhile. `encode` builds its message then, in the
-   * charset the session is in by that time; what can't be sent rejects
-   * before anything is. `read` sends the payload, reads the response, and
-   * returns how to settle the request. Before settling, after `sql` that
-   * has `set char_convert` or a response that changed the charset, asks
-   * the server which charset the session is in (02 §5.1); also when the
-   * request was cancelled, as it may have run that far.
+   * The body of a request, run in its turn (Rule 2), the session busy
+   * meanwhile. `encode` builds its message then, in the charset the
+   * session is in by that time; what can't be sent rejects before anything
+   * is. `read` sends the payload, reads the response, and returns how to
+   * settle the request. Before settling, after `sql` that has `set
+   * char_convert` or a response that changed the charset, asks the server
+   * which charset the session is in (02 §5.1); also when the request was
+   * cancelled, as it may have run that far.
    */
-  private request<T>(
-    encode: () => Uint8Array,
-    sql: string | undefined,
-    read: (payload: Uint8Array) => Promise<() => T>,
-  ): Promise<T> {
-    return this.serialize(() => this.perform(encode, sql, read));
-  }
-
-  /** The body of {@link request}, run in its turn. */
   private async perform<T, P = Uint8Array>(
     encode: () => P,
     sql: string | undefined,
@@ -1560,12 +1548,6 @@ export class Session {
     return this.serverCodec;
   }
 
-  /** Sends `sql` as a LANGUAGE request, in the session charset, and resolves with the response. */
-  private language(sql: string): Promise<Token[]> {
-    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
-    return this.exchange(PacketType.NORMAL, payload);
-  }
-
   /**
    * Switches to the charset the server says the session is in,
    * `@@client_csname`: the truth where ENVCHANGE isn't (02 §5.1). Asked
@@ -1583,10 +1565,16 @@ export class Session {
    */
   private async syncCharset(): Promise<void> {
     this.charsetChanged = false;
-    const tokens = await this.language(`print '${CSNAME_MARKER}%1!', @@client_csname`);
-    const printed = serverMessages(tokens).find(
-      (m) => m.number === 0 && m.severity <= 10 && m.message.startsWith(CSNAME_MARKER),
-    );
+    const sql = `print '${CSNAME_MARKER}%1!', @@client_csname`;
+    const payload = encodeLanguage(this.currentCharset.encode(sql), this.config.byteOrder);
+    let printed: ServerMessage | undefined;
+    await this.send(PacketType.NORMAL, payload, (token) => {
+      if (printed !== undefined) return;
+      const m = serverMessage(token);
+      if (m !== undefined && m.number === 0 && m.severity <= 10) {
+        if (m.message.startsWith(CSNAME_MARKER)) printed = m;
+      }
+    });
     if (printed === undefined) return;
     const value = printed.message.slice(CSNAME_MARKER.length).replaceAll('\0', '').trim();
     const name = value === '' ? this.serverCharset : value;
@@ -1667,7 +1655,11 @@ export class Session {
     this.destroy();
   }
 
-  /** Sends one message and resolves with the tokens of the response, up to EOM. */
+  /**
+   * Sends one message and resolves with the tokens of the response, up to
+   * EOM. Only for the login and the logout, which have no request turn of
+   * their own; requests go through {@link stream}.
+   */
   private async exchange(type: number, payload: Uint8Array): Promise<Token[]> {
     const tokens: Token[] = [];
     await this.send(type, payload, (token) => tokens.push(token));
