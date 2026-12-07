@@ -86,8 +86,21 @@ export interface ConnectOptions {
   readonly database?: string | undefined;
   /** Shown in `sysprocesses.program_name`. Default `sybase-ase-node`. */
   readonly appName?: string | undefined;
-  /** Shown in `sysprocesses.hostname`. Default: this machine's host name. */
+  /**
+   * Shown in `sysprocesses.hostname`. Default: this machine's host name.
+   * Longer than 30 bytes is cut to 30; a character that takes more than one
+   * byte in the client charset (any non-ASCII one under utf8) becomes `?`.
+   * `''` leaves the column NULL.
+   */
   readonly clientHostName?: string | undefined;
+  /**
+   * Shown in `sysprocesses.hostprocess`. Default: this process's id. An app
+   * with one connection per window or tab can say which one each is for.
+   * It is fixed at login, so every connection of a pool shares it: to name
+   * the user per request, run `set clientname '...'` instead. Cut to 30 bytes
+   * and charset-limited like `clientHostName`; `''` leaves the column NULL.
+   */
+  readonly clientProcessId?: string | undefined;
   /** Language for server messages. Default: the login's default language. */
   readonly language?: string | undefined;
   /**
@@ -287,6 +300,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkOptionalString('database', options.database);
   checkOptionalString('appName', options.appName);
   checkOptionalString('clientHostName', options.clientHostName);
+  checkOptionalString('clientProcessId', options.clientProcessId);
   checkOptionalString('language', options.language);
   checkObject('session', session);
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
@@ -326,7 +340,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
     database: options.database || undefined,
     appName: options.appName ?? DEFAULT_APP_NAME,
     hostName: options.clientHostName ?? hostname(),
-    hostProcess: String(process.pid),
+    hostProcess: options.clientProcessId ?? String(process.pid),
     language: options.language ?? '',
     // ASE's names are lowercase; ENVCHANGE and @@client_csname report them so.
     charset: charset.toLowerCase(),

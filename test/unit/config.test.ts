@@ -48,6 +48,12 @@ describe('resolveConfig', () => {
     expect(resolveConfig({ ...BASE, socket }).socket).toBe(socket);
   });
 
+  it("passes '' through as the host fields, which ASE stores as NULL", () => {
+    const config = resolveConfig({ ...BASE, clientHostName: '', clientProcessId: '' });
+    expect(config.hostName).toBe('');
+    expect(config.hostProcess).toBe('');
+  });
+
   it('takes what it is given', () => {
     const signal = new AbortController().signal;
     const codec = (): undefined => undefined;
@@ -59,6 +65,7 @@ describe('resolveConfig', () => {
       database: 'db1',
       appName: 'app',
       clientHostName: 'me',
+      clientProcessId: 'tab 3',
       language: 'french',
       charset: 'CP850',
       codec,
@@ -86,6 +93,7 @@ describe('resolveConfig', () => {
       database: 'db1',
       appName: 'app',
       hostName: 'me',
+      hostProcess: 'tab 3',
       language: 'french',
       // ASE's charset names are lowercase.
       charset: 'cp850',
@@ -117,6 +125,7 @@ describe('resolveConfig', () => {
       database: unset,
       appName: unset,
       clientHostName: unset,
+      clientProcessId: unset,
       language: unset,
       charset: unset,
       codec: unset,
@@ -224,6 +233,11 @@ describe('resolveConfig', () => {
     ['a password that is no string', { password: 123 as never }, /password must be a string/],
     ['an appName that is no string', { appName: 123 as never }, /appName must be a string/],
     ['a database that is no string', { database: 123 as never }, /database must be a string/],
+    [
+      'a clientProcessId that is no string',
+      { clientProcessId: 7 as never },
+      /clientProcessId must be a string/,
+    ],
     [
       'a clientHostName that is no string',
       { clientHostName: {} as never },

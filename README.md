@@ -108,6 +108,7 @@ most:
 | `user`, `password` | | the login |
 | `database` | the login's default | `use`d after login |
 | `appName` | `sybase-ase-node` | shown in `sysprocesses.program_name` |
+| `clientHostName`, `clientProcessId` | host name, process id | shown in `sysprocesses.hostname` and `hostprocess` |
 | `newPassword` | | changes an expired password while connecting ([Errors](#errors)) |
 | `passwordEncryption` | `'auto'` | `'require'` refuses to send it in clear; `'disable'` never encrypts |
 | `charset` | `'utf8'` | the client charset ([Character sets](#character-sets)) |

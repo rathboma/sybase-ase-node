@@ -319,7 +319,7 @@ branch, 2026-10-12): `apps/studio/src/lib/db`,
 
 **Connection and session**
 1. Host and port, user and password, optional `database` (sent as `use`
-   after login). `appName`, `clientHostName`, `language`, requested client
+   after login). `appName`, `clientHostName`, `clientProcessId`, `language`, requested client
    `charset`.
 2. TLS (`tls.ConnectionOptions` pass-through). RSA password encryption when
    the server demands it (`net password encryption reqd`). Both are off in
@@ -489,6 +489,7 @@ export interface ConnectOptions {
   database?: string;                          // `use` after login
   appName?: string;
   clientHostName?: string;
+  clientProcessId?: string;                   // sysprocesses.hostprocess (#95)
   language?: string;
   charset?: string;                           // requested client charset; falls back to server's
   codec?: Codec;                              // for charsets without a built-in codec (§5.7)
