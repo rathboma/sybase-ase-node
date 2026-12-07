@@ -386,7 +386,7 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   `query()` (so they queue, take `signal`/`timeoutMs` and fail with
   `ServerError`): `begin tran`, `commit tran`, `rollback tran [sp]`,
   `save tran [sp]`. Every connection handle reaches its session through
-  one `SessionAccess` (`src/session-access.ts`, #98): `live()`,
+  one `SessionAccess` (`src/session/access.ts`, #98): `live()`,
   `forRequest()`, `owner()`, its transaction `scope`, the option
   resolvers (which add the handle's turn check) and `traced()`. A plain
   `Connection`'s is `ConnectionAccess`; a transaction's handle and a
