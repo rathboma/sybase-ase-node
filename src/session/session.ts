@@ -848,11 +848,12 @@ export class Session {
    * been read, or rejects with the error it stands for (a `ServerError`,
    * no `partial`); rows are read and dropped. Its messages go to
    * {@link onMessage}, or to {@link loginMessages} while the session
-   * opens. Values decode by the default mapping, whatever the connection's
+   * opens, once the response has been read. Values decode by the default mapping, whatever the connection's
    * `types`, and no request timeout applies (the connect timeout covers
    * the setup).
    */
   private async own(sql: string, observe?: (token: Token) => void): Promise<void> {
+    const messages: ServerMessage[] = [];
     const execution = this.stream<Row>(
       () => this.encodeRequest({ sql }),
       sql,
@@ -861,13 +862,24 @@ export class Session {
         observe: (token) => {
           observe?.(token);
           const message = serverMessage(token);
-          if (message !== undefined) this.hear(message);
+          if (message !== undefined) messages.push(message);
         },
       },
     );
-    for await (const _ of execution.rows()) {
-      // Dropped: only the messages and the outcome matter.
+    try {
+      for await (const _ of execution.rows()) {
+        // Dropped: only the messages and the outcome matter.
+      }
+    } catch (error) {
+      // A response read to its end, with an error: its messages count.
+      // One cut short (the connection lost, a failed login script's
+      // message, 01 §6.4) says what happened in its error.
+      if (error instanceof ServerError && error.code === 'ESERVER') {
+        for (const message of messages) this.hear(message);
+      }
+      throw error;
     }
+    for (const message of messages) this.hear(message);
   }
 
   /**
