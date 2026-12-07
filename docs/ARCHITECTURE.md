@@ -214,15 +214,17 @@ because it needs an extra round trip. Full byte layout:
 
 ## Data types
 
-`src/types/` has one module per family (integers, floats, money, datetime,
-numeric, character, binary, lob, bit, ...), each decoding its values and
-mapping them to JS. `readTypeInfo()`/`writeTypeInfo()`
-(`datatypes.ts`) read and write the per-column format info in
-ROWFMT/PARAMFMT (length, precision/scale, locale...), `readValue()`
-(`values.ts`) decodes a value for ROW/PARAMS by its family, and
-`writeValue()` frames encoded bytes by the type's layout. Turning JS
-values into those bytes is all in `param-encoder.ts` (and
-`param-batch.ts` for `executeMany`).
+`src/types/` decodes values by family (`integer.ts` with bit,
+`float.ts`, `money.ts`, `datetime.ts`, `numeric.ts`, `decimal.ts`,
+`character.ts`, `lob.ts`; binary is a slice in `values.ts`) and maps them
+to JS. `readTypeInfo()`/`writeTypeInfo()` (`datatypes.ts`) read and write
+the per-column format info in ROWFMT/PARAMFMT (length, precision/scale,
+locale...), and `readValue()`/`writeValue()` (`values.ts`) decode a value
+for ROW/PARAMS and frame encoded bytes by the type's layout. The JS side
+of parameters (type inference, checks, conversion) is all in
+`param-encoder.ts` (and `param-batch.ts` for `executeMany`), which uses
+the families' low-level writers (`writeNumeric`, `writeMoney`,
+`writeBlob`...).
 
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
 (`src/types/type-options.ts`) changes it on the connection and per request,
