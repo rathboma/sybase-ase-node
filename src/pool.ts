@@ -57,8 +57,8 @@ export interface PoolOptions extends Omit<ConnectOptions, 'signal' | 'newPasswor
   readonly max?: number | undefined;
   /**
    * Connections kept open even when idle, opened when the pool is made
-   * and again after one closes. Default 0. A failure to open one isn't
-   * reported until a connection is asked for.
+   * and again after one closes. Default 0. A failure to open one is
+   * emitted as `'connectionError'` (phase `connect`).
    */
   readonly min?: number | undefined;
   /**
@@ -203,22 +203,6 @@ interface Waiter {
   readonly reject: (error: unknown) => void;
 }
 
-/**
- * A pool of connections to one server (ecosystem.md §4.3). Requests made
- * through it (`query()`, `execute()`, `callProcedure()`) each take a
- * connection for as long as they run; `acquire()` and `withConnection()`
- * keep one for a run of requests (a GUI's editor tab, a stream), and
- * `transaction()` for a transaction. Every connection comes back as the
- * pool found it, as far as TDS allows ({@link ReleaseMode}): TDS 5.0 has
- * no way to reset a session, so temp tables, `set` options a request
- * changed and variables... stay with the connection.
- *
- * Connections open as they are needed, up to `max`; those asked for while
- * none is free wait in order, up to `acquireTimeoutMs`. A connection
- * that closes (the server dropped it, a protocol error, a cancel that
- * went unacknowledged) is forgotten and replaced as needed; a request
- * that fails because of it isn't retried.
- */
 /** Where in the pool's own work a {@link PoolConnectionError} happened. */
 export type PoolErrorPhase = 'connect' | 'validate' | 'reset' | 'onRelease' | 'idle';
 
@@ -227,7 +211,8 @@ export interface PoolConnectionError {
   /** What went wrong: the server's error, the socket's, what `onRelease` threw... */
   readonly error: unknown;
   /**
-   * `connect`: opening a connection no caller was waiting for (`min`);
+   * `connect`: opening a connection no caller was waiting for (`min`),
+   * or rolling back a transaction a new one's setup left open;
    * `validate`: the ping of `validate: 'onAcquire'`; `reset`: putting a
    * released connection back (the rollback, `use`, deallocating
    * statements); `onRelease`: the `onRelease` function threw;
@@ -245,6 +230,22 @@ export interface PoolEvents {
   connectionError: [event: PoolConnectionError];
 }
 
+/**
+ * A pool of connections to one server (ecosystem.md §4.3). Requests made
+ * through it (`query()`, `execute()`, `callProcedure()`) each take a
+ * connection for as long as they run; `acquire()` and `withConnection()`
+ * keep one for a run of requests (a GUI's editor tab, a stream), and
+ * `transaction()` for a transaction. Every connection comes back as the
+ * pool found it, as far as TDS allows ({@link ReleaseMode}): TDS 5.0 has
+ * no way to reset a session, so temp tables, `set` options a request
+ * changed and variables... stay with the connection.
+ *
+ * Connections open as they are needed, up to `max`; those asked for while
+ * none is free wait in order, up to `acquireTimeoutMs`. A connection
+ * that closes (the server dropped it, a protocol error, a cancel that
+ * went unacknowledged) is forgotten and replaced as needed; a request
+ * that fails because of it isn't retried.
+ */
 export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   private readonly config: PoolConfig;
   private readonly open: (config: SessionConfig) => Promise<Session>;
@@ -729,7 +730,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
       return;
     }
     const onRelease = fresh ? 'rollback' : this.config.onRelease;
-    let phase: PoolErrorPhase = 'reset';
+    let phase: PoolErrorPhase = fresh ? 'connect' : 'reset';
     try {
       // Whatever onRelease: the holder's statements are no one else's, and
       // would pile up on the server for the session's life (03 §4.3).
