@@ -257,7 +257,8 @@ const ROW_MODES: readonly RowMode[] = ['object', 'array'];
  * the user name and other strings when it is built.
  */
 export function resolveConfig(options: ConnectOptions): SessionConfig {
-  const { host, user, session = {} } = options;
+  const { host, user } = options;
+  const session = options.session ?? {};
   if (typeof host !== 'string' || host === '')
     throw new TypeError('host must be a non-empty string');
   if (typeof user !== 'string') throw new TypeError('user must be a string');
@@ -279,7 +280,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkOptionalString('appName', options.appName);
   checkOptionalString('clientHostName', options.clientHostName);
   checkOptionalString('language', options.language);
-  if (typeof session !== 'object' || session === null) {
+  if (typeof session !== 'object') {
     throw new TypeError('session must be an object');
   }
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
@@ -346,16 +347,16 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   };
 }
 
-/** Throws a `TypeError` unless `value` is a string or undefined. */
+/** Throws a `TypeError` unless `value` is a string, or null or undefined (the default). */
 function checkOptionalString(name: string, value: unknown): void {
-  if (value !== undefined && typeof value !== 'string') {
+  if (value != null && typeof value !== 'string') {
     throw new TypeError(`${name} must be a string`);
   }
 }
 
-/** Throws a `TypeError` unless `value` is a boolean or undefined. */
+/** Throws a `TypeError` unless `value` is a boolean, or null or undefined (the default). */
 function checkOptionalBoolean(name: string, value: unknown): void {
-  if (value !== undefined && typeof value !== 'boolean') {
+  if (value != null && typeof value !== 'boolean') {
     throw new TypeError(`${name} must be a boolean`);
   }
 }

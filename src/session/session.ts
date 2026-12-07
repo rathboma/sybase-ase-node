@@ -1172,8 +1172,10 @@ export class Session {
           !(error instanceof ServerError) &&
           error.partial === undefined
         ) {
+          // Its cause as query()'s would be (the signal's reason, the socket
+          // error), or the error itself when it has none (destroy(mine)).
           throw new AseError(error.code, error.message, {
-            cause: error,
+            cause: error.cause ?? error,
             partial: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
           });
         }

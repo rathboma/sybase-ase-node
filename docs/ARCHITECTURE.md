@@ -560,8 +560,9 @@ jConnect's. For APM tools, `conn.query()` runs through the
 `:error`) while it has subscribers, with a `QueryTraceContext` of `{ sql,
 connection, host, port, user, database, spid }` plus the `result` or
 `error`. `callProcedure()`, `executeMany()` and prepared statements are
-traced the same way. `execute()` and `ping()` aren't: a stream has no
-single result to report (#94), so APM tools don't see streamed queries.
+traced the same way. `execute()` and `ping()` aren't (#94): a stream
+has no single result to report, and a ping is no query, so APM tools don't
+see streamed queries.
 
 ## Repository layout
 

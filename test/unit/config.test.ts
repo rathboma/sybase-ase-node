@@ -171,6 +171,18 @@ describe('resolveConfig', () => {
     );
   });
 
+  it('takes null as the default for the string and boolean options, as undefined', () => {
+    const config = resolveConfig({
+      ...BASE,
+      password: null as never,
+      appName: null as never,
+      language: null as never,
+      session: { chained: null as never, init: null as never },
+    });
+    expect(config).toMatchObject({ password: '', appName: 'sybase-ase-node', chained: false });
+    expect(resolveConfig({ ...BASE, session: null as never }).chained).toBe(false);
+  });
+
   it('treats an empty database or a blank init as none', () => {
     const config = resolveConfig({ ...BASE, database: '', session: { init: ' \n' } });
     expect(config.database).toBeUndefined();
