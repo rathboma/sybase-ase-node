@@ -928,3 +928,17 @@ describe("'connectionError': the pool's own failures, which no caller hears (#10
 });
 
 function noop(): void {}
+
+describe('execute(), failing as it is handed its connection', () => {
+  it('ends the reading with the error once the connection is back', async () => {
+    const { pool } = fakePool({ max: 1 });
+    const held = await pool.acquire();
+    // Two values for one placeholder: EPARAM, once there is a connection to bind on.
+    const iterator = pool.execute('select ? as a', [1, 2])[Symbol.asyncIterator]();
+    const step = iterator.next();
+    await held.release();
+    expect(await rejection(step)).toMatchObject({ code: 'EPARAM' });
+    expect(pool.stats).toMatchObject({ idle: 1, busy: 0 });
+    await pool.end();
+  });
+});

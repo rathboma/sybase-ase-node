@@ -17,6 +17,7 @@ import {
   Connection,
   ConnectionAccess,
   type ConnectionState,
+  executeInto,
   isolationOf,
   resultOptionsOf,
 } from './connection.ts';
@@ -548,11 +549,12 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
         this.executing.add(connection);
         // end() may have come between the hand-over and now.
         if (this.ended) this.abandon(connection);
-        connection.executeInto<R>(sql, params, options, execution);
         // Back as soon as the connection is done with the request, read or
         // not: what the reader hasn't taken yet waits in the execution.
-        // The reading's end waits for it, so a caller that read it finds it free.
+        // The reading's end waits for it, so a caller that read it finds it
+        // free: held first, as the call below may fail the execution at once.
         execution.holdReadingUntil(execution.settled.then(() => connection.release()));
+        executeInto<R>(connection, sql, params, options, execution);
       },
       (error: unknown) => {
         if (!waiting.signal.aborted) execution.fail(error);

@@ -105,6 +105,18 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   return new Connection(await openSession(resolveConfig(options)));
 }
 
+/**
+ * `connection.execute()` streaming into an execution made before there was
+ * a connection for it: for `pool.execute()`, not part of the API.
+ */
+export let executeInto: <R>(
+  connection: Connection,
+  sql: string | Statement,
+  params: Params | undefined,
+  options: RequestOptions | undefined,
+  into: ExecutionStream<R>,
+) => ExecutionStream<R>;
+
 export class Connection extends EventEmitter<ConnectionEvents> {
   protected readonly session: Session;
   private accessOnce: ConnectionAccess | undefined;
@@ -361,13 +373,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     return this.executeInto<R>(sql, params, options, undefined);
   }
 
+  static {
+    executeInto = (connection, sql, params, options, into) =>
+      connection.executeInto(sql, params, options, into);
+  }
+
   /**
    * {@link execute}, streaming into `into` when given: an execution made
    * before there was a connection for it (`pool.execute()`), which then
    * fails with what fails the call.
-   * @internal
    */
-  executeInto<R>(
+  private executeInto<R>(
     sql: string | Statement,
     params: Params | undefined,
     options: RequestOptions | undefined,
