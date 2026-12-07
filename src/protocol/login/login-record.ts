@@ -19,7 +19,7 @@ export const SecLogin = {
   CHALLENGE: 0x02,
   LABELS: 0x04,
   APPDEFINED: 0x08,
-  /** Kerberos/GSS security session. Out of scope (01 §7.4). */
+  /** Kerberos/GSS security session. Out of scope (01 §7.5). */
   SECSESS: 0x10,
   /** RSA without a nonce (MSG 14). Unsupported. */
   ENCRYPT2: 0x20,

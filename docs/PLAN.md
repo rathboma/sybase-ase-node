@@ -22,7 +22,7 @@ and [`../CLAUDE.md`](../CLAUDE.md) for the tools.
 | M8 | Transactions, session state and Pool | ✅ done | #38 (#39-#40) |
 | M9 | Prepared statements (TDS_DYNAMIC) and batched execution | 🟨 in progress (M9.1 prepared statements, `executeMany` done) | #41 (#42-#43) |
 | M10 | 1.0: docs, examples, compatibility matrix, release | 🟨 in progress | #44 (#45-#47) |
-| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91, #94, #100, #101, #90, #118, #97, #98, #99, #106, #107, #103, #104, #108, #109, #105 done) | #87 (#88-#110) |
+| Review | Driver review (Dec 2026): bugs, architecture, redundant code | 🟨 in progress (#89, #88, #93, #92, #91, #94, #100, #101, #90, #118, #97, #98, #99, #106, #107, #103, #104, #108, #109, #105, #110 done) | #87 (#88-#110) |
 | later | Bulk copy, cursors, LOB locators, Kerberos, HA/failover | — | #48 |
 
 Each milestone has a tracking issue on GitHub (rathboma/sybase-ase-node) with
@@ -827,7 +827,7 @@ Tasks:
 - Bulk copy (`insert bulk`, packet type 0x07), estimated at 2-4 weeks (03 §10)
 - Server-side cursors (`TDS_CURDECLARE`...), only if needed beyond streaming (03 §9)
 - LOB locators (`set send_locator on`, BLOB types 6/7/8, capability 101)
-- Kerberos / LDAP / SSO auth; ODCE (ENCRYPT4 + command encryption)
+- Kerberos/GSSAPI and SSO auth (LDAP and PAM already work: server-side, 01 §7.5); ODCE (ENCRYPT4 + command encryption)
 - HA failover / login redirection (Cluster Edition), `TDS_EVENTNOTICE`
 
 ---

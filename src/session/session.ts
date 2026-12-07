@@ -729,11 +729,6 @@ export class Session {
     return this.statements.has(id);
   }
 
-  /** The ids of the statements prepared on this session that haven't been deallocated. */
-  get preparedStatements(): readonly string[] {
-    return this.statements.ids();
-  }
-
   /**
    * Runs `request.sql`, one DML statement, once per row of parameters, as
    * a batched language command (03 §2.4): requests of one packet each (or
