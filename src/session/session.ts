@@ -76,7 +76,7 @@ import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts
 import { BatchTracker, packBatch } from './batch.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { Deadline } from './deadline.ts';
-import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
+import { DEFAULT_HIGH_WATER_MARK, type ExecutionControl, ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
 import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams, type ProcedureParam } from './procedure.ts';
@@ -244,6 +244,11 @@ interface StreamHooks<R> {
   readonly settled?: ((error: unknown) => void) | undefined;
   /** Sends a batch's messages ({@link executeMany}). */
   readonly batch?: BatchHooks | undefined;
+  /**
+   * The execution to stream into, made before the request had a session
+   * (`pool.execute()`): its options stand, and it watches its own signal.
+   */
+  readonly into?: ExecutionStream<R> | undefined;
 }
 
 /** A batch: one statement, run once per row of parameters (`executeMany()`). */
@@ -848,8 +853,8 @@ export class Session {
    * execution before anything is sent (`EPARAM`, `ECHARSET`). Values
    * decode as `types` says. Follows `set char_convert` as every request does, before the execution ends.
    */
-  execute<R>(request: SqlRequest): ExecutionStream<R> {
-    return this.stream<R>(() => this.encodeRequest(request), request.sql, request);
+  execute<R>(request: SqlRequest, into?: ExecutionStream<R>): ExecutionStream<R> {
+    return this.stream<R>(() => this.encodeRequest(request), request.sql, request, { into });
   }
 
   /**
@@ -1202,7 +1207,7 @@ export class Session {
     encode: () => Uint8Array | readonly Uint8Array[],
     sql: string | undefined,
     options: ResultOptions,
-    { finish, observe: watch, settled, batch }: StreamHooks<R> = {},
+    { finish, observe: watch, settled, batch, into }: StreamHooks<R> = {},
   ): ExecutionStream<R> {
     const {
       rowMode = this.config.rowMode,
@@ -1236,36 +1241,40 @@ export class Session {
             void execution.abort(new AseError('ETIMEOUT', took));
           })
         : undefined;
-    const execution: ExecutionStream<R> = new ExecutionStream<R>(
-      { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
-      {
-        pause: () => {
-          if (!inFlight()) return;
-          turn.paused = true;
-          this.transport.pause();
-          // The server only waits on TCP now: its time is what counts (D51).
-          deadline?.pause();
-          // Left unread when the connection is closing: nobody will read it
-          // now (D50), so cancel it rather than wait. Not from inside the
-          // push that paused it. A reader that has it is waited for.
-          const reason = this.unreadReason;
-          if (reason !== undefined && !execution.claimed) {
-            queueMicrotask(() => void execution.abort(reason));
-          }
-        },
-        resume: () => {
-          turn.paused = false;
-          deadline?.resume();
-          if (inFlight()) this.transport.resume();
-        },
-        cancel: (reason) => {
-          turn.cancelled = reason;
-          if (!turn.started) return undefined;
-          this.interrupt(turn, reason);
-          return turn.over.promise;
-        },
+    const control: ExecutionControl = {
+      pause: () => {
+        if (!inFlight()) return;
+        turn.paused = true;
+        this.transport.pause();
+        // The server only waits on TCP now: its time is what counts (D51).
+        deadline?.pause();
+        // Left unread when the connection is closing: nobody will read it
+        // now (D50), so cancel it rather than wait. Not from inside the
+        // push that paused it. A reader that has it is waited for.
+        const reason = this.unreadReason;
+        if (reason !== undefined && !execution.claimed) {
+          queueMicrotask(() => void execution.abort(reason));
+        }
       },
-    );
+      resume: () => {
+        turn.paused = false;
+        deadline?.resume();
+        if (inFlight()) this.transport.resume();
+      },
+      cancel: (reason) => {
+        turn.cancelled = reason;
+        if (!turn.started) return undefined;
+        this.interrupt(turn, reason);
+        return turn.over.promise;
+      },
+    };
+    const execution: ExecutionStream<R> =
+      into ??
+      new ExecutionStream<R>(
+        { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
+        control,
+      );
+    into?.attach(control);
     this.serialize(async () => {
       if (turn.cancelled !== undefined) return;
       turn.started = true;
@@ -1320,7 +1329,7 @@ export class Session {
       // nothing it throws may become an unhandled rejection.
       .catch((error: unknown) => execution.fail(error));
     // Last: a signal that has already aborted cancels at once.
-    if (signal !== undefined) execution.watch(signal);
+    if (signal !== undefined && into === undefined) execution.watch(signal);
     return execution;
   }
 

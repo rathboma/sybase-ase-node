@@ -358,15 +358,32 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
+    return this.executeInto<R>(sql, params, options, undefined);
+  }
+
+  /**
+   * {@link execute}, streaming into `into` when given: an execution made
+   * before there was a connection for it (`pool.execute()`), which then
+   * fails with what fails the call.
+   * @internal
+   */
+  executeInto<R>(
+    sql: string | Statement,
+    params: Params | undefined,
+    options: RequestOptions | undefined,
+    into: ExecutionStream<R> | undefined,
+  ): ExecutionStream<R> {
     let request: SqlRequest;
     let session: Session;
     try {
       session = this.access.forRequest();
       [, request] = this.sqlRequest(sql, params, options);
     } catch (error) {
-      return ExecutionStream.failed<R>(error);
+      if (into === undefined) return ExecutionStream.failed<R>(error);
+      into.fail(error);
+      return into;
     }
-    return session.execute<R>(request);
+    return session.execute<R>(request, into);
   }
 
   /**

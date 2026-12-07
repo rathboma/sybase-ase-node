@@ -478,13 +478,19 @@ an application with no listener (#100). A released `PooledConnection` reports `i
 `database` as they were at release.
 
 `pool.query()`, `callProcedure()`, `executeMany()` and `withConnection()` are acquire,
-run, release; `pool.execute()` returns a `PooledExecution` that acquires
-when created, becomes the connection's execution, and gives the
-connection back once the session is done with the request
+run, release; `pool.execute()` returns an `ExecutionStream` at once
+(#99) and acquires for it. Until a connection comes, a stand-in control
+makes a cancel (or its signal) abort the acquire: nothing is sent and the
+reading fails with the reason. Once one comes, the session attaches to
+the same execution (`Session.execute(request, into)`,
+`ExecutionStream.attach()`), which keeps its own options and signal. The
+connection goes back once the session is done with the request
 (`ExecutionStream.settled`: the response read into the execution, or
 the request failed or was cancelled and acknowledged), whether or not the
-reader has caught up. A cancel while it waits for a connection aborts the
-acquire, and nothing is sent.
+reader has caught up; the end of the reading (the loop's last step,
+`collect()`, `cancel()`, leaving the loop) waits for that hand-back
+(`holdReadingUntil()`), so a caller that has read it finds the
+connection free.
 
 ## Transport
 

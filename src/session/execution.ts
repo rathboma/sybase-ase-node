@@ -21,6 +21,9 @@ import type {
   RowMode,
 } from '../result.ts';
 import { abortError, onAbort } from './abort.ts';
+
+const noop = (): void => {};
+
 import { type OutputParam, ResponseReader, ResultCollector } from './response.ts';
 
 /** `highWaterMark` unless a request says otherwise. */
@@ -61,7 +64,7 @@ const CONSUMERS: Record<Consumer, string> = {
 };
 
 interface Waiter {
-  resolve(result: IteratorResult<unknown>): void;
+  resolve(result: IteratorResult<unknown> | Promise<IteratorResult<unknown>>): void;
   reject(error: unknown): void;
 }
 
@@ -76,7 +79,7 @@ const NO_CONTROL: ExecutionControl = {
 
 export class ExecutionStream<R> implements Execution<R> {
   private readonly options: ExecutionOptions<R>;
-  private readonly control: ExecutionControl;
+  private control: ExecutionControl;
   private readonly reader: ResponseReader;
   /** Waiting events, from {@link head} on; taken ones are cleared. */
   private queue: (ResultEvent<R> | undefined)[] = [];
@@ -104,6 +107,8 @@ export class ExecutionStream<R> implements Execution<R> {
   /** The iterator has ended (done, thrown or returned): it has nothing more to give. */
   private finished = false;
   private readonly over = Promise.withResolvers<void>();
+  /** What the end of the reading waits for besides the request: {@link holdReadingUntil}. */
+  private holding: Promise<void> | undefined;
 
   constructor(options: ExecutionOptions<R>, control: ExecutionControl) {
     this.options = options;
@@ -160,6 +165,36 @@ export class ExecutionStream<R> implements Execution<R> {
   }
 
   // The session's side.
+
+  /**
+   * Hands an execution made before its request had a connection (`pool.execute()`)
+   * to the session that runs it: from now on `control` pauses, resumes and
+   * cancels it. Until then, the control it was made with stands in.
+   */
+  attach(control: ExecutionControl): void {
+    this.control = control;
+  }
+
+  /**
+   * The reading ends (the loop's last step, `collect()`, `cancel()`, leaving
+   * the loop) only once `promise` has settled too: a pooled execution's
+   * connection going back to the pool, so a caller that has read it to
+   * the end finds the connection free.
+   */
+  holdReadingUntil(promise: Promise<void>): void {
+    this.holding = promise.then(noop, noop);
+  }
+
+  /** `value`, once whatever {@link holdReadingUntil} named has settled. */
+  private held<T>(value: T): Promise<T> {
+    return this.holding === undefined ? Promise.resolve(value) : this.holding.then(() => value);
+  }
+
+  /** Rejects with `error`, once whatever {@link holdReadingUntil} named has settled. */
+  private async heldThrow(error: unknown): Promise<never> {
+    if (this.holding !== undefined) await this.holding;
+    throw error;
+  }
 
   /**
    * Cancels the execution when `signal` aborts, at once if it already
@@ -222,13 +257,18 @@ export class ExecutionStream<R> implements Execution<R> {
   }
 
   collect(): Promise<QueryResult<R>> {
+    let collecting: Promise<QueryResult<R>>;
     try {
-      return this.startCollecting();
+      collecting = this.startCollecting();
     } catch (error) {
       // Resuming reads runs the session's work in this call, its close
       // listeners included: what they throw rejects, as a promise should.
       return Promise.reject(error);
     }
+    return collecting.then(
+      (result) => this.held(result),
+      (error: unknown) => this.heldThrow(error),
+    );
   }
 
   private startCollecting(): Promise<QueryResult<R>> {
@@ -264,7 +304,8 @@ export class ExecutionStream<R> implements Execution<R> {
   }
 
   cancel(): Promise<void> {
-    return this.abort(new AseError('ECANCEL', 'the request was cancelled'));
+    const stopping = this.abort(new AseError('ECANCEL', 'the request was cancelled'));
+    return this.holding === undefined ? stopping : stopping.then(() => this.held(undefined));
   }
 
   /**
@@ -319,7 +360,12 @@ export class ExecutionStream<R> implements Execution<R> {
 
   private iterator<T>(): AsyncIterableIterator<T> {
     const next = (): Promise<IteratorResult<T>> => this.next() as Promise<IteratorResult<T>>;
-    const stop = (): Promise<IteratorResult<T>> => this.stop() as Promise<IteratorResult<T>>;
+    const stop = async (): Promise<IteratorResult<T>> => {
+      const step = (await this.stop()) as IteratorResult<T>;
+      // A pooled execution: the cancel, then the connection back, first.
+      if (this.holding !== undefined) await this.held(undefined);
+      return step;
+    };
     return {
       next,
       return: stop,
@@ -366,7 +412,7 @@ export class ExecutionStream<R> implements Execution<R> {
     this.finished = true;
     this.release();
     const error = this.endError();
-    return error === undefined ? Promise.resolve(DONE) : Promise.reject(error);
+    return error === undefined ? this.held(DONE) : this.heldThrow(error);
   }
 
   /** The iterators' return(): `break` in `for await`. Cancels the request if it is still going. */
@@ -433,9 +479,10 @@ export class ExecutionStream<R> implements Execution<R> {
     this.finished = true;
     this.release();
     const error = this.endError();
-    if (error === undefined) first?.resolve(DONE);
-    else first?.reject(error);
-    for (const waiter of rest) waiter.resolve(DONE);
+    // The end of the reading: once what it is held for has settled.
+    if (error === undefined) first?.resolve(this.held(DONE));
+    else first?.resolve(this.heldThrow(error));
+    for (const waiter of rest) waiter.resolve(this.held(DONE));
   }
 
   /** What the iterator ends with: the failure, or the server's error unless reporting errors. */
