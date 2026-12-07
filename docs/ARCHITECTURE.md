@@ -159,7 +159,10 @@ messages). Rules:
   the walk finds the whole token buffered is it decoded, once. Without
   this, a row of several big LOBs was decoded again for every packet,
   quadratic in its size (#90). Retries are now at value boundaries, not
-  packets, and each costs a walk, not a decode.
+  packets, and each costs a walk, not a decode. A walk starts again from
+  the token byte, so a BLOB value of many small chunks (Java objects,
+  locators) still costs a walk per chunk; streaming LOBs (#48) would want
+  the walk to resume where it stopped.
 - Parse context (`ctx`) carries the byte order, the charset decoder, the
   current param format (set by `PARAMFMT`/`PARAMFMT2`, needed for `PARAMS`),
   the current row format (set by `ROWFMT`/`ROWFMT2`, needed for `ROW` and

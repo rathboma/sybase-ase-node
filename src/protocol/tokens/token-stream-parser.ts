@@ -222,7 +222,7 @@ export class TokenStreamParser<T extends { readonly type: string }> {
         }
         const decoded = this.decodeStreamed(code, decode, available);
         if (decoded === undefined) return undefined;
-        token = decoded.token;
+        token = decoded;
       } else {
         // Wait for the whole body: no decoding a big token again for every packet.
         const size = this.bodyLength(length);
@@ -293,12 +293,11 @@ export class TokenStreamParser<T extends { readonly type: string }> {
    * After that, a try waits for the bytes the last one lacked, and walks
    * the token's framing (`decode.frame`) before decoding it again, so the
    * values of a long row are decoded once, not once per packet (#90).
+   * Each walk starts again from the token byte: cheap for text and image
+   * values, but a BLOB of many small chunks is walked chunk by chunk each
+   * time.
    */
-  private decodeStreamed(
-    code: number,
-    decode: TokenDecoder<T>,
-    available: number,
-  ): { token: T } | undefined {
+  private decodeStreamed(code: number, decode: TokenDecoder<T>, available: number): T | undefined {
     const reader = this.reader;
     try {
       if (this.waitFor > 0) {
@@ -314,7 +313,7 @@ export class TokenStreamParser<T extends { readonly type: string }> {
       }
       const token = decode(reader, this.context);
       this.waitFor = 0;
-      return { token };
+      return token;
     } catch (thrown) {
       if (!isNeedMoreData(thrown)) throw this.decodeFailed(code, thrown);
       // What has been read, plus what the read that stopped lacked.

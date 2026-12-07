@@ -20,7 +20,13 @@ import {
   type TypeMapping,
   type TypeOptions,
 } from '../../../src/types/type-options.ts';
-import { readValue, skipValue, type Value, type ValueFormat } from '../../../src/types/values.ts';
+import {
+  COLUMN_STATUS,
+  readValue,
+  skipValue,
+  type Value,
+  type ValueFormat,
+} from '../../../src/types/values.ts';
 import { parseAllSplits } from '../../helpers/chunked.ts';
 
 const ORDERS: readonly ByteOrder[] = ['le', 'be'];
@@ -811,6 +817,25 @@ describe('golden vectors (02 Appendix A, and synthetic ones)', () => {
   describe.each(ORDERS)('%s session', (order) => {
     it.each(VECTORS)('$name', ({ format, write, value }) => {
       expect(decode(order, format, write)).toEqual(value);
+    });
+
+    it.each(VECTORS)('$name, after a column-status byte (02 §2.5)', ({ format, write, value }) => {
+      const full = { userType: 0, ...format, status: COLUMN_STATUS };
+      const w = new ByteWriter(order).u8(0);
+      write(w);
+      // Status 0, then the value; status 0x01, NULL, with nothing after it; then a marker byte.
+      const bytes = Buffer.concat([w.toBuffer(), Uint8Array.of(0x01, 0xee)]);
+      const ctx = createParseContext(order);
+      const reader = new ByteReader(order);
+      const skipper = new ByteReader(order);
+      reader.push(bytes);
+      skipper.push(bytes);
+      expect(readValue(reader, full, ctx)).toEqual(value);
+      skipValue(skipper, full, ctx);
+      expect(skipper.available()).toBe(reader.available());
+      expect(readValue(reader, full, ctx)).toBeNull();
+      skipValue(skipper, full, ctx);
+      expect([reader.u8(), skipper.u8()]).toEqual([0xee, 0xee]);
     });
   });
 });

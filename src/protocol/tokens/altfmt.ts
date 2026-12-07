@@ -90,7 +90,7 @@ export interface AltRowToken {
   readonly values: readonly Value[];
 }
 
-/** `u16` id, then the values its ALTFMT describes. The token has no length. */
+/** The ALTFMT of compute id `id`, which must have come first. */
 function altFormatOf(id: number, ctx: ParseContext): AltFormat {
   const format = ctx.altFormats.get(id);
   if (format === undefined) {
