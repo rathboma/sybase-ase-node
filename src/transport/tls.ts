@@ -80,17 +80,28 @@ export async function startTls(
       ? error
       : new AseError('ETLS', `TLS couldn't start: ${describe(error)}`, { cause: error });
   }
+  // Wrapped as the handshake ends, not a microtask later: the wrapper's
+  // error listener is then on before an error queued with the last
+  // handshake flight (a bad record after Finished) is emitted.
+  let secure: Duplex | undefined;
+  const wrap = (): void => {
+    secure = recordPerWrite(socket);
+  };
+  socket.once('secureConnect', wrap);
   try {
     // Rejects on 'error' too, and takes its listeners off either way.
     await once(socket, 'secureConnect', { signal });
   } catch (error) {
+    socket.off('secureConnect', wrap);
     // Errors after this one, the stream's own included, have no one to hear them.
     socket.on('error', noop);
     socket.destroy();
     stream.destroy();
-    throw signal.aborted ? signal.reason : handshakeError(error as Error, host, port, options);
+    throw signal.aborted
+      ? signal.reason
+      : handshakeError(error as NodeTlsError, host, port, options);
   }
-  return recordPerWrite(socket);
+  return secure ?? recordPerWrite(socket);
 }
 
 /**

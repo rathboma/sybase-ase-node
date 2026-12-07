@@ -2,9 +2,9 @@
 // requests (a script's statements, a pool's queries): each signal gets a
 // single 'abort' listener here, however many requests watch it, so it
 // never trips Node's warning about too many listeners on one target, and
-// loses it again once none does. Node 22.23 no longer warns for a
-// signal's listeners; the engines floor, 22.12, wasn't checked, so this
-// stays (#109).
+// loses it again once none does. Node 22.13 stopped warning for an
+// AbortSignal's listeners (nodejs#55816), but the engines floor, 22.12,
+// still warns past 10, so this stays (#109).
 
 import { AseError } from '../errors.ts';
 import { noop } from '../util.ts';

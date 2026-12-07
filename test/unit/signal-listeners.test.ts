@@ -35,4 +35,42 @@ describe("the caller's signal", () => {
     expect(listeners(signal)).toBe(0);
     await pool.end();
   });
+
+  it('keeps no listener after a call that failed', async () => {
+    const { signal } = new AbortController();
+    await expect(
+      openWith(
+        scripted(() => null),
+        {
+          signal,
+          socket: () => Promise.reject(new Error('no route')),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ECONNECT' });
+    expect(listeners(signal)).toBe(0);
+
+    // A request the server never answers, ended by its timeout and a cancel.
+    const silent = scripted((sql) => (sql === 'waitfor' ? null : [doneBytes('le')]));
+    const connection = await openWith(silent, { signal });
+    await expect(connection.query('waitfor', [], { signal, timeoutMs: 20 })).rejects.toMatchObject({
+      code: 'ETIMEOUT',
+    });
+    expect(listeners(signal)).toBe(0);
+    await connection.close();
+
+    // An acquire that times out behind a held connection.
+    const server = scripted(() => [doneBytes('le')]);
+    const pool = createPool({
+      host: 'fake',
+      user: 'u',
+      socket: server.socket,
+      max: 1,
+      acquireTimeoutMs: 20,
+    });
+    const held = await pool.acquire();
+    await expect(pool.acquire({ signal })).rejects.toMatchObject({ code: 'EPOOL_TIMEOUT' });
+    expect(listeners(signal)).toBe(0);
+    await held.release();
+    await pool.end();
+  });
 });
