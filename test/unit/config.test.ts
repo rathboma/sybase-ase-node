@@ -218,6 +218,7 @@ describe('resolveConfig', () => {
     ['a textSize of 0', { textSize: 0 }, /textSize must be an integer from 1 to 2147483647, not 0/],
     ['a password that is no string', { password: 123 as never }, /password must be a string/],
     ['an appName that is no string', { appName: 123 as never }, /appName must be a string/],
+    ['a database that is no string', { database: 123 as never }, /database must be a string/],
     [
       'a clientHostName that is no string',
       { clientHostName: {} as never },

@@ -2,6 +2,7 @@
 // the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
+import { checkOptionsObject } from './check.ts';
 import {
   type ConnectOptions,
   checkErrorMode,
@@ -424,7 +425,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       text = sql.sql;
       values = sql.params;
     } else {
-      throw new TypeError('sql must be a string, or a Statement from the sql tag');
+      throw new TypeError(SQL_TYPE_ERROR);
     }
     const resultOptions = this.access.resultOptions(options);
     const bound = values === undefined ? undefined : bindParameters(text, values);
@@ -506,9 +507,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let session: Session;
     try {
       session = this.access.forRequest();
-      if (typeof procedure !== 'string' || procedure === '') {
-        throw new TypeError('procedure must be the name of a procedure, a non-empty string');
-      }
+      checkProcedureName(procedure);
       const recompile = options?.recompile;
       if (recompile !== undefined && typeof recompile !== 'boolean') {
         throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
@@ -646,10 +645,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     let session: Session;
     try {
       session = this.access.forRequest();
-      if (typeof sql !== 'string') throw new TypeError('sql must be a string');
-      if (!Array.isArray(rows)) {
-        throw new TypeError('rows must be an array of rows of values: arrays, or objects');
-      }
+      checkBatchArgs(sql, rows);
       const resultOptions = this.access.resultOptions(options);
       if (rows.length === 0) return Promise.resolve(emptyBatch());
       const bind = parameterBinder(sql);
@@ -866,7 +862,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   transaction<T>(fn: (tx: Connection) => Promise<T>, options?: TransactionOptions): Promise<T> {
     try {
-      if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+      checkFunction(fn);
       const isolationLevel = isolationOf(options);
       const { access } = this;
       const open = (scope: TransactionScope): Connection =>
@@ -1125,20 +1121,43 @@ function ownedByTransaction(what: string, instead: string): AseError {
   );
 }
 
+const SQL_TYPE_ERROR = 'sql must be a string, or a Statement from the sql tag';
+
+/** Throws a `TypeError` unless `sql` is a string or a `Statement` from the `sql` tag. */
+export function checkSql(sql: unknown): void {
+  if (typeof sql !== 'string' && !isStatement(sql)) throw new TypeError(SQL_TYPE_ERROR);
+}
+
+/** Throws a `TypeError` unless `procedure` is a non-empty string. */
+export function checkProcedureName(procedure: unknown): void {
+  if (typeof procedure !== 'string' || procedure === '') {
+    throw new TypeError('procedure must be the name of a procedure, a non-empty string');
+  }
+}
+
+/** Throws a `TypeError` unless `executeMany()` got SQL text and an array of rows. */
+export function checkBatchArgs(sql: unknown, rows: unknown): void {
+  if (typeof sql !== 'string') throw new TypeError('sql must be a string');
+  if (!Array.isArray(rows)) {
+    throw new TypeError('rows must be an array of rows of values: arrays, or objects');
+  }
+}
+
+/** Throws a `TypeError` unless `fn` is a function. */
+export function checkFunction(fn: unknown): void {
+  if (typeof fn !== 'function') throw new TypeError('fn must be a function');
+}
+
 /** `options.isolationLevel`, checked. */
 export function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
-  if (options !== undefined && (typeof options !== 'object' || options === null)) {
-    throw new TypeError('options must be an object');
-  }
+  checkOptionsObject(options);
   const level = options?.isolationLevel;
   return level === undefined ? undefined : checkIsolationLevel('isolationLevel', level);
 }
 
 /** `options.signal` and `options.timeoutMs`, checked. */
 function waitOptions(options: PingOptions | undefined): PingOptions {
-  if (options !== undefined && (typeof options !== 'object' || options === null)) {
-    throw new TypeError('options must be an object');
-  }
+  checkOptionsObject(options);
   const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
   const timeoutMs =
     options?.timeoutMs === undefined ? undefined : checkTimeout('timeoutMs', options.timeoutMs);

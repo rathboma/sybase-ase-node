@@ -5,6 +5,7 @@
 import { hostname } from 'node:os';
 import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
+import { checkOneOf, checkOptionsObject } from './check.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { ErrorMode, RowMode } from './result.ts';
@@ -269,8 +270,10 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkInteger('port', port, 1, 65535);
   const packetSize = options.packetSize ?? DEFAULT_LOGIN_PACKET_SIZE;
   checkInteger('packetSize', packetSize, 512, 65535);
-  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  checkInteger('connectTimeoutMs', connectTimeoutMs, 0, MAX_TIMEOUT_MS);
+  const connectTimeoutMs = checkTimeout(
+    'connectTimeoutMs',
+    options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+  );
   const requestTimeoutMs = checkTimeout('requestTimeoutMs', options.requestTimeoutMs ?? 0);
   const cancelTimeoutMs = checkTimeout(
     'cancelTimeoutMs',
@@ -280,22 +283,20 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   // 0 would be ASE's 32 KB default (LIVE): what this option exists to avoid.
   checkInteger('textSize', textSize, 1, MAX_TEXT_SIZE);
   checkOptionalString('password', options.password);
+  checkOptionalString('database', options.database);
   checkOptionalString('appName', options.appName);
   checkOptionalString('clientHostName', options.clientHostName);
   checkOptionalString('language', options.language);
-  if (typeof session !== 'object') {
-    throw new TypeError('session must be an object');
-  }
+  checkOptionsObject(session, false, 'session');
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
   checkOptionalBoolean('session.chained', session.chained);
   checkOptionalBoolean('session.ansiNull', session.ansiNull);
   checkOptionalString('session.init', session.init);
-  const passwordEncryption = options.passwordEncryption ?? 'auto';
-  if (!PASSWORD_ENCRYPTION.includes(passwordEncryption)) {
-    throw new RangeError(
-      `passwordEncryption must be one of ${PASSWORD_ENCRYPTION.join(', ')}, not ${String(passwordEncryption)}`,
-    );
-  }
+  const passwordEncryption = checkOneOf(
+    'passwordEncryption',
+    options.passwordEncryption ?? 'auto',
+    PASSWORD_ENCRYPTION,
+  );
   const rowMode = checkRowMode(options.rowMode ?? 'object');
   const types = resolveTypeMapping(options.types);
   if (options.socket !== undefined && typeof options.socket !== 'function') {
@@ -366,20 +367,14 @@ function checkOptionalBoolean(name: string, value: unknown): void {
 
 /** `value` if it is a {@link RowMode}; throws a `RangeError` otherwise. */
 export function checkRowMode(value: RowMode): RowMode {
-  if (!ROW_MODES.includes(value)) {
-    throw new RangeError(`rowMode must be one of ${ROW_MODES.join(', ')}, not ${String(value)}`);
-  }
-  return value;
+  return checkOneOf('rowMode', value, ROW_MODES);
 }
 
 const ERROR_MODES: readonly ErrorMode[] = ['throw', 'report'];
 
 /** `value` if it is an {@link ErrorMode}; throws a `RangeError` otherwise. */
 export function checkErrorMode(value: ErrorMode): ErrorMode {
-  if (!ERROR_MODES.includes(value)) {
-    throw new RangeError(`errors must be one of ${ERROR_MODES.join(', ')}, not ${String(value)}`);
-  }
-  return value;
+  return checkOneOf('errors', value, ERROR_MODES);
 }
 
 /** `value` if it is a whole number of events, 0 or more; throws a `RangeError` otherwise. */
@@ -410,7 +405,6 @@ export function checkSignal(value: AbortSignal): AbortSignal {
   return value;
 }
 
-/** The options for `tls.connect`, or `undefined` for no TLS. */
 /**
  * The options for `tls.connect`, with the secure context made from them
  * (`secureContextFor`), or `undefined` for no TLS.
