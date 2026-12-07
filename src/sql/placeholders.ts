@@ -10,6 +10,8 @@
 
 import { AseError } from '../errors.ts';
 import { MAX_PARAMETERS } from '../protocol/tokens/paramfmt.ts';
+import { plural } from '../util.ts';
+import { checkParamCount, isPlainObject } from './binding.ts';
 
 export { MAX_PARAMETERS };
 
@@ -271,16 +273,9 @@ export function parameterBinder(sql: string): (params: Params) => BoundStatement
   };
 }
 
-/** An object literal or `Object.create(null)`, from this realm or another (`vm`, an iframe). */
-function isPlainObject(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || Object.getPrototypeOf(proto) === null;
-}
-
 function bindPositional(sql: string, scan: SqlScan, values: readonly unknown[]): BoundStatement {
   const placeholders = scan.positional;
-  checkCount(Math.max(placeholders.length, values.length));
+  checkParamCount(Math.max(placeholders.length, values.length));
   const problems: string[] = [];
   if (placeholders.length !== values.length) {
     problems.push(
@@ -337,7 +332,7 @@ function bindNamed(
     }
   }
   const keys = Object.keys(values);
-  checkCount(Math.max(order.length, keys.length));
+  checkParamCount(Math.max(order.length, keys.length));
   const missing = order.filter((name) => !Object.hasOwn(values, name));
   if (missing.length > 0) {
     const listed = missing
@@ -397,15 +392,6 @@ function findName(sql: string, key: string): number {
 function describe(code: number): string {
   if (code > 0x20 && code < 0x7f) return `'${String.fromCharCode(code)}'`;
   return `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
-}
-
-function checkCount(count: number): void {
-  if (count > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${count} parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
-    );
-  }
 }
 
 function paramError(sql: string, scan: SqlScan, problems: string[]): AseError {
@@ -478,8 +464,4 @@ export function position(text: string, offset: number): string {
     lineStart = at + 1;
   }
   return `line ${line}, column ${offset - lineStart + 1}`;
-}
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }

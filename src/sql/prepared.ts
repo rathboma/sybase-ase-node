@@ -4,14 +4,9 @@
 // to `?`s, and an execution's values are put in their order.
 
 import { AseError } from '../errors.ts';
-import { isTypedParam } from '../types/param-types.ts';
-import {
-  MAX_PARAMETERS,
-  type Params,
-  position,
-  replacePlaceholders,
-  scanSql,
-} from './placeholders.ts';
+import { plural } from '../util.ts';
+import { checkParamCount, isPlainObject, refuseOutput } from './binding.ts';
+import { type Params, position, replacePlaceholders, scanSql } from './placeholders.ts';
 
 /** The text to prepare and how an execution's values map to its `?`s. */
 export interface PreparedText {
@@ -49,12 +44,7 @@ export function preparedText(sql: string): PreparedText {
     );
   }
   const count = scan.named.length + scan.positional.length;
-  if (count > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${count} parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
-    );
-  }
+  checkParamCount(count);
   if (named === undefined) return { sql, names: undefined, count };
   const names = scan.named.map((placeholder) => placeholder.name as string);
   return {
@@ -133,23 +123,7 @@ export function bindPrepared(text: PreparedText, params: Params | undefined): Pr
     );
   }
   for (const { label, value } of values) {
-    if (isTypedParam(value) && value.output !== undefined && value.output !== false) {
-      throw new AseError(
-        'EPARAM',
-        `parameter ${label}: output parameters are for callProcedure(); a prepared statement returns none`,
-      );
-    }
+    refuseOutput(label, value, 'a prepared statement returns none');
   }
   return values;
-}
-
-/** An object literal or `Object.create(null)`, from this realm or another (`vm`, an iframe). */
-function isPlainObject(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === null || Object.getPrototypeOf(proto) === null;
-}
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }

@@ -54,6 +54,7 @@ import {
   saveTransaction,
   type TransactionScope,
 } from './session/transaction.ts';
+import { paramInput, refuseOutput } from './sql/binding.ts';
 import {
   type BoundParameter,
   bindParameters,
@@ -62,8 +63,7 @@ import {
 } from './sql/placeholders.ts';
 import { preparedText } from './sql/prepared.ts';
 import { isStatement, type Statement } from './sql/statement.ts';
-import { type ParamInput, snapshotParam } from './types/param-encoder.ts';
-import { isTypedParam } from './types/param-types.ts';
+import type { ParamInput } from './types/param-encoder.ts';
 import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
 import { noop } from './util.ts';
 
@@ -413,7 +413,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const bound = values === undefined ? undefined : bindParameters(text, values);
     return [
       text,
-      { sql: bound?.sql ?? text, params: bound?.params.map(paramInput), ...resultOptions },
+      { sql: bound?.sql ?? text, params: bound?.params.map(boundInput), ...resultOptions },
     ];
   }
 
@@ -626,7 +626,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
           );
         }
         if (index === 0) text = statement.sql;
-        return statement.params.map(paramInput);
+        return statement.params.map(boundInput);
       } catch (error) {
         if (error instanceof AseError) {
           throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
@@ -1101,25 +1101,19 @@ function waitOptions(options: PingOptions | undefined): PingOptions {
   return { signal, timeoutMs };
 }
 
-/**
- * A bound parameter as the encoder takes it, named in errors by its `?` (1
- * first) or its `:name`, its value as it is now ({@link snapshotParam}):
- * the request may encode it only once those before it are done. An
- * output parameter is `EPARAM`: a language command returns none, and ASE
- * 16.0 reads a NULL flagged so as 0 (03 §2.2, LIVE).
- */
 /** The result of a batch of no rows: nothing to send. */
 function emptyBatch(): BatchResult {
   return { resultSets: [], rows: [], rowCounts: [], rowsRun: 0, rowErrors: [], messages: [] };
 }
 
-function paramInput({ name, key, value }: BoundParameter): ParamInput {
+/**
+ * A bound parameter as the encoder takes it ({@link paramInput}), named in
+ * errors by its `?` (1 first) or its `:name`. An output parameter is
+ * `EPARAM`: a language command returns none, and ASE 16.0 reads a NULL
+ * flagged so as 0 (03 §2.2, LIVE).
+ */
+function boundInput({ name, key, value }: BoundParameter): ParamInput {
   const label = typeof key === 'number' ? `?${key + 1}` : `:${key}`;
-  if (isTypedParam(value) && value.output !== undefined && value.output !== false) {
-    throw new AseError(
-      'EPARAM',
-      `parameter ${label}: output parameters are for callProcedure(); a query returns none (assign the value to a variable and select it)`,
-    );
-  }
-  return { name, value: snapshotParam(value), label };
+  refuseOutput(label, value, 'a query returns none (assign the value to a variable and select it)');
+  return paramInput(name, label, value);
 }

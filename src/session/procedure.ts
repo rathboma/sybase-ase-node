@@ -4,8 +4,8 @@
 // as the values were given.
 
 import { AseError } from '../errors.ts';
-import { MAX_PARAMETERS } from '../protocol/tokens/paramfmt.ts';
-import { type ParamInput, snapshotParam } from '../types/param-encoder.ts';
+import { checkParamCount, isPlainObject, paramInput } from '../sql/binding.ts';
+import type { ParamInput } from '../types/param-encoder.ts';
 import { isTypedParam } from '../types/param-types.ts';
 import type { OutputParam } from './response.ts';
 
@@ -37,7 +37,7 @@ export interface ProcedureParam extends ParamInput {
 export function bindProcedureParams(params: ProcedureParams | undefined): ProcedureParam[] {
   if (params === undefined) return [];
   if (Array.isArray(params)) {
-    checkCount(params.length);
+    checkParamCount(params.length, 'a procedure call');
     // Array.from reads a hole as undefined, where map would keep it a hole.
     return Array.from(params, (value, index) => param('', String(index), `[${index}]`, value));
   }
@@ -48,7 +48,7 @@ export function bindProcedureParams(params: ProcedureParams | undefined): Proced
       const value = values[key];
       return value === undefined ? [] : [[key, value] as const];
     });
-    checkCount(entries.length);
+    checkParamCount(entries.length, 'a procedure call');
     const seen = new Map<string, string>();
     return entries.map(([key, value]) => {
       const name = key.startsWith('@') ? key : `@${key}`;
@@ -73,23 +73,7 @@ export function bindProcedureParams(params: ProcedureParams | undefined): Proced
 
 function param(name: string, key: string, label: string, value: unknown): ProcedureParam {
   const output = isTypedParam(value) && value.output === true;
-  return { name, key, label, value: snapshotParam(value), output };
-}
-
-function checkCount(count: number): void {
-  if (count > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${count} parameters is too many: a procedure call carries at most ${MAX_PARAMETERS}`,
-    );
-  }
-}
-
-/** An object literal or `Object.create(null)`, from this realm or another (`vm`, an iframe). */
-function isPlainObject(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === null || Object.getPrototypeOf(proto) === null;
+  return { ...paramInput(name, label, value), key, output };
 }
 
 /**

@@ -72,6 +72,16 @@ export const decodeParamFmt2: TokenDecoder<ParamFormatToken> = decoder('PARAMFMT
  */
 export const MAX_PARAMETERS = 65_535;
 
+/** Throws `EPARAM` for more parameters than `what` (a request, a procedure call) can carry. */
+export function checkParamCount(count: number, what = 'a request'): void {
+  if (count > MAX_PARAMETERS) {
+    throw new AseError(
+      'EPARAM',
+      `${count} parameters is too many: ${what} carries at most ${MAX_PARAMETERS}`,
+    );
+  }
+}
+
 /**
  * The PARAMFMT token for `params`, or PARAMFMT2 when PARAMFMT's `u16`
  * length can't hold them (some 4 000 parameters) and `allowWide` says the
@@ -88,12 +98,7 @@ export function encodeParamFormat(
   encodeText: (text: string) => Uint8Array,
   allowWide: boolean,
 ): Buffer {
-  if (params.length > MAX_PARAMETERS) {
-    throw new AseError(
-      'EPARAM',
-      `${params.length} parameters is too many: a request carries at most ${MAX_PARAMETERS}`,
-    );
-  }
+  checkParamCount(params.length);
   const narrow = encodeFormat('PARAMFMT', params, byteOrder, encodeText);
   if (narrow !== undefined) return narrow;
   if (!allowWide) {
