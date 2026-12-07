@@ -50,7 +50,7 @@ export interface ConnectOptions {
   readonly host: string;
   /** TCP port. Default 5000. */
   readonly port?: number | undefined;
-  /** Login name, at most 30 bytes of Latin-1. */
+  /** Login name, at most 30 bytes in the client charset (`charset`), as ASE compares it. */
   readonly user: string;
   /** Only its first 30 bytes count: ASE keeps no more. Default empty. */
   readonly password?: string | undefined;

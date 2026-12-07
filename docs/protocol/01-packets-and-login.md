@@ -155,7 +155,7 @@ The spec's stated limits ("minimum 256, maximum 9999", p.246) are out of date. O
 
 ### 4.1 Layout
 
-Each string field is a fixed-size zero-padded array followed by a 1-byte "used length", for example `lhostname[30]` then `lhostnlen`. Values longer than the array are truncated (go-dblib refuses them instead: `SAP_go-dblib/tds/helper.go:12-29`). The structure is defined on spec p.235-236, and the field meanings on spec p.237-247.
+Each string field is a fixed-size zero-padded array followed by a 1-byte "used length", for example `lhostname[30]` then `lhostnlen`. Values longer than the array are truncated (go-dblib refuses them instead: `SAP_go-dblib/tds/helper.go:12-29`). The language and charset names are Latin-1; the other strings are in the client charset (§6.3). The structure is defined on spec p.235-236, and the field meanings on spec p.237-247.
 
 The "spike sends" column is what the spike sent (the golden capture). It is also the recommendation for the driver unless noted otherwise. The offsets were confirmed against the CT-Lib capture and the golden capture.
 
@@ -568,7 +568,26 @@ Surface these EEDs as warnings: the driver keeps them, with the setup batch's me
 - **Recommendation:**
   - Request `utf8`.
   - Track the CHARSET ENVCHANGE and decode with the effective charset.
-  - Encode the login strings (user, host, app) in ASCII or Latin-1. Login strings go out before any conversion is agreed. The password is the exception: it goes in the client charset (§7.1). **VERIFY LIVE** how non-ASCII login names behave.
+  - Encode the user name, the password and the descriptive names in the client charset (below, and §7.1). The language and charset names stay Latin-1.
+- **Non-ASCII login names (LIVE, #92).** ASE converts the name from the client charset to the server's, then looks the login up (unlike the password, which it compares unconverted, §7.1). So the name goes in the client charset. Login `joséx`, password `secret12`, made with `sp_addlogin`; plaintext and encrypted passwords gave the same results:
+
+  | server | name stored as | client charset | Latin-1 bytes | UTF-8 bytes |
+  |---|---|---|---|---|
+  | 15.7, utf8 | `6a 6f 73 c3 a9 78` | utf8 | **4002** | OK |
+  | 15.7, utf8 | | iso_1 | OK (the server converts) | 4002 |
+  | 16.0, iso_1 | `6a 6f 73 e9 78` | utf8 | 4002 | 4002 |
+  | 16.0, iso_1 | | iso_1 | OK | 4002 |
+
+  So the driver sends `lusername` in the client charset: right wherever anything works. cp850, cp1252, roman8, and sjis and eucjis (through iconv-lite, on 15.7) log in too. A login beyond Latin-1 (`u日本`) logs in from a utf8 client on the utf8 server. An iso_1 server with a utf8 client fails either way, like a non-ASCII password there: use `charset: 'iso_1'`.
+- **The descriptive fields (`lhostname`, `lappname`; LIVE, #92)** are converted from the client charset to the server's too, but ASE keeps the length byte from before the conversion. `appName: 'apé日'`, as `sysprocesses.program_name` shows it:
+
+  | bytes sent | 16.0 iso_1, utf8 client | 15.7 utf8, utf8 client | iso_1 client, either server |
+  |---|---|---|---|
+  | Latin-1 | `ap??` | `ap�?` (an invalid byte) | `apé?` (right: Latin-1 is the client charset) |
+  | UTF-8 | `apé?` then junk (`…tf8tf8`): the name shrank | `apé日` | — |
+  | `?` for a non-ASCII character in more than a byte | `ap??` | `ap??` | — |
+
+  With cp850 or roman8 clients, Latin-1 bytes are read as that charset (`apÚ`, `apÕ`). So the driver sends these fields in the client charset, a character it can't hold or holds in more than one byte as `?`: right for every single-byte client charset, never junk, and `?` for non-ASCII with a utf8 client.
 
 ---
 
