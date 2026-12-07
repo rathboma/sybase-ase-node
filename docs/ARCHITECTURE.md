@@ -548,7 +548,7 @@ The canonical API proposal, with full TypeScript interfaces, is
 Milestones implement it incrementally. In short:
 
 ```ts
-import { connect, createPool, sql } from 'sybase-ase-node';
+import { connect, createPool, parseConnectionUrl, sql } from 'sybase-ase-node';
 
 const conn = await connect({
   host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
@@ -556,6 +556,9 @@ const conn = await connect({
   tls: false,                    // true | tls.connect options, for an SSL port
   passwordEncryption: 'auto',    // 'auto' | 'require' | 'disable'
 });
+// or a URL: plain options in the query, unknown names refused (#95)
+const c2 = await connect('sybase://sa:sybase@localhost:5000/ase_node_test?charset=utf8');
+const opts = parseConnectionUrl(url);   // ConnectOptions, to spread with tls, hooks, pool sizes
 
 // Buffered: all result sets, row counts, messages
 const r = await conn.query('select id, name from t where id > ?', [10]);

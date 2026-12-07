@@ -156,8 +156,10 @@ const VALIDATE_MODES: readonly ValidateMode[] = ['never', 'onAcquire'];
  * {@link parseConnectionUrl}); for pool options as well, spread it:
  * `createPool({ ...parseConnectionUrl(url), max: 5 })`.
  */
-export function createPool(options: PoolOptions | string): Pool {
-  return new Pool(resolvePoolConfig(optionsFrom(options)), (config) => openSession(config));
+export function createPool(options: PoolOptions | string | URL): Pool {
+  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options)), (config) =>
+    openSession(config),
+  );
 }
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {

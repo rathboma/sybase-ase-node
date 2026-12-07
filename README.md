@@ -129,10 +129,13 @@ most:
 in the API reference has them all.
 
 `connect()` and `createPool()` also take a connection URL. Percent-encode
-`@`, `:`, `/`, `?`, `#` and `%` in the user, password and database; the query
-may set the plain options above (strings, numbers, `tls` and `keepAlive` as
-`true`/`false`), and refuses any other name. For the rest (TLS certificates,
-`session`, hooks, pool sizes), spread `parseConnectionUrl()`:
+the user, password and database (`encodeURIComponent`). The query may set
+`appName`, `clientHostName`, `clientProcessId`, `language`, `charset`,
+`passwordEncryption`, `rowMode`, `packetSize`, `textSize`, the three
+timeouts, `tls` and `keepAlive` (`true`/`false`); there a `+` is a space
+(write `%2B`), and an empty value means the default. Any other name is
+refused, `newPassword` included. For the rest (TLS certificates, `session`,
+hooks, pool sizes), spread `parseConnectionUrl()`:
 
 ```ts
 const conn = await connect('sybase://ase_test:pw@localhost:5000/ase_node_test?charset=utf8');

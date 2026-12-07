@@ -107,8 +107,8 @@ export type ConnectionState = 'ready' | 'busy' | 'cancelling' | 'closing' | 'clo
  * Takes a connection URL in place of options (see
  * {@link parseConnectionUrl}): `connect('sybase://user:pw@host:5000/db')`.
  */
-export async function connect(options: ConnectOptions | string): Promise<Connection> {
-  return new Connection(await openSession(resolveConfig(optionsFrom(options))));
+export async function connect(options: ConnectOptions | string | URL): Promise<Connection> {
+  return new Connection(await openSession(resolveConfig(optionsFrom<ConnectOptions>(options))));
 }
 
 /**

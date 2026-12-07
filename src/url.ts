@@ -38,8 +38,8 @@ function integer(name: string, value: string): number {
 }
 
 function boolean(name: string, value: string): boolean {
-  if (value === 'true') return true;
-  if (value === 'false') return false;
+  if (value === 'true' || value === '1') return true;
+  if (value === 'false' || value === '0') return false;
   throw new TypeError(`${name} in a connection URL must be true or false, not ${value}`);
 }
 
@@ -60,20 +60,31 @@ function decode(name: string, value: string): string {
  * ```
  *
  * The user and the host are required; the port defaults to 5000 and the
- * database to the login's default. Percent-encode `@`, `:`, `/`, `?`, `#`
- * and `%` in the user, password and database. The query may set
- * `appName`, `clientHostName`, `clientProcessId`, `language`, `charset`,
+ * database to the login's default. Percent-encode the user, password and
+ * database (`encodeURIComponent`); a tab, newline or `%` in the host is
+ * refused rather than dropped or passed on. The query may set `appName`,
+ * `clientHostName`, `clientProcessId`, `language`, `charset`,
  * `passwordEncryption`, `rowMode`, `packetSize`, `textSize`,
  * `connectTimeoutMs`, `requestTimeoutMs`, `cancelTimeoutMs`, `tls` and
- * `keepAlive` (`true` or `false`). Anything else is refused, so that a typo
- * isn't ignored. For options a URL can't carry (TLS certificates, `session`,
- * hooks), spread the result: `connect({ ...parseConnectionUrl(url), tls: { ca } })`.
+ * `keepAlive` (`true`/`false` or `1`/`0`). In the query a `+` is a space,
+ * as in a form: write `%2B` for a plus. An empty value (`?appName=`) means
+ * the option's default. Any other name is refused, so that a typo isn't
+ * ignored; so is `newPassword`, which belongs to one connect, not to a
+ * setting. For options a URL can't carry (TLS certificates, `session`,
+ * hooks, pool sizes), spread the result:
+ * `connect({ ...parseConnectionUrl(url), tls: { ca } })`.
  *
  * Throws a `TypeError` for a URL it can't read. The values are checked as
  * the options would be when the connection or pool is made.
  */
-export function parseConnectionUrl(url: string): ConnectOptions {
+export function parseConnectionUrl(url: string | URL): ConnectOptions {
+  if (url instanceof URL) url = url.href;
   if (typeof url !== 'string') throw new TypeError('the connection URL must be a string');
+  // The URL parser drops these without a word, which would turn a typo in a
+  // password into a login failure. Not quoted: the URL may hold a password.
+  if (/[\t\n\r]/.test(url) || url !== url.trim()) {
+    throw new TypeError('the connection URL holds a tab, a newline or surrounding space');
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -87,11 +98,20 @@ export function parseConnectionUrl(url: string): ConnectOptions {
   // `[::1]` is an IPv6 address: the socket wants it without brackets.
   const host = parsed.hostname.replace(/^\[(.*)\]$/, '$1');
   if (host === '') throw new TypeError('the connection URL has no host');
+  // sybase: isn't a scheme the URL parser knows, so it leaves the host as
+  // written: a % in it would reach DNS still encoded.
+  if (host.includes('%')) throw new TypeError('the connection URL host may not be percent-encoded');
   if (parsed.username === '') throw new TypeError('the connection URL has no user');
   if (parsed.hash !== '') throw new TypeError('a connection URL has no #fragment');
-  const path = parsed.pathname.replace(/^\//, '');
+  // The parser has already resolved `.` and `..` segments, so look at the
+  // path as written: between the authority and the query.
+  const written = /^sybase:\/\/[^/?#]*(\/[^?#]*)?/i.exec(url)?.[1] ?? '';
+  const path = written.replace(/^\//, '');
   if (path.includes('/')) {
     throw new TypeError('the connection URL path is the database: percent-encode a / in it');
+  }
+  if (/^(?:\.|%2e){1,2}$/i.test(path)) {
+    throw new TypeError('the connection URL names the database . or ..');
   }
 
   const options: Writable<ConnectOptions> = {
@@ -109,15 +129,19 @@ export function parseConnectionUrl(url: string): ConnectOptions {
     }
     if (seen.has(name)) throw new TypeError(`the connection URL sets ${name} twice`);
     seen.add(name);
+    // As a form would send an empty field: the option's default.
+    if (value === '') continue;
     const param = name as UrlParam;
     (options as Record<UrlParam, unknown>)[param] = PARAMS[param](name, value);
   }
   return options;
 }
 
-/** `connect()`'s and `createPool()`'s argument as options: a string is a URL. */
+/** `connect()`'s and `createPool()`'s argument as options: a string or `URL` is a URL. */
 export function optionsFrom<T extends ConnectOptions>(
-  urlOrOptions: string | T,
+  urlOrOptions: string | URL | T,
 ): T | ConnectOptions {
-  return typeof urlOrOptions === 'string' ? parseConnectionUrl(urlOrOptions) : urlOrOptions;
+  return typeof urlOrOptions === 'string' || urlOrOptions instanceof URL
+    ? parseConnectionUrl(urlOrOptions)
+    : urlOrOptions;
 }
