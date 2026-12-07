@@ -274,7 +274,8 @@ for await (const row of conn.execute('select * from big_table').rows()) write(ro
 The events are `columns`, `row`, `done` (with its `rowCount`), `message`
 and `returnStatus`. Read an execution to its end or leave the loop
 (`break` cancels it on the server, and so does `await using` at the end of
-its scope): one left unread holds the connection. Don't run another query
+its scope): one left unread holds the connection until `close()` (or
+`pool.end()`), which cancels it. Don't run another query
 on the same connection inside the loop: it waits for the loop, which waits
 for it. A server error comes as a `message` event, and the loop throws a
 `ServerError` after the last event, unless `errors: 'report'`.

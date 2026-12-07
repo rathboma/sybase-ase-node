@@ -909,6 +909,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * Logs out once the requests in flight have finished, and closes the
    * connection. Never rejects: if the logout fails, or the server doesn't
    * answer it within 2 s, the connection is destroyed instead.
+   *
+   * An `execute()` left unread doesn't hold it: once its reader falls
+   * behind it is cancelled, and reading it fails with `ECLOSED`. A request
+   * that is running is waited for.
    */
   close(): Promise<void> {
     let session: Session;

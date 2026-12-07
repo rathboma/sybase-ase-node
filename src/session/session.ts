@@ -468,6 +468,8 @@ interface Turn {
   readonly over: PromiseWithResolvers<void>;
   /** Cancels its execution with `reason`; resolves once the connection is done with it. */
   readonly cancel: (reason: AseError) => Promise<void>;
+  /** Reading its response is paused until its reader takes more. */
+  paused: boolean;
 }
 
 /**
@@ -541,6 +543,8 @@ export class Session {
   /** Requests run one after another (Rule 2): each waits for this. */
   private tail: Promise<unknown> = Promise.resolve();
   private closing: Promise<void> | undefined;
+  /** Set by {@link abandonUnread}: what an execution that would pause fails with. */
+  private unreadReason: AseError | undefined;
   private readonly closed = Promise.withResolvers<void>();
   /** Why the session closed, once it has: `undefined` after `close()` or a `destroy()` without reason. */
   private closeReason: AseError | undefined;
@@ -1245,15 +1249,23 @@ export class Session {
       cancelled: undefined,
       over: Promise.withResolvers(),
       cancel: (reason) => execution.abort(reason),
+      paused: false,
     };
     const inFlight = (): boolean => this.pending !== undefined && this.pending.turn === turn;
     const execution: ExecutionStream<R> = new ExecutionStream<R>(
       { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
       {
         pause: () => {
-          if (inFlight()) this.transport.pause();
+          if (!inFlight()) return;
+          turn.paused = true;
+          this.transport.pause();
+          // Nobody will read it now (D50): cancel it rather than wait. Not
+          // from inside the push that paused it.
+          const reason = this.unreadReason;
+          if (reason !== undefined) queueMicrotask(() => void execution.abort(reason));
         },
         resume: () => {
+          turn.paused = false;
           if (inFlight()) this.transport.resume();
         },
         cancel: (reason) => {
@@ -1539,8 +1551,26 @@ export class Session {
    * connection is destroyed instead.
    */
   close(): Promise<void> {
-    this.closing ??= this.serialize(() => this.logout());
+    if (this.closing === undefined) {
+      this.abandonUnread(
+        new AseError('ECLOSED', 'the connection was closed before this execution was read'),
+      );
+      this.closing = this.serialize(() => this.logout());
+    }
     return this.closing;
+  }
+
+  /**
+   * From now on a streamed execution whose reader falls behind
+   * (`highWaterMark`) is cancelled with `reason` instead of pausing the
+   * connection, and the one paused now is cancelled at once (D50): once
+   * the connection is closing nobody reads it, and waiting would hold the
+   * close for good. Requests that are running, or queued, go on as usual.
+   */
+  abandonUnread(reason: AseError): void {
+    this.unreadReason ??= reason;
+    const turn = this.current;
+    if (turn?.paused === true) void turn.cancel(this.unreadReason);
   }
 
   /**

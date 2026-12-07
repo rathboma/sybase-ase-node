@@ -17,7 +17,15 @@ import {
   FakeServer as FakeServerClass,
   serverMessage,
 } from '../helpers/fake-server.ts';
-import { doneBytes, eedBytes, envChangeBytes, loginAckBytes } from '../helpers/tokens.ts';
+import {
+  doneBytes,
+  eedBytes,
+  envChangeBytes,
+  loginAckBytes,
+  type ResultColumn,
+  rowBytes,
+  rowFmt2Bytes,
+} from '../helpers/tokens.ts';
 
 /** A successful login's response. */
 function loginPackets(): Buffer[] {
@@ -153,6 +161,27 @@ describe('acquire() and release()', () => {
     expect(second.loginMessages.map((m) => m.message)).toEqual(['opened']);
     await second.release();
     await pool.end();
+  });
+
+  it('end() cancels a pool.execute() left unread, and resolves (D50)', async () => {
+    const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
+    const many = (statement: string): Buffer[] | undefined =>
+      statement === 'select 3000'
+        ? [
+            rowFmt2Bytes('le', A),
+            ...Array.from({ length: 3000 }, (_, i) => rowBytes('le', A, [i])),
+            doneBytes('le', DoneStatus.COUNT, 3000),
+          ]
+        : undefined;
+    const { pool, made } = fakePool({ max: 1 }, () => transactional(undefined, { extra: many }));
+    const execution = pool.execute('select 3000', undefined, { highWaterMark: 10 });
+    while (made[0]?.server.stream.isPaused() !== true) await sleep(1);
+    await pool.end();
+    expect(sent(made[0]?.server as FakeServer).slice(-3)).toEqual(['ATTN', 'SYNC 1', 'LOGOUT']);
+    expect(await rejection(execution.collect())).toMatchObject({
+      code: 'ECLOSED',
+      message: 'the pool was ended before this execution was read',
+    });
   });
 
   it('a released connection can no longer be used, and releasing again does nothing', async () => {

@@ -233,6 +233,8 @@ export class Pool implements AsyncDisposable {
   private readonly closing = new Set<Promise<void>>();
   /** Aborts the connects under way once the pool is ended. */
   private readonly aborter = new AbortController();
+  /** The connections `execute()` holds for its executions: the pool's own, which `end()` may cancel. */
+  private readonly executing = new WeakSet<PooledConnection>();
   private ended = false;
   private ending: Promise<void> | undefined;
   private readonly emptied = Promise.withResolvers<void>();
@@ -473,7 +475,10 @@ export class Pool implements AsyncDisposable {
     }
     return new PooledExecution<R>(
       (signal) => this.acquire({ signal }),
-      (connection) => connection.execute<R>(sql as string, params, options),
+      (connection) => {
+        this.executing.add(connection);
+        return connection.execute<R>(sql as string, params, options);
+      },
       options?.signal,
     );
   }
@@ -483,13 +488,24 @@ export class Pool implements AsyncDisposable {
    * `ECLOSED` from now on, those waiting for a connection too; idle
    * connections are closed now, and those handed out once they are given
    * back, so this resolves when every connection is closed, after the
-   * work in flight. Never rejects.
+   * work in flight. Never rejects. A `pool.execute()` left unread doesn't
+   * hold it: once its reader falls behind it is cancelled, and reading it
+   * fails with `ECLOSED`.
    */
   end(): Promise<void> {
     if (this.ending !== undefined) return this.ending;
     this.ended = true;
     for (const waiter of [...this.waiters]) waiter.reject(endedError());
     this.aborter.abort(endedError());
+    // The pool's own executions, left unread, would hold their connection
+    // for good: cancel them if their reader falls behind (D50).
+    for (const member of this.members) {
+      if (member.holder !== undefined && this.executing.has(member.holder)) {
+        member.session.abandonUnread(
+          new AseError('ECLOSED', 'the pool was ended before this execution was read'),
+        );
+      }
+    }
     for (const member of this.idle.splice(0)) this.retire(member);
     this.checkEmpty();
     this.ending = this.emptied.promise;
