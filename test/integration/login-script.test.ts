@@ -35,15 +35,16 @@ const useScript = (procedure: string): Promise<unknown> =>
 
 async function cleanUp(): Promise<void> {
   // The login's connections are all closed by now: sp_droplogin leaves an
-  // active login be. Its user goes first, its procedures last: ASE keeps a
-  // login script's procedure while the login names it.
+  // active login be, with a warning only (return status 1). Its user goes
+  // first, its script next: ASE keeps a procedure a login names as one.
   await asSa(async (sa) => {
-    await sa.query(`if user_id('${LOGIN}') is not null exec sp_dropuser '${LOGIN}'`);
-    await sa.query(
-      `if exists (select 1 from master..syslogins where name = '${LOGIN}') exec sp_droplogin '${LOGIN}'`,
-    );
-  });
-  await asSa(async (sa) => {
+    const exists = await sa.query(`select 1 from master..syslogins where name = '${LOGIN}'`);
+    if (exists.rows.length > 0) {
+      await sa.query(`if user_id('${LOGIN}') is not null exec sp_dropuser '${LOGIN}'`);
+      await sa.query(`exec sp_modifylogin '${LOGIN}', 'login script', null`);
+      const dropped = await sa.query(`exec sp_droplogin '${LOGIN}'`);
+      expect(dropped.returnStatus).toBe(0);
+    }
     for (const proc of [RAISES, PRINTS]) {
       await sa.query(`if object_id('${proc}') is not null drop procedure ${proc}`);
     }

@@ -111,24 +111,27 @@ function refusal(messages: readonly ServerMessage[]): ServerError | undefined {
   return error === undefined ? undefined : new ServerError(error, { code: 'ELOGIN', messages });
 }
 
+/** EED 1638: "Execution of login script '...' failed with last error = N." (01 §6.4). */
+export const LOGIN_SCRIPT_FAILED = 1638;
+
 /**
- * The error a message the server sent while the session was opening, that
- * ended without a final DONE, stands for: its first error-severity
- * message, as `ELOGIN`, `earlier` and `messages` attached. `undefined`
- * when it carried no error (a protocol error, then).
+ * The error a failed login script stands for, if `messages`, those of a
+ * message that ended without a final DONE while the session was opening,
+ * say one failed: `ELOGIN` for the 1638, `earlier` and `messages`
+ * attached. `undefined` otherwise (a protocol error, then).
  *
  * ASE runs a login's login script (`sp_modifylogin ... 'login script'`)
  * after its login response; when the script fails, it sends one message
- * more, unasked, a lone EED 1638 "Execution of login script ... failed",
- * and closes the connection (01 §6.4, LIVE). That message comes whenever
- * the script ends: before the driver's setup batch, after it, or in the
- * same read as the login response.
+ * more, unasked, a lone EED 1638 with no DONE, and closes the connection
+ * (01 §6.4, LIVE). That message comes whenever the script ends: in the
+ * same read as the login response, before the driver's next request, or
+ * where that request's answer should be.
  */
-export function partingError(
+export function loginScriptFailure(
   messages: readonly ServerMessage[],
   earlier: readonly ServerMessage[],
 ): ServerError | undefined {
-  const error = messages.find(isErrorMessage);
-  if (error === undefined) return undefined;
-  return new ServerError(error, { code: 'ELOGIN', messages: [...earlier, ...messages] });
+  const failed = messages.find((m) => m.number === LOGIN_SCRIPT_FAILED && isErrorMessage(m));
+  if (failed === undefined) return undefined;
+  return new ServerError(failed, { code: 'ELOGIN', messages: [...earlier, ...messages] });
 }

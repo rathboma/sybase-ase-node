@@ -80,7 +80,7 @@ import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts
 import { BatchTracker } from './batch.ts';
 import { type CharsetResolver, charsetResolver } from './charsets.ts';
 import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './execution.ts';
-import { interpretLoginResponse, type LoginNegotiation, partingError } from './login.ts';
+import { interpretLoginResponse, type LoginNegotiation, loginScriptFailure } from './login.ts';
 import {
   isDone,
   isErrorMessage,
@@ -394,12 +394,15 @@ export async function openSession(config: SessionConfig): Promise<Session> {
     try {
       await opened.setup();
     } catch (error) {
-      throw changed ? afterPasswordChange(error) : error;
+      const failure = opened.loginScriptFailure ?? error;
+      throw changed ? afterPasswordChange(failure) : failure;
     }
     return opened;
   } catch (error) {
     session?.destroy();
-    throw aborted.aborted ? aborted.reason : error;
+    // A failed login script's message (01 §6.4) may have come before the
+    // request that then failed: it says why.
+    throw aborted.aborted ? aborted.reason : (session?.loginScriptFailure ?? error);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onSignal);
@@ -457,11 +460,17 @@ interface PendingResponse {
   /** The cancel under way, once an attention has been sent for it. */
   attention: Attention | undefined;
   /**
-   * While the session opens, the messages of the message being read: if it
-   * ends without a final DONE, they may say why the server is leaving
-   * (`partingError`). `undefined` once the session is open.
+   * While the session opens, the messages of the message being read: one
+   * that ends without a final DONE may be a failed login script's (01
+   * §6.4). `undefined` once the session is open.
    */
   messages: ServerMessage[] | undefined;
+  /**
+   * No request asked for it: a message the server sent while the session
+   * opened and no request was in flight. Only a failed login script's may
+   * come so (01 §6.4); it fails the session at its end either way.
+   */
+  readonly unasked: boolean;
 }
 
 /** A streamed request's place in the queue. */
@@ -560,6 +569,8 @@ export class Session {
   private readonly startup: ServerMessage[] = [];
   /** The session is still logging in or setting up: messages go to {@link startup}, not {@link onMessage}. */
   private starting = true;
+  /** The messages of a failed login script's message (EED 1638, 01 §6.4), once one has come. */
+  private scriptFailed: ServerMessage[] | undefined;
   /** The login said the password has expired (EED 4022): the server runs nothing but a password change. */
   private expired: ServerMessage | undefined;
 
@@ -688,6 +699,17 @@ export class Session {
     return this.startup;
   }
 
+  /**
+   * The `ELOGIN` a failed login script closed the session with (01 §6.4),
+   * all the messages of the login so far attached; `undefined` if none
+   * failed. It can come before the login response has been taken in, so
+   * the error the session closed with may lack the login's messages.
+   */
+  get loginScriptFailure(): ServerError | undefined {
+    const failed = this.scriptFailed;
+    return failed === undefined ? undefined : loginScriptFailure(failed, this.startup);
+  }
+
   /** A message of the driver's own request: kept while opening, then passed to {@link onMessage}. */
   private hear(message: ServerMessage): void {
     if (this.starting) this.startup.push(message);
@@ -814,9 +836,10 @@ export class Session {
     if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
     await this.runSql(statements.join('\n'));
     if (init !== undefined) await this.runSql(init);
+    // A message that came behind the last answer, read as it came, may
+    // have closed the session: a failed login script's (01 §6.4), say.
+    if (this.currentState === 'closed') throw this.closedError();
     this.starting = false;
-    // Paused after the last response while the session opened.
-    this.transport.resume();
     if (this.currentState === 'loggingIn') this.setState('ready');
   }
 
@@ -1649,10 +1672,17 @@ export class Session {
   ): Promise<void> {
     if (this.currentState === 'closed') return Promise.reject(this.closedError());
     const stray = this.transport.buffered;
-    // While the session opens, reading pauses between responses: what
-    // came since, a failed login script's message (01 §6.4), is read as
-    // this request's answer, and fails it as it should.
-    if (stray > 0 && !this.starting) {
+    const unasked = this.pending?.unasked === true ? this.pending : undefined;
+    if (this.starting && (stray > 0 || unasked !== undefined)) {
+      // The rest of a message the server sent unasked while the session
+      // opens, maybe a failed login script's (01 §6.4): it is read first,
+      // and fails the session at its end either way. This request waits
+      // for it, unsent, and fails with it.
+      return new Promise((_, reject) => {
+        this.pending = { ...(unasked ?? this.unaskedResponse()), reject };
+      });
+    }
+    if (stray > 0) {
       // Bytes that came while no request was in flight, short of a packet
       // (a whole one fails as it arrives): read as the start of this
       // request's answer, they would leave it waiting for good.
@@ -1671,14 +1701,29 @@ export class Session {
         inTransaction: this.transactionOpen,
         attention: undefined,
         messages: this.starting ? [] : undefined,
+        unasked: false,
       };
       // The previous response has been read to EOM: nothing is left to
       // decode by its mapping (Rule 2).
       this.parser.context.types = types;
       this.transport.send(type, payload);
-      // Paused after the previous response while the session opens.
-      if (this.starting) this.transport.resume();
     });
+  }
+
+  /** What reads a message no request asked for while the session opens (01 §6.4). */
+  private unaskedResponse(): PendingResponse {
+    return {
+      onToken: noop,
+      last: undefined,
+      tail: NO_BYTES,
+      resolve: noop,
+      reject: noop,
+      turn: undefined,
+      inTransaction: this.transactionOpen,
+      attention: undefined,
+      messages: [],
+      unasked: true,
+    };
   }
 
   private serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -1688,6 +1733,9 @@ export class Session {
   }
 
   private onPacket(packet: Packet): void {
+    // While the session opens, a failed login script's message may come
+    // with no request in flight (01 §6.4): read it, to fail with it.
+    if (this.pending === undefined && this.starting) this.pending = this.unaskedResponse();
     const pending = this.pending;
     if (pending === undefined) {
       const type = packet.type.toString(16).padStart(2, '0');
@@ -1738,19 +1786,26 @@ export class Session {
     const last = pending.last;
     if (attention !== undefined) {
       if (!this.cancelStep(attention)) return;
-    } else if (!(last !== undefined && isFinalDone(last))) {
-      // A failed login script's message, which has no DONE (01 §6.4).
-      const parting =
-        pending.messages === undefined ? undefined : partingError(pending.messages, this.startup);
-      if (parting !== undefined) throw parting;
+    } else if (pending.unasked || !(last !== undefined && isFinalDone(last))) {
+      // A failed login script's message: a lone EED 1638, no DONE (01 §6.4).
+      const messages = pending.messages ?? [];
+      const final = last !== undefined && isFinalDone(last);
+      const failure = final ? undefined : loginScriptFailure(messages, this.startup);
+      if (failure !== undefined) {
+        this.scriptFailed = messages;
+        throw failure;
+      }
+      if (pending.unasked) {
+        throw new AseError('EPROTOCOL', 'the server sent a message with no request in flight');
+      }
       // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
       const what = last === undefined ? 'no token' : last.type;
       throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
     }
     // Nothing may follow a response until the next request is sent (Rule
     // 2): bytes already here would be read as the start of its answer.
-    // While the session opens, a failed login script's message may (01
-    // §6.4): it waits, and is read as the next request's answer.
+    // While the session opens, a failed login script's message may: it is
+    // read next, as a message no request asked for (01 §6.4).
     const extra = this.transport.buffered;
     if (extra > 0 && !this.starting) {
       throw new AseError(
@@ -1763,13 +1818,9 @@ export class Session {
     if (last !== undefined && isDone(last)) this.transactionOpen = inTransaction(last);
     // During login the size changes only once the whole login response is in.
     if (this.currentState !== 'loggingIn') this.adoptPacketSize();
-    // While the session opens, reading waits for the next request: the
-    // server may send a failed login script's message in between (01
-    // §6.4), and it must be read where the messages so far are known.
-    // Otherwise a streamed request may have paused reading in its last
-    // packet: what comes next is the next request's.
-    if (this.starting) this.transport.pause();
-    else this.transport.resume();
+    // A streamed request may have paused reading in its last packet: what
+    // comes next is the next request's.
+    this.transport.resume();
     if (attention === undefined) {
       pending.resolve();
       return;

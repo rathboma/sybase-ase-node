@@ -597,7 +597,7 @@ A login can have a login script, a stored procedure ASE runs once the login has 
 - What the script prints or selects never reaches the client. A script that succeeds adds nothing to the stream, and the session works.
 - A script that fails (`raiserror 20001 'x'`) makes ASE send one more message, unasked: a lone EED **1638** (severity 16) "Execution of login script 'dbo.<proc>' failed with last error = 20001. See server errorlog for details.", with **no DONE**. Then ASE closes the connection (isql: "Net-Library operation terminated due to disconnect").
 
-That message arrives whenever the script ends: in the same read as the login response, before the client's first request, or where that request's answer should be (the first and last seen LIVE). So while the session opens the driver stops reading after each response and reads on once it has sent the next request: the 1638 is then always read as that request's answer, which it fails with `ELOGIN`, a `ServerError` for the 1638, the login's messages attached (`partingError` in `src/session/login.ts`).
+That message arrives whenever the script ends: in the same read as the login response, before the client's next request, or where that request's answer should be (the first and last seen LIVE). So while the session opens the driver reads a message no request asked for, and fails the connect with `ELOGIN`, a `ServerError` for the 1638, the login's messages attached (`loginScriptFailure` in `src/session/login.ts`), when it, or a request's answer, is a DONE-less message with EED 1638. Anything else unasked is still `EPROTOCOL`.
 
 ---
 

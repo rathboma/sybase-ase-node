@@ -913,6 +913,52 @@ describe.each<Chunking>(['packets', 'bytes'])('a failed login script (01 §6.4),
     await expectScriptFailed(server);
   });
 
+  it('a whole message no request asked for, with the login response: still EPROTOCOL', async () => {
+    const server = new FakeServer(
+      script(order, undefined, (message) =>
+        message.type === PacketType.LOGIN
+          ? { packets: [...login, ...serverMessage([doneBytes(order)])] }
+          : undefined,
+      ),
+      chunking,
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('ECLOSED');
+    expect(error.cause).toMatchObject({
+      code: 'EPROTOCOL',
+      message: expect.stringContaining('no request in flight'),
+    });
+  });
+
+  it('an error other than 1638 without a DONE, unasked: still EPROTOCOL', async () => {
+    const other = serverMessage([
+      eedBytes(order, { number: 4002, severity: 14, message: 'Login failed.' }),
+    ]);
+    const server = new FakeServer(
+      script(order, undefined, (message) =>
+        message.type === PacketType.LOGIN
+          ? { packets: [...login, ...other], close: true }
+          : undefined,
+      ),
+      chunking,
+    );
+    const error = await rejection(openSession(config(server)));
+    expect(error.code).toBe('ECLOSED');
+    expect(error.cause).toMatchObject({ code: 'EPROTOCOL' });
+  });
+
+  it('right behind the last setup answer: ELOGIN 1638, not an open session', async () => {
+    const server = new FakeServer(
+      script(order, login, (message) =>
+        message.type === PacketType.NORMAL
+          ? { packets: [...serverMessage([doneBytes(order)]), ...parting], close: true }
+          : undefined,
+      ),
+      chunking,
+    );
+    await expectScriptFailed(server);
+  });
+
   it('a message without a final DONE and no error is still EPROTOCOL', async () => {
     const server = new FakeServer(
       script(order, login, (message) =>
