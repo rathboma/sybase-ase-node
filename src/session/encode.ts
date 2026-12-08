@@ -3,6 +3,7 @@
 // capabilities the server granted allow; and what the parameter encoder
 // needs to know of the session for the other requests.
 
+import { AseError } from '../errors.ts';
 import { RequestCapability as Capability } from '../protocol/capabilities.ts';
 import {
   encodeLanguage,
@@ -10,6 +11,13 @@ import {
   type LanguageParamsOptions,
 } from '../protocol/requests/language.ts';
 import { encodeRpc } from '../protocol/requests/rpc.ts';
+import {
+  DataType,
+  describeFormat,
+  isUnicodeLongBinary,
+  type TypeInfo,
+} from '../types/datatypes.ts';
+import { BlobType } from '../types/lob.ts';
 import {
   type EncodedParam,
   encodeParams,
@@ -110,14 +118,62 @@ export class RequestEncoder {
 
   /** What the parameter encoder needs to know of the session (src/types/param-encoder.ts). */
   paramContext(types: TypeMapping, kind: ParamKind = 'language'): ParamContext {
+    const granted = this.granted();
     return {
       byteOrder: this.config.byteOrder,
       charset: this.charsets.current,
       serverCharset: this.charsets.serverCodecOrUndefined(),
       timeZone: types.timeZone,
-      granted: this.granted(),
+      capabilities: {
+        granted,
+        checkFormat: (info, userType) => checkGranted(info, userType, granted),
+      },
       rpc: kind === 'rpc',
       lobUserTypes: kind !== 'language',
     };
+  }
+}
+
+/**
+ * Throws `EPARAM` when the server didn't grant a request capability the
+ * parameter format needs to be read (02 §6): an older server can't read
+ * it. The base types (10-32) every server grants aren't checked, nor
+ * LONGCHAR and LONGBINARY, which ASE takes without them (LIVE).
+ */
+export function checkGranted(info: TypeInfo, userType: number, granted: ReadonlySet<number>): void {
+  for (const name of neededCapabilities(info, userType)) {
+    const bit = Capability[name];
+    if (granted.has(bit)) continue;
+    throw new AseError(
+      'EPARAM',
+      `it would be sent as ${describeFormat(info, userType)}, which the server can't take: it didn't grant request capability ${bit} (${name}). Give the parameter a type the server has`,
+    );
+  }
+}
+
+type CapabilityName = keyof typeof Capability;
+
+function neededCapabilities(info: TypeInfo, userType: number): readonly CapabilityName[] {
+  switch (info.dataType) {
+    case DataType.INTN:
+      return info.length === 8 ? ['DATA_INT8'] : [];
+    case DataType.UINTN:
+      return ['DATA_UINTN'];
+    case DataType.DATEN:
+      return ['DATA_DATE'];
+    case DataType.TIMEN:
+      return ['DATA_TIME'];
+    case DataType.BIGDATETIMEN:
+    case DataType.BIGTIMEN:
+      return ['DATA_BIGDATETIME', 'DATA_USECS'];
+    case DataType.LONGBINARY:
+      return isUnicodeLongBinary(info, userType) ? ['DATA_NLBIN'] : [];
+    case DataType.BLOB:
+      if (info.blobType === BlobType.LONG_CHAR) return ['OBJECT_CHAR'];
+      if (info.blobType === BlobType.LONG_BINARY) return ['OBJECT_BINARY'];
+      if (info.blobType === BlobType.UNICHAR) return ['REQ_BLOB_NCHAR_16'];
+      return [];
+    default:
+      return [];
   }
 }

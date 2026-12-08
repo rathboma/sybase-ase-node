@@ -8,6 +8,7 @@ import { AseError } from '../errors.ts';
 import type { AseTypeName } from './column-metadata.ts';
 import { MAX_DECLARED_LENGTH } from './datatypes.ts';
 import { MAX_PRECISION } from './numeric.ts';
+import { describeValue } from './param-encode/common.ts';
 
 /** The SQL types a parameter can be sent as: ASE's own names, as {@link AseTypeName} has them. */
 export type ParamTypeName =
@@ -228,7 +229,7 @@ export function resolveType(param: TypedParam): ResolvedType {
     name = type.type;
     fromType = type;
   } else {
-    throw new AseError('EPARAM', `${describe(type)} is no SQL type: use sql.Int, 'int'...`);
+    throw new AseError('EPARAM', `${describeValue(type)} is no SQL type: use sql.Int, 'int'...`);
   }
   name = name.toLowerCase();
   if (!PARAM_TYPES.has(name)) {
@@ -326,12 +327,6 @@ function withoutUndefined(type: {
     ...(type.precision !== undefined && { precision: type.precision }),
     ...(type.scale !== undefined && { scale: type.scale }),
   };
-}
-
-function describe(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'function') return 'a function';
-  return value === null ? 'null' : typeof value;
 }
 
 /** A type with no arguments. */

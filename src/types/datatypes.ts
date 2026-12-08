@@ -307,3 +307,39 @@ export function writeTypeInfo(
       );
   }
 }
+
+/**
+ * A LONGBINARY that is UTF-16 text: usertype 34 (unichar) or 35
+ * (univarchar), as unichar data goes as a parameter (02 §3.11).
+ */
+export function isUnicodeLongBinary(info: TypeInfo, userType = 0): boolean {
+  return (
+    info.dataType === DataType.LONGBINARY &&
+    (userType === UserType.UNICHAR || userType === UserType.UNIVARCHAR)
+  );
+}
+
+/**
+ * How a format goes on the wire, for messages: `INTN(4)`, `NUMN(10, 2)`,
+ * `VARCHAR`, `BLOB 3`, `LONGBINARY usertype 35`.
+ */
+export function describeFormat(info: TypeInfo, userType = 0): string {
+  const name = dataTypeName(info.dataType);
+  switch (info.dataType) {
+    case DataType.INTN:
+    case DataType.UINTN:
+    case DataType.FLTN:
+    case DataType.MONEYN:
+    case DataType.DATETIMN:
+      return `${name}(${info.length})`;
+    case DataType.NUMN:
+    case DataType.DECN:
+      return `${name}(${info.precision}, ${info.scale})`;
+    case DataType.BLOB:
+      return `BLOB ${info.blobType}`;
+    case DataType.LONGBINARY:
+      return userType === 0 ? name : `${name} usertype ${userType}`;
+    default:
+      return name;
+  }
+}
