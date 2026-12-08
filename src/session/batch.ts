@@ -42,7 +42,9 @@ import {
   rowCount,
   TranState,
 } from '../protocol/tokens/done.ts';
+import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import type { BatchRowError } from '../result.ts';
+import { DataType } from '../types/datatypes.ts';
 import type { EncodedRows } from '../types/param-batch.ts';
 import { EedExtraData, isErrorMessage, NO_MESSAGE, serverMessage } from './messages.ts';
 
@@ -69,33 +71,52 @@ const ROLLED_BACK: ServerMessage = {
  * more. ASE 15.7 reads the packets after the one where a row stopped the
  * batch as requests of their own, so row data there could run as SQL.
  * `starts` holds the first row of each request, then the row count.
+ *
+ * ASE 16.0 SP03 ends the session when the first row of a batched request
+ * has a NULL numeric or decimal parameter (LIVE, 03 §2.4); in a later row
+ * it's fine, and 15.7 doesn't. With `nullNumericLeads` false (a server of
+ * 16.0 or later), a request that such a row leads describes those
+ * parameters as INTN, which a NULL is the same byte in, and holds only
+ * the rows after it that are NULL there too: one format fits them all.
  */
 export function packBatch(
   text: Uint8Array,
   encoded: EncodedRows,
   options: LanguageParamsOptions,
   room: number,
+  nullNumericLeads = true,
 ): { payloads: Buffer[]; starts: number[] } {
   const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
   const payloads: Buffer[] = [];
   const starts: number[] = [];
+  const nullsOf = (row: number): readonly number[] => encoded.nullNumeric[row] ?? [];
   let first = 0;
   while (first < encoded.rows.length) {
+    const nulls = nullNumericLeads ? [] : nullsOf(first);
+    const formats =
+      nulls.length === 0
+        ? encoded.formats
+        : encoded.formats.map((format, j) => (nulls.includes(j) ? nullInt(format) : format));
     let end = first + 1;
+    // An INTN format is no longer than the numeric one it stands for.
     let size = header + 1 + (encoded.rows[first] as Buffer).length;
     while (end < encoded.rows.length) {
+      if (nulls.length > 0 && !nulls.every((j) => nullsOf(end).includes(j))) break;
       size += 1 + (encoded.rows[end] as Buffer).length;
       if (size > room) break;
       end += 1;
     }
     starts.push(first);
-    payloads.push(
-      encodeLanguageBatch(text, encoded.formats, encoded.rows.slice(first, end), options),
-    );
+    payloads.push(encodeLanguageBatch(text, formats, encoded.rows.slice(first, end), options));
     first = end;
   }
   starts.push(first);
   return { payloads, starts };
+}
+
+/** How a NULL numeric parameter is described when its row leads a request (see `packBatch`). */
+function nullInt({ name, status, locale }: ParamFormat): ParamFormat {
+  return { name, status, locale, userType: 0, dataType: DataType.INTN, length: 4 };
 }
 
 /** Counts and errors by row, from the tokens of a batch's responses. */

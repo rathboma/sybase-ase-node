@@ -299,7 +299,7 @@ describe('encodeParamRows: one format for every row', () => {
   });
 
   it('no rows: nothing', () => {
-    expect(encodeParamRows([], context())).toEqual({ formats: [], rows: [] });
+    expect(encodeParamRows([], context())).toEqual({ formats: [], rows: [], nullNumeric: [] });
   });
 
   it('property: integers, floats and NULLs in any mix read back as what was given', () => {

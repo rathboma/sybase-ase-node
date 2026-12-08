@@ -31,9 +31,15 @@ export interface SessionAccess {
   /** The `transaction()` the handle was given for, if it was. */
   readonly scope: TransactionScope | undefined;
   /** What `options` says about the results, checked, the handle's defaults and turn check filled in. */
-  resultOptions(options: RequestOptions | undefined): ResultOptions;
+  resultOptions(
+    options: RequestOptions | undefined,
+    known?: Readonly<Record<string, true>>,
+  ): ResultOptions;
   /** `options.signal` and `options.timeoutMs`, checked, and the handle's turn check. */
-  waitOptions(options: PingOptions | undefined): WaitOptions;
+  waitOptions(
+    options: PingOptions | undefined,
+    known?: Readonly<Record<string, true>>,
+  ): WaitOptions;
   /** Runs a request through the query tracing channel when it has subscribers. */
   traced<T extends QueryResult<unknown>>(
     sql: string,

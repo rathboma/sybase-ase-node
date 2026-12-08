@@ -2,7 +2,7 @@
 // the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
-import { checkOptionsObject } from './check.ts';
+import { checkKnownOptions, checkOptionsObject, type OptionNames } from './check.ts';
 import {
   type ConnectOptions,
   checkErrorMode,
@@ -105,10 +105,21 @@ export type ConnectionState = 'ready' | 'busy' | 'cancelling' | 'closing' | 'clo
  * when the setup fails (911: no such database).
  *
  * Takes a connection URL in place of options (see
- * {@link parseConnectionUrl}): `connect('sybase://user:pw@host:5000/db')`.
+ * {@link parseConnectionUrl}): `connect('sybase://user:pw@host:5000/db')`,
+ * and options that go with it as a second argument, which win over the
+ * URL's: `connect(url, { appName: 'mine' })`.
  */
-export async function connect(options: ConnectOptions | string | URL): Promise<Connection> {
-  return new Connection(await openSession(resolveConfig(optionsFrom<ConnectOptions>(options))));
+export async function connect(options: ConnectOptions): Promise<Connection>;
+export async function connect(
+  url: string | URL,
+  options?: Partial<ConnectOptions>,
+): Promise<Connection>;
+export async function connect(options: ConnectOptions | string | URL): Promise<Connection>;
+export async function connect(
+  options: ConnectOptions | string | URL,
+  more?: Partial<ConnectOptions>,
+): Promise<Connection> {
+  return new Connection(await openSession(resolveConfig(optionsFrom(options, more))));
 }
 
 /**
@@ -495,7 +506,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
       procedure,
       params: bindProcedureParams(params),
       recompile: options?.recompile,
-      ...this.access.resultOptions(options),
+      ...this.access.resultOptions(options, PROCEDURE_OPTIONS),
     };
     return this.access.traced(`exec ${procedure}`, procedure, () =>
       session.callProcedure<R>(request),
@@ -616,7 +627,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   ): Promise<BatchResult> {
     const session = this.access.forRequest();
     checkBatchArgs(sql, rows);
-    const resultOptions = this.access.resultOptions(options);
+    const resultOptions = this.access.resultOptions(options, BATCH_OPTIONS);
     if (rows.length === 0) return emptyBatch();
     const bind = parameterBinder(sql);
     let text = sql;
@@ -703,8 +714,12 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    */
   async beginTransaction(options?: BeginTransactionOptions): Promise<void> {
     const session = this.access.forRequest();
-    const isolationLevel = isolationOf(options);
-    return beginTransaction(session, isolationLevel, this.access.waitOptions(options));
+    const isolationLevel = isolationOf(options, BEGIN_OPTIONS);
+    return beginTransaction(
+      session,
+      isolationLevel,
+      this.access.waitOptions(options, BEGIN_OPTIONS),
+    );
   }
 
   /**
@@ -732,7 +747,11 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const session = this.access.forRequest();
     const savepoint =
       options?.savepoint === undefined ? undefined : checkSavepoint(options.savepoint);
-    return rollbackTransaction(session, savepoint, this.access.waitOptions(options));
+    return rollbackTransaction(
+      session,
+      savepoint,
+      this.access.waitOptions(options, ROLLBACK_OPTIONS),
+    );
   }
 
   /**
@@ -823,7 +842,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * An `execute()` left unread (never iterated, no `rows()` or
    * `collect()`) doesn't hold it: once it fills (`highWaterMark`) it is
    * cancelled, and reading it fails with `ECLOSED`. One being read, and a
-   * request that is running, are waited for.
+   * request that is running, are waited for: so is an iterator dropped
+   * part-way without `break` or `return()`, which can't be told from a
+   * slow reader. Leave a loop with `break`, or cancel the execution.
    */
   close(): Promise<void> {
     const session = tryLive(this.access);
@@ -946,12 +967,21 @@ export class ConnectionAccess implements SessionAccess {
     return undefined;
   }
 
-  resultOptions(options: RequestOptions | undefined): ResultOptions {
-    return { ...resultOptionsOf(options, this.session.config.types), check: this.turnCheck() };
+  resultOptions(
+    options: RequestOptions | undefined,
+    known: Readonly<Record<string, true>> = REQUEST_OPTIONS,
+  ): ResultOptions {
+    return {
+      ...resultOptionsOf(options, this.session.config.types, known),
+      check: this.turnCheck(),
+    };
   }
 
-  waitOptions(options: PingOptions | undefined): WaitOptions {
-    return { ...waitOptions(options), check: this.turnCheck() };
+  waitOptions(
+    options: PingOptions | undefined,
+    known: Readonly<Record<string, true>> = WAIT_OPTIONS,
+  ): WaitOptions {
+    return { ...waitOptions(options, known), check: this.turnCheck() };
   }
 
   /**
@@ -1024,20 +1054,54 @@ class TransactionAccess extends ConnectionAccess {
   }
 }
 
+/** The options a request takes (`query()`, `execute()`, `executeMany()`...). */
+export const WAIT_OPTIONS: OptionNames<PingOptions> = { signal: true, timeoutMs: true };
+export const REQUEST_OPTIONS: OptionNames<RequestOptions> = {
+  ...WAIT_OPTIONS,
+  rowMode: true,
+  types: true,
+  errors: true,
+  highWaterMark: true,
+};
+export const PROCEDURE_OPTIONS: OptionNames<ProcedureOptions> = {
+  ...REQUEST_OPTIONS,
+  recompile: true,
+};
+export const BATCH_OPTIONS: OptionNames<BatchOptions> = {
+  ...WAIT_OPTIONS,
+  types: true,
+  errors: true,
+};
+const BEGIN_OPTIONS: OptionNames<BeginTransactionOptions> = {
+  ...WAIT_OPTIONS,
+  isolationLevel: true,
+};
+const ROLLBACK_OPTIONS: OptionNames<RollbackOptions> = { ...WAIT_OPTIONS, savepoint: true };
+const TRANSACTION_OPTIONS: OptionNames<TransactionOptions> = { isolationLevel: true };
+
 /**
  * What `options` says about a request's results, checked (throws what
- * the request would fail with), `defaults` filling in its `types`.
+ * the request would fail with: an option `known` doesn't name is a
+ * `TypeError`), `defaults` filling in its `types`.
  */
 export function resultOptionsOf(
   options: RequestOptions | undefined,
   defaults: TypeMapping,
+  known: Readonly<Record<string, true>> = REQUEST_OPTIONS,
 ): ResultOptions {
+  checkOptions(options, known);
   const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
   const types = resolveTypeMapping(options?.types, defaults);
   const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
   const highWaterMark =
     options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
-  return { rowMode, types, errors, highWaterMark, ...waitOptions(options) };
+  return { rowMode, types, errors, highWaterMark, ...waitOptions(options, known) };
+}
+
+/** Throws a `TypeError` unless `options` is an object, or left out, naming only options of `known`. */
+function checkOptions(options: object | undefined, known: Readonly<Record<string, true>>): void {
+  checkOptionsObject(options);
+  if (options !== undefined) checkKnownOptions('options', options, known);
 }
 
 /** What a transaction's connection rejects `what` with: `transaction()` ends the transaction. */
@@ -1089,16 +1153,22 @@ export function checkFunction(fn: unknown): void {
   if (typeof fn !== 'function') throw new TypeError('fn must be a function');
 }
 
-/** `options.isolationLevel`, checked. */
-export function isolationOf(options: TransactionOptions | undefined): IsolationLevel | undefined {
-  checkOptionsObject(options);
+/** `options.isolationLevel`, checked, and that `options` names only options of `known`. */
+export function isolationOf(
+  options: TransactionOptions | undefined,
+  known: Readonly<Record<string, true>> = TRANSACTION_OPTIONS,
+): IsolationLevel | undefined {
+  checkOptions(options, known);
   const level = options?.isolationLevel;
   return level === undefined ? undefined : checkIsolationLevel('isolationLevel', level);
 }
 
-/** `options.signal` and `options.timeoutMs`, checked. */
-function waitOptions(options: PingOptions | undefined): PingOptions {
-  checkOptionsObject(options);
+/** `options.signal` and `options.timeoutMs`, checked, and that `options` names only options of `known`. */
+function waitOptions(
+  options: PingOptions | undefined,
+  known: Readonly<Record<string, true>>,
+): PingOptions {
+  checkOptions(options, known);
   const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
   const timeoutMs =
     options?.timeoutMs === undefined ? undefined : checkTimeout('timeoutMs', options.timeoutMs);

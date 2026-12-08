@@ -7,8 +7,15 @@
 
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkObject, checkOneOf, checkOptionsObject } from './check.ts';
 import {
+  checkKnownOptions,
+  checkObject,
+  checkOneOf,
+  checkOptionsObject,
+  type OptionNames,
+} from './check.ts';
+import {
+  CONNECT_OPTIONS,
   type ConnectOptions,
   checkInteger,
   checkSignal,
@@ -16,6 +23,7 @@ import {
   resolveConfig,
 } from './config.ts';
 import {
+  BATCH_OPTIONS,
   Connection,
   ConnectionAccess,
   type ConnectionState,
@@ -25,6 +33,7 @@ import {
   checkSql,
   executeInto,
   isolationOf,
+  PROCEDURE_OPTIONS,
   resultOptionsOf,
 } from './connection.ts';
 import { AseError } from './errors.ts';
@@ -153,14 +162,37 @@ const VALIDATE_MODES: readonly ValidateMode[] = ['never', 'onAcquire'];
  * ```
  *
  * Takes a connection URL in place of options (see
- * {@link parseConnectionUrl}); for pool options as well, spread it:
- * `createPool({ ...parseConnectionUrl(url), max: 5 })`.
+ * {@link parseConnectionUrl}), and pool and other options as a second
+ * argument, which win over the URL's: `createPool(url, { max: 5 })`.
  */
-export function createPool(options: PoolOptions | string | URL): Pool {
-  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options)), (config) =>
+export function createPool(options: PoolOptions): Pool;
+export function createPool(url: string | URL, options?: Partial<PoolOptions>): Pool;
+export function createPool(options: PoolOptions | string | URL): Pool;
+export function createPool(options: PoolOptions | string | URL, more?: Partial<PoolOptions>): Pool {
+  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options, more)), (config) =>
     openSession(config),
   );
 }
+
+const { signal: _signal, newPassword: _newPassword, ...CONNECTION_OPTIONS } = CONNECT_OPTIONS;
+
+/** Every option `createPool()` takes. */
+const POOL_OPTIONS: OptionNames<PoolOptions> = {
+  ...CONNECTION_OPTIONS,
+  max: true,
+  min: true,
+  acquireTimeoutMs: true,
+  idleTimeoutMs: true,
+  maxLifetimeMs: true,
+  validate: true,
+  onRelease: true,
+};
+
+const ACQUIRE_OPTIONS: OptionNames<AcquireOptions> = { signal: true };
+const POOL_TRANSACTION_OPTIONS: OptionNames<TransactionOptions & AcquireOptions> = {
+  signal: true,
+  isolationLevel: true,
+};
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {
   checkObject('options', options);
@@ -172,7 +204,7 @@ function resolvePoolConfig(options: PoolOptions): PoolConfig {
       'newPassword is not a pool option: change an expired password with connect() first',
     );
   }
-  const session = resolveConfig(options);
+  const session = resolveConfig(options, POOL_OPTIONS);
   const max = options.max ?? DEFAULT_POOL_MAX;
   checkInteger('max', max, 1, 65_535);
   const min = options.min ?? 0;
@@ -311,6 +343,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    */
   async acquire(options?: AcquireOptions): Promise<PooledConnection> {
     checkOptionsObject(options);
+    if (options !== undefined) checkKnownOptions('options', options, ACQUIRE_OPTIONS);
     const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
     if (this.ended) throw endedError();
     if (signal?.aborted) throw abortError(signal);
@@ -380,7 +413,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
     checkFunction(fn);
-    isolationOf(options);
+    isolationOf(options, POOL_TRANSACTION_OPTIONS);
     const acquire = options?.signal === undefined ? undefined : { signal: options.signal };
     const transaction =
       options?.isolationLevel === undefined
@@ -447,7 +480,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
     checkProcedureArgs(procedure, options);
-    resultOptionsOf(options, this.config.session.types);
+    resultOptionsOf(options, this.config.session.types, PROCEDURE_OPTIONS);
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
       acquireOptions(options),
@@ -464,7 +497,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: BatchOptions,
   ): Promise<BatchResult> {
     checkBatchArgs(sql, rows);
-    resultOptionsOf(options, this.config.session.types);
+    resultOptionsOf(options, this.config.session.types, BATCH_OPTIONS);
     return this.withConnection(
       (connection) => connection.executeMany(sql, rows, options),
       acquireOptions(options),
@@ -738,8 +771,15 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     freeze: () => void,
   ): Promise<void> {
     if (member.holder === holder) member.holder = undefined;
-    // The holder's requests are its own: they finish first, and its handle shows their outcome.
+    // The holder's requests are its own: they finish first, and its handle
+    // shows their outcome. But its executions won't be read now: one that
+    // fills is cancelled rather than hold the connection for good (D50).
+    member.session.abandonUnread(
+      new AseError('ECLOSED', 'the connection was released before this execution was read'),
+      true,
+    );
     await member.session.drain();
+    member.session.keepUnread();
     freeze();
     return this.reset(member);
   }
@@ -963,7 +1003,9 @@ export class PooledConnection extends Connection {
    * Gives the connection back to the pool, which resets it ({@link
    * ReleaseMode}) once the requests made on it have finished, and hands
    * it out again. Make no request on it after; one still running holds
-   * it until it ends, and an execution left unread for good. Resolves
+   * it until it ends. An `execute()` not read to the end, read or not, is
+   * cancelled once it fills (`highWaterMark`), and reading on fails with
+   * `ECLOSED`: the holder has let go of it (D50). Resolves
    * once the connection is back in the pool, or closed if it couldn't be
    * reset; never rejects. Calling it again does nothing more.
    */

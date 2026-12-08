@@ -161,6 +161,29 @@ describeIntegration('executeMany()', () => {
     expect(deleted.rowCounts).toEqual([1, 0]);
   });
 
+  it('a NULL numeric in the first row of a request (which ends the session on ASE 16.0 SP03)', async () => {
+    const conn = await connection();
+    const name = await table(conn, 'id int, d numeric(10, 2) null, f float null');
+    const d = (value: string | null) => ({ type: sql.Decimal(10, 2), value });
+    const inserted = await conn.executeMany(`insert ${name} (id, d, f) values (?, ?, ?)`, [
+      [1, d(null), d(null)],
+      [2, d('1.5'), d(null)],
+      [3, d(null), d('2.5')],
+    ]);
+    expect(inserted.rowCounts).toEqual([1, 1, 1]);
+    const updated = await conn.executeMany(`update ${name} set d = ? where id = ?`, [
+      [d(null), 2],
+      [d('4.25'), 1],
+    ]);
+    expect(updated.rowCounts).toEqual([1, 1]);
+    const { rows } = await conn.query(`select id, d, f from ${name} order by id`);
+    expect(rows).toEqual([
+      { id: 1, d: '4.25', f: null },
+      { id: 2, d: null, f: null },
+      { id: 3, d: null, f: 2.5 },
+    ]);
+  });
+
   it('an error that aborts the batch stops it at its row: no later row runs', async () => {
     const conn = await connection();
     const name = await table(conn, 'id int');

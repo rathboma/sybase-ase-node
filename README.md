@@ -135,11 +135,11 @@ the user, password and database (`encodeURIComponent`). The query may set
 timeouts, `tls` and `keepAlive` (`true`/`false`); there a `+` is a space
 (write `%2B`), and an empty value means the default. Any other name is
 refused, `newPassword` included. For the rest (TLS certificates, `session`,
-hooks, pool sizes), spread `parseConnectionUrl()`:
+hooks, pool sizes), pass options after the URL; they win over its own:
 
 ```ts
 const conn = await connect('sybase://ase_test:pw@localhost:5000/ase_node_test?charset=utf8');
-const pool = createPool({ ...parseConnectionUrl(process.env.ASE_URL!), max: 10 });
+const pool = createPool(process.env.ASE_URL!, { max: 10 });
 ```
 
 A connection runs one request at a time and queues the rest in order, so
@@ -269,6 +269,10 @@ need one type in every row (`{ type, value }`).
 On ASE 15.7 (ESD#1 at least) an error that aborts the batch, in the first
 row of one of its requests, makes the server end the session: a server bug
 that SAP's jConnect hits too.
+On ASE 16.0 SP03 a NULL numeric or decimal in the first row of a request
+does the same. The driver works around that one: a request it starts with
+such a row describes the NULL as an int. Where the parameter is part of an
+expression (`isnull(?, 1.25)`), type it otherwise or use `query()`.
 
 ## Streaming
 

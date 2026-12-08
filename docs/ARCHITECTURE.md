@@ -468,8 +468,11 @@ someone else now holds; its `state` reads `closed`, `cancel()`, `close()`
 and `destroy()` do nothing. The pool, not the handle, listens to the
 session's close and messages, and passes them to whoever holds it.
 
-`release()` drains the holder's requests, then resets the session
-(`onRelease: 'rollback'`, D46): one request when anything needs undoing,
+`release()` drains the holder's requests, then resets the session. While
+it drains, an execution of the holder's that fills its `highWaterMark` is
+cancelled (`ECLOSED`), read or not: the holder has let go, and an
+iterator dropped part-way would otherwise hold the slot for good (D50).
+The reset (`onRelease: 'rollback'`, D46): one request when anything needs undoing,
 `rollback tran` (with the isolation level put back) when a transaction is
 open, `use [<database>]` when the database isn't the one it had after
 setup, none otherwise; a function `onRelease` runs after that with a
