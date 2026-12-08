@@ -6,7 +6,6 @@
 // runs one request at a time (ARCHITECTURE "Rule 2").
 
 import { EventEmitter } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   checkKnownOptions,
   checkObject,
@@ -56,6 +55,7 @@ import type { Session, SessionConfig } from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import type { Statement } from './sql/statement.ts';
+import { within } from './timeout.ts';
 import { optionsFrom } from './url.ts';
 import { noop } from './util.ts';
 
@@ -141,9 +141,9 @@ export interface AcquireOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-export const DEFAULT_POOL_MAX = 10;
-export const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
-export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_POOL_MAX = 10;
+const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 /** How long `validate: 'onAcquire'` waits for an idle connection's ping. */
 export const VALIDATE_TIMEOUT_MS = 5000;
 
@@ -645,14 +645,11 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   /** Pings an idle member before handing it out: one that doesn't answer is closed. */
   private async validate(member: Member): Promise<void> {
     this.validating += 1;
-    const timer = new AbortController();
     let alive = false;
     try {
-      const timedOut = delay(VALIDATE_TIMEOUT_MS, undefined, { signal: timer.signal }).then(() => {
+      await within(VALIDATE_TIMEOUT_MS, member.session.ping({ timeoutMs: 0 }), () => {
         throw new AseError('ETIMEOUT', `the ping took over ${VALIDATE_TIMEOUT_MS} ms`);
       });
-      timedOut.catch(noop);
-      await Promise.race([member.session.ping({ timeoutMs: 0 }), timedOut]);
       alive = true;
     } catch (error) {
       member.session.destroy(
@@ -662,7 +659,6 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
       );
       this.report(error, 'validate');
     } finally {
-      timer.abort();
       this.validating -= 1;
     }
     if (alive) this.offer(member);

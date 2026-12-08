@@ -19,7 +19,7 @@ export const RpcOptions = {
 } as const;
 
 /** The longest name DBRPC carries: a `u8` length. Longer ones need DBRPC2. */
-export const DBRPC_MAX_NAME = 0xff;
+const DBRPC_MAX_NAME = 0xff;
 
 /** The longest name DBRPC2 carries: its `u16` token length counts the name length and the options too. */
 export const DBRPC2_MAX_NAME: number = 0xffff - 4;

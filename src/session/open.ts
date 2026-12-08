@@ -3,7 +3,7 @@
 // expired password's change, then the setup. Bounded by the connect
 // timeout and the caller's signal.
 
-import { AseError, ServerError } from '../errors.ts';
+import { AseError, reworded } from '../errors.ts';
 import {
   CANONICAL_CAPABILITIES,
   type Capabilities,
@@ -11,6 +11,8 @@ import {
 } from '../protocol/capabilities.ts';
 import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
 import { openStream } from '../transport/socket.ts';
+import { noop } from '../util.ts';
+import { onAbort } from './abort.ts';
 import { charsetResolver } from './charsets.ts';
 import { type LoginResult, Session, type SessionConfig } from './session.ts';
 
@@ -66,10 +68,9 @@ export async function openSession(config: SessionConfig): Promise<Session> {
   let session: Session | undefined;
   const onSignal = (): void =>
     controller.abort(new AseError('ECANCEL', 'the connect was aborted', { cause: signal?.reason }));
-  const onAbort = (): void => session?.destroy(aborted.reason as AseError);
-  aborted.addEventListener('abort', onAbort, { once: true });
-  if (signal?.aborted) onSignal();
-  else signal?.addEventListener('abort', onSignal, { once: true });
+  const stopDestroying = onAbort(aborted, () => session?.destroy(aborted.reason as AseError));
+  // The shared watcher (#109): a signal given to many connects keeps one listener.
+  const unwatch = signal === undefined ? noop : onAbort(signal, onSignal);
   const timer =
     connectTimeoutMs > 0
       ? setTimeout(() => {
@@ -113,8 +114,8 @@ export async function openSession(config: SessionConfig): Promise<Session> {
     throw aborted.aborted ? aborted.reason : (session?.loginScriptFailure ?? error);
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener('abort', onSignal);
-    aborted.removeEventListener('abort', onAbort);
+    unwatch();
+    stopDestroying();
   }
 }
 
@@ -125,22 +126,8 @@ export async function openSession(config: SessionConfig): Promise<Session> {
  */
 function afterPasswordChange(error: unknown): unknown {
   if (!(error instanceof AseError)) return error;
-  const message = `${error.message} (the expired password was changed to newPassword before this)`;
-  if (error instanceof ServerError) {
-    const { number, severity, state, procedure, line, server, sqlState, messages } = error;
-    return new ServerError(
-      {
-        number,
-        severity,
-        state,
-        line,
-        message,
-        ...(procedure !== undefined && { procedure }),
-        ...(server !== undefined && { server }),
-        ...(sqlState !== undefined && { sqlState }),
-      },
-      { code: error.code, messages, cause: error },
-    );
-  }
-  return new AseError(error.code, message, { cause: error });
+  return reworded(
+    error,
+    (message) => `${message} (the expired password was changed to newPassword before this)`,
+  );
 }
