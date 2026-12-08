@@ -1,8 +1,9 @@
 // TDS_BLOB (0x24) values (docs/protocol/02-datatypes.md §3.13-3.14): a
 // serialization byte, a sub-class id, a locator for blob types 6-8, then
 // the data in chunks. The blob type in the format says what the data is:
-// text in the session charset (3), bytes (4), UTF-16 in the session byte
-// order or UTF-8 (5, by serialization), a serialized Java object (1, 2).
+// text in the server's charset (3: the server doesn't convert it, LIVE),
+// bytes (4), UTF-16 in the session byte order or UTF-8 (5, by
+// serialization), a serialized Java object (1, 2).
 // ASE sends BLOB columns for Java objects and LOB locators: a selected
 // locator variable or expression (`set send_locator on` needs request
 // capability 101, which the driver leaves off). Locators stay opaque
@@ -53,7 +54,10 @@ function isLocator(blobType: number): boolean {
  * parameters). A locator gives the locator's bytes, whatever its chunks
  * hold, and a NULL locator has none (LIVE: a NULL `text_locator` variable
  * has locator length 0). A serialization the driver can't decode (Java,
- * SCSU) gives the data's bytes.
+ * SCSU) gives the data's bytes. Text of blob type 3 is decoded in the
+ * session charset; ASE sends none in rows or outputs (LOBs come as TEXT
+ * and IMAGE), so whether it would be in the server's, as what it takes
+ * is, is unknown (**VERIFY LIVE** if one is ever seen).
  */
 export function readBlob(
   reader: ByteReader,
@@ -105,8 +109,9 @@ export function skipBlob(reader: ByteReader, blobType: number): void {
 
 /**
  * Writes one BLOB value of a PARAMS token (02 §3.13): serialization 0 (the
- * data as it is: text in the session charset, bytes, or UTF-16 in the
- * session byte order, by the format's blob type), no sub-class id, then the
+ * data as it is: text in the server's charset, which the server doesn't
+ * convert (02 §3.13), bytes, or UTF-16 in the session byte order, by the
+ * format's blob type), no sub-class id, then the
  * data in chunks, **each with the high bit set**, and a terminating
  * zero-length chunk: ASE ignores the data of a final chunk without the
  * high bit (LIVE; jConnect sends the same). No chunks is NULL, and there's

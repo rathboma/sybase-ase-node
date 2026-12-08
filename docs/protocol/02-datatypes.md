@@ -583,7 +583,7 @@ With no type given:
 | `string`, held by the session charset and the server's (§5.3) | `VARCHAR maxlen 255` ≤255 bytes / `LONGCHAR maxlen 2³¹-1` ≤16 384 bytes **in the server's charset** / `BLOB 3` beyond | VARCHAR and LONGCHAR in the **session** charset, BLOB 3 in the **server's** (§3.9, §3.13). `''` is sent as `' '`, what ASE stores (§3.9). With the server's charset unknown, only ASCII counts as held |
 | `string`, not held by one of them, or with a U+0000 the server would convert | `LONGBINARY ut 35 maxlen 2³¹-1` ≤16 384 bytes / `BLOB 5 ser 0` beyond | UTF-16 in session byte order. The server cuts a string at U+0000 when it converts its charset (§5.2) |
 | `Uint8Array`/`Buffer` | `VARBINARY maxlen 255` ≤255 / `LONGBINARY ut 0 maxlen 2³¹-1` ≤16 384 / `BLOB 4` | An empty one is sent as `0x00`, what ASE stores (§3.10) |
-| `Date` | `BIGDATETIMEN` (`08 06`) | As jConnect sends a `Timestamp`. Its wall-clock time by `types.timeZone` (UTC fields by default, §4). Exact to the ms; ASE rounds it into a datetime column as in §3.6 |
+| `Date` | `BIGDATETIMEN` (`08 06`) | As jConnect sends a `Timestamp`. Its wall-clock time by `types.timeZone` (UTC fields by default, §4). Exact to the ms; ASE rounds it into a datetime column as in §3.6. A server that didn't grant request capabilities 93 (`DATA_BIGDATETIME`) and 94 (`DATA_USECS`), such as one before ASE 15.5 or a gateway, gets `DATETIMN(8)` instead, rounded to 1/300 s as §3.6 says, rather than an `EPARAM` (Dec 2026, #139; both test servers grant them, so this path is unit-tested only) |
 | anything else | `EPARAM` | |
 
 With a type given, `{ type, value }` with `type` an `sql.*` descriptor or an ASE type name (`src/types/param-types.ts`; ecosystem.md §4.3 `TypedParam`):

@@ -256,7 +256,7 @@ NUMN, strings and buffers by their size as VARCHAR/VARBINARY, then
 LONGCHAR/LONGBINARY up to 16 KiB (counted in the server's charset), then
 BLOB (in the server's charset, which the server doesn't convert), a
 string the server's charset can't hold as UTF-16, a `Date` as
-BIGDATETIMEN, and NULL as VARBINARY, the type that converts into the most
+BIGDATETIMEN (DATETIMN(8) where the server lacks it), and NULL as VARBINARY, the type that converts into the most
 others. So the encoder knows the server's charset as well as the
 session's, and the capabilities the server granted: a type it didn't
 grant is `EPARAM` (D38). `encodeParamTokens()`
