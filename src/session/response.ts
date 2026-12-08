@@ -263,6 +263,8 @@ export class ResultCollector implements ResultSink {
   private readonly resultSets: ResultSet<unknown>[] = [];
   private readonly rowCounts: number[] = [];
   private readonly statementCounts: number[] = [];
+  /** The last count inside the procedure running, not yet in {@link statementCounts}. */
+  private inProcedure: number | undefined;
   private rows: unknown[] | undefined;
   private status: number | undefined;
   /**
@@ -309,9 +311,16 @@ export class ResultCollector implements ResultSink {
   }
 
   done(done: DoneEvent): void {
-    if (done.rowCount !== undefined) {
-      this.rowCounts.push(done.rowCount);
-      if (done.token !== 'DONEINPROC') this.statementCounts.push(done.rowCount);
+    const count = done.rowCount;
+    if (count !== undefined) this.rowCounts.push(count);
+    if (done.token === 'DONEINPROC') {
+      if (count !== undefined) this.inProcedure = count;
+    } else {
+      // A procedure (a call, an `exec`, a prepared statement) counts as one
+      // statement: its last count, as jConnect's executeUpdate() gives.
+      const own = count ?? this.inProcedure;
+      if (own !== undefined) this.statementCounts.push(own);
+      this.inProcedure = undefined;
     }
     if (this.firstRows !== undefined) this.inFirst = false;
     this.afterCompute = false;

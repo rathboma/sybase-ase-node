@@ -187,7 +187,7 @@ messages). Rules:
 | `execute(sql, params)` | same as `query`, but results are streamed as events |
 | `callProcedure(proc, params)` | `TDS_DBRPC` (0xE6), or `TDS_DBRPC2` for names over 255 bytes, + `PARAMFMT` (or `PARAMFMT2`) + `PARAMS`, named (`@a`) or positional, outputs flagged `TDS_PARAM_RETURN` (`src/protocol/requests/rpc.ts`, D39) |
 | `executeMany(sql, rows)` | `TDS_LANGUAGE` with status `0x05` (params + batch params) + one `PARAMFMT` for every row + a `PARAMS` per row, requests of one packet each (a bigger row alone: ASE 15.7 runs what follows a stopped batch's packet as a request), sent back to back in one turn; values widened to one format per column (`src/types/param-batch.ts`), DONEs attributed to rows by `BatchTracker` (`src/session/batch.ts`); needs request capability 99 (03 §2.4, D47) |
-| `prepare(sql)`, `ps.query(params)`, `ps.close()` | `TDS_DYNAMIC2` (0x62; `TDS_DYNAMIC` 0xE7 without WIDETABLE) PREPARE of `create proc <id> as <sql>`, the only PREPARE `src/protocol/requests/dynamic.ts` can build; EXEC + `PARAMFMT` + `PARAMS`, unnamed, the format left out (`SUPPRESS_PARAMFMT`, capability 104) when the statement's last execution sent the same; DEALLOC (D47) |
+| `prepare(sql)`, `ps.query(params)`, `ps.close()` | `TDS_DYNAMIC2` (0x62; `TDS_DYNAMIC` 0xE7 without WIDETABLE) PREPARE of `create proc <id> as <sql>`, the only PREPARE `src/protocol/requests/dynamic.ts` can build; EXEC + `PARAMFMT` + `PARAMS`, unnamed, the format left out (`SUPPRESS_PARAMFMT`, capability 104) when the statement's last execution sent the same; DEALLOC. A PREPARE refused with 7332 falls back to a LANGUAGE command with parameters per execution, as `query()` sends (D48) |
 | `cancel()`, an aborted `signal`, a timeout, `break` | attention packet (type 0x06), drain to `DONE` with `DONE_ATTN`, then probes (`select @sybase_ase_node_sync_<n>`, answered with error 137) until the server answers in step (03 §8.4, D41) |
 | `ping()` | `TDS_OPTIONCMD` (0xA6) LIST of one option, answered with its INFO: no SQL is parsed or run (03 §7.2) |
 | `close()` | `TDS_LOGOUT` (0x71), then wait for `DONE` (2 s at most), then socket end |
@@ -557,7 +557,7 @@ const conn = await connect({
   host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
   database: 'ase_node_test', appName: 'my-app',
   tls: false,                    // true | tls.connect options, for an SSL port
-  passwordEncryption: 'auto',    // 'auto' | 'require' | 'disable'
+  passwordEncryption: 'require', // 'require' | 'prefer' | 'disable'
 });
 // or a URL: plain options in the query, unknown names refused (#95)
 const c2 = await connect('sybase://sa:sybase@localhost:5000/ase_node_test?charset=utf8');
@@ -565,7 +565,7 @@ const opts = parseConnectionUrl(url);   // ConnectOptions, to spread with tls, h
 
 // Buffered: all result sets, row counts, messages
 const r = await conn.query('select id, name from t where id > ?', [10]);
-r.rows; r.resultSets; r.rowCounts; r.messages;
+r.rows; r.resultSets; r.rowCounts; r.statementCounts; r.messages;
 
 // Streaming with backpressure: an async iterable of events; break = cancel
 for await (const ev of conn.execute('select * from big', [], { highWaterMark: 500 })) {

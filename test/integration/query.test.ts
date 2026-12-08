@@ -106,6 +106,12 @@ describeIntegration('query()', () => {
         if (event.kind === 'done') tokens.push(`${event.token} ${event.rowCount}`);
       }
       expect(tokens).toEqual(['DONEINPROC 3', 'DONE 1']);
+      // A procedure, or a prepared statement, counts as one statement: its last count.
+      const ps = await conn.prepare(`insert ${t}_a values (?)`);
+      const prepared = await ps.query([3]);
+      expect(prepared.rowCounts).toEqual([3, 1]);
+      expect(prepared.statementCounts).toEqual([1]);
+      await ps.close();
     } finally {
       await conn.query(`drop table ${t}_a drop table ${t}_b`);
     }

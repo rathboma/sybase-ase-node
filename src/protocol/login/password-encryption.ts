@@ -62,7 +62,7 @@ function unsupportedMessage(msgId: number | undefined): string {
       return 'the server wants to negotiate the login but sent no MSG saying what';
     case MsgId.SEC_ENCRYPT:
     case MsgId.SEC_ENCRYPT2:
-      return `the server offers only an old password encryption scheme (MSG ${msgId}), which this driver doesn't support: ASE 15.0.2 and later offer the current one`;
+      return `the server offers only an old password encryption scheme (MSG ${msgId}), which this driver doesn't support: ASE 15.0.2 and later offer the current one. Set passwordEncryption: 'prefer' to log in with the password in clear instead`;
     default:
       return `the server wants to negotiate the login with MSG ${msgId}, which this driver doesn't know`;
   }

@@ -65,8 +65,9 @@ run build`) and install the folder.
 Earlier 16.0 service packs and other 15.x releases should work but aren't
 tested yet; a compatibility run over more versions comes before 1.0
 ([#46](https://github.com/rathboma/sybase-ase-node/issues/46)). ASE 15.0.2
-or later is needed for an encrypted password; an older server gets it in
-clear unless you set `passwordEncryption: 'require'`. Microsoft SQL Server
+or later is needed for an encrypted password; for an older server, set
+`passwordEncryption: 'prefer'` to let the login fall back to sending it in
+clear (use TLS then). Microsoft SQL Server
 speaks TDS 7, which this driver doesn't: use
 [tedious](https://www.npmjs.com/package/tedious) for it.
 
@@ -110,7 +111,7 @@ most:
 | `appName` | `sybase-ase-node` | shown in `sysprocesses.program_name` |
 | `clientHostName`, `clientProcessId` | host name, process id | shown in `sysprocesses.hostname` and `hostprocess` |
 | `newPassword` | | changes an expired password while connecting ([Errors](#errors)) |
-| `passwordEncryption` | `'auto'` | `'require'` refuses to send it in clear; `'disable'` never encrypts |
+| `passwordEncryption` | `'require'` | `'prefer'` sends it in clear to a server too old to encrypt it; `'disable'` never encrypts |
 | `charset` | `'utf8'` | the client charset ([Character sets](#character-sets)) |
 | `tls` | off | `true` or `tls.connect` options, for an SSL port ([TLS](#tls)) |
 | `connectTimeoutMs` | `15000` | the whole connect, login included |
@@ -194,10 +195,12 @@ result.messages;    // [{ number: 0, severity: 10, message: 'starting', ... }]
 
 `rowCounts` also has the counts of statements inside procedures and
 triggers, in the order they ran: an `insert` into a table whose trigger
-updates 3 rows gives `[3, 1]`. `statementCounts` has the batch's own
-statements only (`[1]`), as jConnect reports them; for "rows affected",
-use it. A `done` event's `token` tells the two apart (`DONEINPROC` for a
-statement inside a procedure or trigger).
+updates 3 rows gives `[3, 1]`, as jConnect's `getUpdateCount()` does by
+default. `statementCounts` has one count per statement of the request
+(`[1]`), as jConnect with `IGNORE_DONE_IN_PROC=true`; a procedure call or
+a prepared statement counts as one statement, its last count. For "rows
+affected", use it. A `done` event's `token` tells them apart (`DONEINPROC`
+for a statement inside a procedure or trigger).
 
 A batch can hold many statements, separated by whitespace (not `;`, see
 [ASE gotchas](#ase-gotchas)). Each result set's `columns` describe its
@@ -364,9 +367,11 @@ await conn.callProcedure('sp_help', ['users']);
 ```
 
 An output parameter is as long as the server returns unless its type gives
-a length. A `numeric` or `decimal` parameter, input or output, needs the
+a length. A named or output `numeric` or `decimal` parameter needs the
 procedure's precision and scale: ASE 16.0 misreads a named one of another
-size. Leave a named parameter out, or `undefined`, for its default; in an
+size. A positional input may leave them out (`[{ type: sql.Decimal, value:
+'1.5' }]`); the server converts it, and a value with more decimals than the
+procedure declares is error 241, one with too many digits 247. Leave a named parameter out, or `undefined`, for its default; in an
 array, `undefined` is NULL. An error inside the procedure rejects with a
 `ServerError` naming the procedure and line, once the whole response is
 in; its `partial` holds the return status and anything the procedure
@@ -397,11 +402,14 @@ jConnect does; its `ps.precompiled` is `false`. The tables a statement
 names, temp tables too, must exist when it is prepared. `ps.parameters`
 has the type the server inferred for each placeholder and `ps.columns` the
 result set it describes; `ps.execute()` streams as `conn.execute()` does.
-The server won't turn a string into a number (error 257), so an untyped
-string for a numeric placeholder is sent as the placeholder's type,
-rounded to its scale. A typed value goes as typed: a `Decimal(12, 4)` with
-more decimals than a `numeric(10, 2)` placeholder takes is the server's
-error 241. A statement belongs to its connection:
+The server won't turn a string into a number (error 257), so the driver
+does: an untyped string for an int or float placeholder is sent as that
+type, and one for a numeric or money placeholder as a numeric of its own
+scale, never rounded (a value with more decimals than the placeholder
+takes is the server's error 241, in a WHERE clause too, as for a typed
+`Decimal(12, 4)`; `query()` gets 3624 there instead). A fallback statement
+isn't checked by the server until it runs: a missing table is an error of
+the first execution, and it runs in the current database. A statement belongs to its connection:
 it is deallocated by `close()`, when the connection closes, and when a
 pooled connection is released.
 

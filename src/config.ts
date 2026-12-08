@@ -74,12 +74,15 @@ export interface ConnectOptions {
    */
   readonly newPassword?: string | undefined;
   /**
-   * How the password crosses the network. `auto` (the default) encrypts it
-   * (RSA-OAEP with a key and nonce from the server, ENCRYPT3), unless the
-   * server offers only a scheme from before ASE 15.0.2: then the login
-   * starts again with the password in clear. `require` fails with `ELOGIN`
-   * there instead. `disable` sends it in clear, which servers with `net
-   * password encryption reqd` refuse (error 1640).
+   * How the password crosses the network. `require` (the default)
+   * encrypts it (RSA-OAEP with a key and nonce from the server, ENCRYPT3),
+   * and fails with `ELOGIN` when the server offers only a scheme from
+   * before ASE 15.0.2. `prefer` starts the login again with the password in
+   * clear there instead: anything that answers the connection can ask for
+   * that, so opt in only for such a server, and use TLS (SAP's drivers
+   * make the downgrade opt-in too: jConnect's `RETRY_WITH_NO_ENCRYPTION`,
+   * ODBC's `EncryptPassword=2`). `disable` sends it in clear, which servers
+   * with `net password encryption reqd` refuse (error 1640).
    */
   readonly passwordEncryption?: PasswordEncryption | undefined;
   /** The database to `use` after login. Default: the login's default database. */
@@ -265,7 +268,7 @@ export const DEFAULT_KEEP_ALIVE_DELAY_MS = 30_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The largest `set textsize`: 2^31 - 1. */
 export const MAX_TEXT_SIZE = 2_147_483_647;
-const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['auto', 'require', 'disable'];
+const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['require', 'prefer', 'disable'];
 const ROW_MODES: readonly RowMode[] = ['object', 'array'];
 
 /** Every option `connect()` takes. */
@@ -352,7 +355,7 @@ export function resolveConfig(
   checkOptionalString('session.init', session.init);
   const passwordEncryption = checkOneOf(
     'passwordEncryption',
-    options.passwordEncryption ?? 'auto',
+    options.passwordEncryption ?? 'require',
     PASSWORD_ENCRYPTION,
   );
   const rowMode = checkRowMode(options.rowMode ?? 'object');

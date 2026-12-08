@@ -5,7 +5,7 @@
 
 import { AseError } from './errors.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
-import { type SessionAccess, tryOwner } from './session/access.ts';
+import { type SessionAccess, tryLive, tryOwner } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
 import type { Prepared, Session, SqlRequest } from './session/session.ts';
 import { paramInput } from './sql/binding.ts';
@@ -15,8 +15,9 @@ import type { ColumnMetadata } from './types/column-metadata.ts';
 import { type AseTypeName, typeName } from './types/column-metadata.ts';
 
 /**
- * Placeholder types a string value is converted to by the driver, as the
- * server won't (error 257): the numeric ones.
+ * Placeholder types a string value is sent as by the driver, as the
+ * server won't convert a string to a number (error 257): integers and
+ * floats.
  */
 const NUMERIC_TYPES: ReadonlySet<AseTypeName> = new Set<AseTypeName>([
   'tinyint',
@@ -28,6 +29,10 @@ const NUMERIC_TYPES: ReadonlySet<AseTypeName> = new Set<AseTypeName>([
   'unsigned bigint',
   'real',
   'float',
+]);
+
+/** Exact placeholder types: a string for one goes as a numeric of its own scale. */
+const EXACT_TYPES: ReadonlySet<AseTypeName> = new Set<AseTypeName>([
   'numeric',
   'decimal',
   'money',
@@ -155,7 +160,9 @@ export class PreparedStatement implements AsyncDisposable {
    */
   get closed(): boolean {
     if (this.closeRequested) return true;
-    return this.precompiled ? !this.session.hasPrepared(this.id) : this.session.state === 'closed';
+    if (this.precompiled) return !this.session.hasPrepared(this.id);
+    // Gone with its connection: closed, or released to its pool.
+    return tryLive(this.access) !== this.session || this.session.state === 'closed';
   }
 
   /**
@@ -169,9 +176,11 @@ export class PreparedStatement implements AsyncDisposable {
    * `conn.query()` (`{ type: sql.Decimal(10, 2), value }`), and the
    * server converts each to the type it inferred for its placeholder
    * ({@link parameters}). It won't convert a string to a number (error
-   * 257), so the driver does: an untyped string for a numeric placeholder
-   * is sent as that type (`EPARAM` if it isn't a number), rounded to its
-   * scale as `query()` rounds a typed value. A typed value goes as typed.
+   * 257), so the driver does: an untyped string for an integer or float
+   * placeholder is sent as that type, and one for a numeric, decimal or
+   * money placeholder as a numeric of its own scale, which the server
+   * then converts as it does a typed value (241 for too many decimals);
+   * `EPARAM` if it isn't a number. A typed value goes as typed.
    * `options` are as for `conn.query()`.
    *
    * Rejects as `conn.query()` does, with `EPARAM` when the values don't
@@ -217,9 +226,10 @@ export class PreparedStatement implements AsyncDisposable {
     if (session !== this.session) {
       throw new AseError('ECLOSED', 'the prepared statement belongs to another session');
     }
+    // The same checks of the values whichever way it runs.
+    const values = bindPrepared(this.text, params);
     if (this.language !== undefined) return session.execute<R>(this.language(params, options));
     const resultOptions = this.access.resultOptions(options);
-    const values = bindPrepared(this.text, params);
     return session.executePrepared<R>({
       id: this.id,
       params: values.map(({ label, value }, i) =>
@@ -229,19 +239,18 @@ export class PreparedStatement implements AsyncDisposable {
     });
   }
 
-  /** An untyped string for a numeric placeholder, typed as the placeholder (see {@link query}). */
+  /**
+   * An untyped string for a numeric placeholder, typed (see {@link
+   * query}): an integer or float one as the placeholder's type, an exact
+   * one (numeric, decimal, money) as a numeric of the string's own
+   * precision and scale, so the server compares or converts the value as
+   * written, never a rounded one.
+   */
   private asPlaceholder(index: number, value: unknown): unknown {
     const param = this.parameters[index];
-    if (typeof value !== 'string' || param === undefined || !NUMERIC_TYPES.has(param.type)) {
-      return value;
-    }
-    const { type, precision, scale } = param;
-    return {
-      type,
-      value,
-      ...(precision !== undefined && { precision }),
-      ...(scale !== undefined && { scale }),
-    };
+    if (typeof value !== 'string' || param === undefined) return value;
+    if (EXACT_TYPES.has(param.type)) return { type: 'numeric', value };
+    return NUMERIC_TYPES.has(param.type) ? { type: param.type, value } : value;
   }
 
   /**

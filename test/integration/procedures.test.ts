@@ -261,7 +261,13 @@ describeIntegration('callProcedure()', () => {
       rowMode: 'array',
     });
     expect(rows.slice(-3)).toEqual([['1.50'], ['19.99'], ['2.25']]);
-    // A numeric without its size is refused before anything is sent.
+    // A positional one may leave its size out: it goes at the value's own, as jConnect's does.
+    const unsized = await conn.callProcedure('m54_dml', [{ type: sql.Decimal, value: '3.5' }]);
+    expect(unsized).toMatchObject({ rows: [{ t: '3.50' }] });
+    const last = await conn.query('select max(id) id from m54_dml_t');
+    const stored = await conn.query('select total from m54_dml_t where id = ?', [last.rows[0]?.id]);
+    expect(stored.rows).toEqual([{ total: '3.50' }]);
+    // A named numeric without its size is refused before anything is sent.
     const error = await conn
       .callProcedure('m54_dml', { t: { type: sql.Decimal, value: '1.5' } })
       .catch((e: unknown) => e);

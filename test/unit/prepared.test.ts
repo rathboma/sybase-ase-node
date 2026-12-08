@@ -3,7 +3,7 @@
 // jConnect's and jTDS's prepared inserts replayed from the `dml` captures.
 
 import { describe, expect, it } from 'vitest';
-import { AseError, ServerError } from '../../src/errors.ts';
+import { AseError } from '../../src/errors.ts';
 import type { ByteOrder } from '../../src/protocol/bytes/byte-reader.ts';
 import { CANONICAL_CAPABILITIES, RequestCapability } from '../../src/protocol/capabilities.ts';
 import {
@@ -159,6 +159,18 @@ describe('prepare()', () => {
     await ps.query([1, 'a']);
     await ps.close();
     expect(dynamics(server.received).map((d) => d.wide)).toEqual([false, false, false]);
+    await conn.close();
+  });
+
+  it('sends a string for an int placeholder as an int; for a varchar one, as it is', async () => {
+    const server = dynamicServer();
+    const conn = await open(server);
+    const ps = await conn.prepare('insert t (id, v) values (?, ?)');
+    await ps.query(['5', '6']);
+    await expect(ps.query(['five', 'x'])).rejects.toMatchObject({ code: 'EPARAM' });
+    const exec = dynamics(server.received)[1];
+    expect(exec?.formats.map((f) => f.dataType)).toEqual([DataType.INTN, DataType.VARCHAR]);
+    expect(exec?.values).toEqual([5, '6']);
     await conn.close();
   });
 

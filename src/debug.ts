@@ -49,7 +49,7 @@ export interface TrafficCapture {
    * A `debug` hook that records one connection: pass a new one to each
    * `connect()`, so concurrent connections get numbers of their own. Once
    * its connection closes, a hook's next packet starts the next number:
-   * the second login `passwordEncryption: 'auto'` makes to a server too
+   * the second login `passwordEncryption: 'prefer'` makes to a server too
    * old to encrypt the password is a connection of its own.
    */
   hook(): DebugHook;

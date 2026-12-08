@@ -81,7 +81,7 @@ describe('callProcedure()', () => {
       ],
       rows: [{ echo: 5 }],
       rowCounts: [1, 1, 1],
-      statementCounts: [],
+      statementCounts: [1],
       messages: [],
       returnStatus: 7,
       outputParams: { 1: 'out5' },
@@ -297,7 +297,7 @@ describe('callProcedure()', () => {
     expect(unsized).toMatchObject({
       code: 'EPARAM',
       message: expect.stringMatching(
-        /^parameter @t: a decimal parameter of a procedure call needs/,
+        /^parameter @t: a named or output decimal parameter of a procedure call needs/,
       ),
     });
     expect(await rejection(conn.callProcedure('p', [sql.Output(sql.Numeric)]))).toMatchObject({
@@ -305,6 +305,9 @@ describe('callProcedure()', () => {
       message: expect.stringMatching(/^parameter \[0\]: /),
     });
     expect(server.received.length).toBe(before);
+    // A positional input goes at its own size, as jConnect sends it (03 §3.2).
+    await conn.callProcedure('p', [{ type: sql.Decimal, value: '1.5' }, 2n ** 70n]);
+    expect(server.received.length).toBe(before + 1);
     expect(conn.state).toBe('ready');
     await conn.close();
   });
@@ -420,7 +423,7 @@ describe('capture replay', () => {
         resultSets: [{ columns: [expect.objectContaining({ name: 'echo' })], rows: [{ echo: 5 }] }],
         rows: [{ echo: 5 }],
         rowCounts: [1, 1, 1],
-        statementCounts: [],
+        statementCounts: [1],
         messages: [],
         returnStatus: 7,
         outputParams: { 1: 'out5' },

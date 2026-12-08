@@ -82,7 +82,7 @@ function loginMessage(bytes: Buffer): Buffer {
 }
 
 describeIntegration('password encryption, live', () => {
-  it.each(['auto', 'require'] as const)(
+  it.each(['require', 'prefer'] as const)(
     '%s: the password never crosses the network in clear',
     async (passwordEncryption) => {
       const { socket, sent } = tapped();
@@ -104,7 +104,7 @@ describeIntegration('password encryption, live', () => {
     expect(sent().includes(Buffer.from(password))).toBe(true);
   });
 
-  it.each(['auto', 'disable'] as const)(
+  it.each(['require', 'disable'] as const)(
     '%s, a wrong password: ELOGIN with server message 4002',
     async (passwordEncryption) => {
       const error = await rejection(

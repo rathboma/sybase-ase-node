@@ -436,10 +436,16 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   procedure is recompiled; `recompile` on the call doesn't help. **Positional** parameters
   convert right whatever their size, inputs and outputs, and so do named ones at the declared
   size; 15.7 ESD#1 converts right in every case. Simpler procedures (no `@@identity` read)
-  converted right named too. So the driver sends no numeric or decimal at a size the caller
-  didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint past 64
-  bits (NUMN at its own precision), D39. A caller that names a size other than the
-  procedure's is still exposed on 16.0.
+  converted right named too. So the driver sends no *named* numeric or decimal at a size the
+  caller didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint
+  past 64 bits (NUMN at its own precision), D39. A positional input goes at the value's own
+  size, as jConnect's CallableStatement sends it (LIVE 2026-12-08: `[Decimal '1.5']` into a
+  fresh `@t numeric(10,2)` procedure of that shape, as its first call, stored 1.50 on 16.0 and
+  15.7, and `exec p 3.25` afterwards read 3.25); one the procedure's type can't hold is the
+  server's error, not a rounding: `'1.555'` into `numeric(10,2)` is 241, `'123456789012.5'`
+  247 (LIVE, 16.0 and 15.7). An output still needs its size, as its format
+  bounds what comes back. A caller that names a size other than the procedure's is still
+  exposed on 16.0.
 * An output parameter's format bounds what comes back (LIVE, M5.2, M5.4): `varchar(5)` and
   `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5, a
   VARCHAR(255) for a 600-byte `varchar(1000)` as 255 bytes, silently; a `CHAR(255)` for a
@@ -773,6 +779,17 @@ browse`).
 an earlier statement (LIVE L7: `OPTIONCMD` acks with `count=3`; L1: `nocount` DONE with
 `count=1`; L3: final RPC DONE echoing the last statement). Counts appear for DML, for `select`
 (rows returned, including compute rows), and for variable assignment selects.
+
+**Triggers and procedures (LIVE 2026-12-08, 16.0 and 15.7).** A trigger's statements arrive as
+DONEINPROC inside the statement that fired it, before its DONE: `insert` into a table whose
+insert trigger updates 3 rows gives `DONEINPROC(0x55, count 3)` then `DONE(0x10, count 1)`. In
+a procedure or a prepared statement (DYNAMIC EXEC), the trigger's DONEINPROCs come before the
+firing statement's own DONEINPROC, and the procedure ends with `DONEPROC` (an RPC with a final
+`DONE`) without COUNT. Outside a user transaction a trigger's DONEINPROC carries INXACT and
+TranState 1, a procedure's own statements TranState 2; inside `begin tran` they look the same.
+jConnect reports every count by default (`[3, 1]`), only the DONE ones with
+`IGNORE_DONE_IN_PROC=true` (`[1]`), and the last count of a procedure from `executeUpdate()`.
+The driver's `statementCounts` follows the last two (D40).
 
 **TranState.** The spec's table (FS p.198) says 1 = TRAN_SUCCEED, 2 = TRAN_PROGRESS,
 3 = STMT_ABORT, 4 = TRAN_ABORT; AdoNetCore copies it (`adonet/Enum/TranState.cs:14-26`). ASE 16

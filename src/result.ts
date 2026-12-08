@@ -176,12 +176,13 @@ export interface QueryResult<R = Row> {
    */
   readonly rowCounts: number[];
   /**
-   * The counts of the request's own statements only (DONE tokens): those
-   * of statements inside procedures and triggers (DONEINPROC) left out,
-   * as SAP's jConnect reports update counts by default. That `insert`
-   * gives `[1]`. A procedure call's or a prepared statement's statements
-   * all run inside a procedure, so they have none here; the server marks
-   * a trigger's counts there no differently from the procedure's own.
+   * A count for each of the request's own statements (DONE and DONEPROC
+   * tokens), those of statements inside triggers left out, as jConnect
+   * reports with `IGNORE_DONE_IN_PROC=true`: that `insert` gives `[1]`.
+   * A procedure the request runs (`exec p`, a procedure call, a prepared
+   * statement, which runs as one) counts as one statement: the last count
+   * of its own statements, which comes after its triggers' (jConnect's
+   * `executeUpdate()` gives the same). For "rows affected", use this.
    */
   readonly statementCounts: number[];
   /** Every message, in order: `print`, warnings and errors. */
@@ -268,7 +269,8 @@ export interface DoneEvent {
   /**
    * The token that ended it (03 §5.5): `DONE` for a statement of the
    * request itself, `DONEINPROC` for one inside a procedure or a trigger,
-   * `DONEPROC` for a procedure the request ran.
+   * `DONEPROC` for the end of a procedure (one the request ran, or one
+   * that called; the token doesn't say how deep).
    */
   readonly token: 'DONE' | 'DONEPROC' | 'DONEINPROC';
   /** More follows: false only on the last event of the request. */

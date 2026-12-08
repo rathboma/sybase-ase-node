@@ -36,7 +36,7 @@ describeIntegration(`${OPTION} = 1, live`, () => {
       await configure(sa, '1');
       expect(await setting(sa)).toBe('1');
 
-      for (const passwordEncryption of ['auto', 'require'] as const) {
+      for (const passwordEncryption of ['require', 'prefer'] as const) {
         const conn = await connect({ ...AS_TEST_USER, passwordEncryption });
         expect(conn.state).toBe('ready');
         await conn.close();

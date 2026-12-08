@@ -18,7 +18,7 @@ describe('resolveConfig', () => {
       port: 5000,
       user: 'u',
       password: '',
-      passwordEncryption: 'auto',
+      passwordEncryption: 'require',
       database: undefined,
       appName: 'sybase-ase-node',
       hostName: hostname(),
@@ -290,7 +290,7 @@ describe('resolveConfig', () => {
     [
       'an unknown password encryption',
       { passwordEncryption: 'yes' as never },
-      /passwordEncryption must be one of auto, require, disable, not yes/,
+      /passwordEncryption must be one of require, prefer, disable, not yes/,
     ],
     [
       'an unknown row mode',
