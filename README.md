@@ -562,7 +562,7 @@ time in the `Date`'s UTC fields, and `'local'` in its local ones. A
 rows become JSON. A `Date` parameter is sent from its UTC fields, or its
 local ones under `timeZone: 'local'`. It goes as a `bigdatetime`, exact to
 the millisecond; a server without that type (before ASE 15.5) gets a
-`datetime`, rounded to 1/300 second.
+`datetime`, rounded to 1/300 second, from 1753-01-01 on.
 
 ## Errors
 

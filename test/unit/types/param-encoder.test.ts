@@ -1578,7 +1578,7 @@ describe('the capabilities a type needs (02 §6)', () => {
       );
       expect(encode(date, 'le').format.dataType).toBe(DataType.BIGDATETIMEN);
       expect(() => encode(new Date('1700-01-01'), 'le', { granted: ALL_BUT(bit) })).toThrow(
-        /1753-01-01/,
+        /1753-01-01.*didn't grant request capabilities 93 and 94/,
       );
     },
   );

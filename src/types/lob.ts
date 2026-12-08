@@ -1,7 +1,8 @@
 // TDS_BLOB (0x24) values (docs/protocol/02-datatypes.md §3.13-3.14): a
 // serialization byte, a sub-class id, a locator for blob types 6-8, then
 // the data in chunks. The blob type in the format says what the data is:
-// text in the server's charset (3: the server doesn't convert it, LIVE),
+// text (3: sent in the server's charset, which the server doesn't convert,
+// LIVE; received data is decoded in the session's, see readBlob),
 // bytes (4), UTF-16 in the session byte order or UTF-8 (5, by
 // serialization), a serialized Java object (1, 2).
 // ASE sends BLOB columns for Java objects and LOB locators: a selected
