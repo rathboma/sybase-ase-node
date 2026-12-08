@@ -8,10 +8,8 @@
 import { EventEmitter } from 'node:events';
 import {
   checkInteger,
-  checkKnownOptions,
   checkObject,
   checkOneOf,
-  checkOptionsObject,
   checkSignal,
   checkTimeout,
   type OptionNames,
@@ -24,6 +22,7 @@ import {
   BATCH_OPTIONS,
   checkBatchArgs,
   checkFunction,
+  checkOptions,
   checkProcedureArgs,
   checkSql,
   isolationOf,
@@ -320,9 +319,13 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
 
   /** How many connections are open, idle and busy, and how many requests wait. */
   get stats(): PoolStats {
-    const total = this.members.size + this.opening + this.closing.size;
     const idle = this.idle.length;
-    return { total, idle, busy: this.members.size - idle, pending: this.waiters.length };
+    return {
+      total: this.total,
+      idle,
+      busy: this.members.size - idle,
+      pending: this.waiters.length,
+    };
   }
 
   /**
@@ -336,8 +339,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    * longest waiting caller hears of it.
    */
   async acquire(options?: AcquireOptions): Promise<PooledConnection> {
-    checkOptionsObject(options);
-    if (options !== undefined) checkKnownOptions('options', options, ACQUIRE_OPTIONS);
+    checkOptions(options, ACQUIRE_OPTIONS);
     const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
     if (this.ended) throw endedError();
     if (signal?.aborted) throw abortError(signal);
@@ -623,7 +625,12 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
 
   /** Fewer than `max` connections are open, opening or closing: another may be opened. */
   private hasRoom(): boolean {
-    return this.members.size + this.opening + this.closing.size < this.config.max;
+    return this.total < this.config.max;
+  }
+
+  /** Connections open, being opened or being closed: what counts against `max`. */
+  private get total(): number {
+    return this.members.size + this.opening + this.closing.size;
   }
 
   /** Connections open or being opened (not those closing): what `min` counts. */

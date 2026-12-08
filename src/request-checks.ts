@@ -51,7 +51,7 @@ export const BEGIN_OPTIONS: OptionNames<BeginTransactionOptions> = {
   isolationLevel: true,
 };
 export const ROLLBACK_OPTIONS: OptionNames<RollbackOptions> = { ...WAIT_OPTIONS, savepoint: true };
-export const TRANSACTION_OPTIONS: OptionNames<TransactionOptions> = { isolationLevel: true };
+const TRANSACTION_OPTIONS: OptionNames<TransactionOptions> = { isolationLevel: true };
 
 /**
  * What `options` says about a request's results, checked (throws what

@@ -165,7 +165,7 @@ export async function resetSession(session: Session, database: string): Promise<
  */
 export class TransactionScope {
   /** `fn` hasn't settled yet. */
-  active = true;
+  private isActive = true;
   /** Taken while a nested `transaction()` runs in it. */
   readonly nested: TransactionSlot = new TransactionSlot();
   readonly parent: TransactionScope | undefined;
@@ -191,6 +191,11 @@ export class TransactionScope {
     }
   }
 
+  /** `fn` has settled: requests through this scope's connection are refused from now on. */
+  end(): void {
+    this.isActive = false;
+  }
+
   /** Throws `ETRANSACTION` once a request of this transaction may no longer run. */
   checkActive(): void {
     for (
@@ -198,7 +203,7 @@ export class TransactionScope {
       scope !== undefined;
       scope = scope.parent
     ) {
-      if (!scope.active) {
+      if (!scope.isActive) {
         throw new AseError(
           'ETRANSACTION',
           'the transaction this connection was given for is over: use the connection itself',
@@ -398,11 +403,11 @@ async function runIn<C, T>(
   try {
     value = await fn(open(scope));
   } catch (error) {
-    scope.active = false;
+    scope.end();
     await undo(access, savepoint);
     throw error;
   }
-  scope.active = false;
+  scope.end();
   if (scope.nested.busy) {
     await undo(access, savepoint);
     throw new AseError(

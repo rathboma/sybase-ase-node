@@ -428,7 +428,8 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   transaction (the isolation level to put back, the savepoint count) is
   `Session.transactions`, a `TransactionMemory`; the guard that keeps two
   `transaction()` calls on one handle (or one scope) from overlapping is a
-  `TransactionSlot` (both in `src/session/transaction-state.ts`). `transaction(fn)` gives `fn` a `TransactionConnection`
+  `TransactionSlot` (both in `src/session/transaction-state.ts`).
+  `transaction(fn)` gives `fn` a `TransactionConnection`
   (`src/connection.ts`): the same session, reached through `live()`, which
   throws once `fn` has settled or the outer connection can't be used (a
   released pooled one), and with a turn check on every request
