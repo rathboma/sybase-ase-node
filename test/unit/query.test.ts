@@ -91,6 +91,7 @@ describe('query()', () => {
       resultSets: [],
       rows: [],
       rowCounts: [3],
+      statementCounts: [3],
       messages: [],
     });
     await conn.close();
@@ -663,6 +664,7 @@ describe('capture replay', () => {
       resultSets: [],
       rows: [],
       rowCounts: [],
+      statementCounts: [],
       messages: [],
     });
     const update = `update #t set v = 'x' where id > 0${eol(client)}`;

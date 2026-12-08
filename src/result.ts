@@ -166,13 +166,24 @@ export interface QueryResult<R = Row> {
   readonly rows: R[];
   /**
    * A count for each statement the server reported one for, in order,
-   * statements inside procedures included: the rows changed by DML, the
-   * rows a `select` returned (its COMPUTE rows included, in one count) or
-   * assigned (`select @v = ...`), and inside a procedure
+   * statements inside procedures and triggers included: the rows changed
+   * by DML, the rows a `select` returned (its COMPUTE rows included, in
+   * one count) or assigned (`select @v = ...`), and inside a procedure
    * statements such as `return`. Not one per statement: DDL, `set`,
-   * `print` and everything under `set nocount on` give none.
+   * `print` and everything under `set nocount on` give none. An `insert`
+   * into a table whose trigger updates 3 rows gives `[3, 1]`, the
+   * trigger's first: for "rows affected", see {@link statementCounts}.
    */
   readonly rowCounts: number[];
+  /**
+   * The counts of the request's own statements only (DONE tokens): those
+   * of statements inside procedures and triggers (DONEINPROC) left out,
+   * as SAP's jConnect reports update counts by default. That `insert`
+   * gives `[1]`. A procedure call's or a prepared statement's statements
+   * all run inside a procedure, so they have none here; the server marks
+   * a trigger's counts there no differently from the procedure's own.
+   */
+  readonly statementCounts: number[];
   /** Every message, in order: `print`, warnings and errors. */
   readonly messages: ServerMessage[];
   /** The `return` status of the last procedure the batch ran, if any. */
@@ -212,6 +223,8 @@ export interface BatchResult extends QueryResult<never> {
    * stopped the batch part-way (`rowsRun` says where).
    */
   readonly rowCounts: number[];
+  /** The same as {@link rowCounts}: a trigger's counts are never in them. */
+  readonly statementCounts: number[];
   /** How many of the rows the server ran: `rowCounts.length`. */
   readonly rowsRun: number;
   /** The rows that failed, and why, in order: one entry per error message. */
@@ -252,6 +265,12 @@ export interface DoneEvent {
    * them (as in {@link QueryResult.rowCounts}).
    */
   readonly rowCount?: number;
+  /**
+   * The token that ended it (03 §5.5): `DONE` for a statement of the
+   * request itself, `DONEINPROC` for one inside a procedure or a trigger,
+   * `DONEPROC` for a procedure the request ran.
+   */
+  readonly token: 'DONE' | 'DONEPROC' | 'DONEINPROC';
   /** More follows: false only on the last event of the request. */
   readonly more: boolean;
   /** It failed: an error message normally came just before. */
