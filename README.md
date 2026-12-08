@@ -194,10 +194,12 @@ result.messages;    // [{ number: 0, severity: 10, message: 'starting', ... }]
 
 `rowCounts` also has the counts of statements inside procedures and
 triggers, in the order they ran: an `insert` into a table whose trigger
-updates 3 rows gives `[3, 1]`. `statementCounts` has the batch's own
-statements only (`[1]`), as jConnect reports them; for "rows affected",
-use it. A `done` event's `token` tells the two apart (`DONEINPROC` for a
-statement inside a procedure or trigger).
+updates 3 rows gives `[3, 1]`, as jConnect's `getUpdateCount()` does by
+default. `statementCounts` has one count per statement of the request
+(`[1]`), as jConnect with `IGNORE_DONE_IN_PROC=true`; a procedure call or
+a prepared statement counts as one statement, its last count. For "rows
+affected", use it. A `done` event's `token` tells them apart (`DONEINPROC`
+for a statement inside a procedure or trigger).
 
 A batch can hold many statements, separated by whitespace (not `;`, see
 [ASE gotchas](#ase-gotchas)). Each result set's `columns` describe its

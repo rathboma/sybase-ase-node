@@ -782,7 +782,7 @@ export class Session {
     const resultOf = (collected: QueryResult<never>): BatchResult => ({
       ...collected,
       rowCounts: tracker.rowCounts,
-      statementCounts: tracker.rowCounts,
+      statementCounts: [...tracker.rowCounts],
       rowsRun: tracker.rowCounts.length,
       rowErrors: tracker.rowErrors,
     });

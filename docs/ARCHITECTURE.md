@@ -565,7 +565,7 @@ const opts = parseConnectionUrl(url);   // ConnectOptions, to spread with tls, h
 
 // Buffered: all result sets, row counts, messages
 const r = await conn.query('select id, name from t where id > ?', [10]);
-r.rows; r.resultSets; r.rowCounts; r.messages;
+r.rows; r.resultSets; r.rowCounts; r.statementCounts; r.messages;
 
 // Streaming with backpressure: an async iterable of events; break = cancel
 for await (const ev of conn.execute('select * from big', [], { highWaterMark: 500 })) {

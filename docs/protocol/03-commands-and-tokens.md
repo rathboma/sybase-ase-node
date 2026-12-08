@@ -774,6 +774,17 @@ an earlier statement (LIVE L7: `OPTIONCMD` acks with `count=3`; L1: `nocount` DO
 `count=1`; L3: final RPC DONE echoing the last statement). Counts appear for DML, for `select`
 (rows returned, including compute rows), and for variable assignment selects.
 
+**Triggers and procedures (LIVE 2026-12-08, 16.0 and 15.7).** A trigger's statements arrive as
+DONEINPROC inside the statement that fired it, before its DONE: `insert` into a table whose
+insert trigger updates 3 rows gives `DONEINPROC(0x55, count 3)` then `DONE(0x10, count 1)`. In
+a procedure or a prepared statement (DYNAMIC EXEC), the trigger's DONEINPROCs come before the
+firing statement's own DONEINPROC, and the procedure ends with `DONEPROC` (an RPC with a final
+`DONE`) without COUNT. Outside a user transaction a trigger's DONEINPROC carries INXACT and
+TranState 1, a procedure's own statements TranState 2; inside `begin tran` they look the same.
+jConnect reports every count by default (`[3, 1]`), only the DONE ones with
+`IGNORE_DONE_IN_PROC=true` (`[1]`), and the last count of a procedure from `executeUpdate()`.
+The driver's `statementCounts` follows the last two (D40).
+
 **TranState.** The spec's table (FS p.198) says 1 = TRAN_SUCCEED, 2 = TRAN_PROGRESS,
 3 = STMT_ABORT, 4 = TRAN_ABORT; AdoNetCore copies it (`adonet/Enum/TranState.cs:14-26`). ASE 16
 actually sends (LIVE L2, verified against `@@transtate`):
