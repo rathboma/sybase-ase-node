@@ -157,7 +157,7 @@ const bigtime: TypeEncoder = (value, type, ctx) => {
  * ASE rounds a bigdatetime into a datetime column the same way (LIVE).
  */
 export function encodeDate(value: Date, ctx: ParamContext): Encoded {
-  const { granted } = ctx;
+  const granted = ctx.capabilities?.granted;
   if (
     granted === undefined ||
     (granted.has(RequestCapability.DATA_BIGDATETIME) && granted.has(RequestCapability.DATA_USECS))

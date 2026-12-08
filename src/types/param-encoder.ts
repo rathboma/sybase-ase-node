@@ -20,7 +20,7 @@
 //
 // The type encoders are in ./param-encode/: numbers, dates and times,
 // strings and bytes. Whether the server can read a format is the
-// session's to check (`ParamContext.checkFormat`, src/session/encode.ts).
+// session's to check (`ParamContext.capabilities`, src/session/encode.ts).
 
 import { AseError } from '../errors.ts';
 import { ByteWriter } from '../protocol/bytes/byte-writer.ts';
@@ -47,7 +47,7 @@ import {
 } from './param-types.ts';
 import { writeValue } from './values.ts';
 
-export type { Encoded, ParamContext } from './param-encode/common.ts';
+export type { Encoded, ParamContext, ServerCapabilities } from './param-encode/common.ts';
 export { LONG_PARAM_MAX } from './param-encode/text.ts';
 
 export interface EncodedParam {
@@ -168,7 +168,7 @@ export function encodeValue(
 
 /**
  * The PARAMFMT entry and PARAMS bytes of an encoded value: its usertype
- * fixed for a procedure call's BLOB, and vetted by `ctx.checkFormat`.
+ * fixed for a procedure call's BLOB, and vetted by `ctx.capabilities`.
  */
 export function frameParam(
   name: string,
@@ -181,7 +181,7 @@ export function frameParam(
   if ((ctx.lobUserTypes ?? ctx.rpc) && info.dataType === DataType.BLOB) {
     userType = RPC_BLOB_USERTYPES.get(info.blobType ?? 0) ?? userType;
   }
-  ctx.checkFormat?.(info, userType);
+  ctx.capabilities?.checkFormat(info, userType);
   const status = (data === null ? ParamStatus.NULL_ALLOWED : 0) | (output ? ParamStatus.RETURN : 0);
   const writer = new ByteWriter(ctx.byteOrder, (data?.length ?? 0) + 8);
   writeValue(writer, info, data);

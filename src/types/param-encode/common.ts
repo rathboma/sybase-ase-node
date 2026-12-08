@@ -32,17 +32,11 @@ export interface ParamContext {
   /** Which fields of a Date are its wall-clock time (D33): the same reading the decoders give. */
   readonly timeZone: TimeZoneMode;
   /**
-   * The request capabilities the server granted (01 §5), or `undefined`
-   * to assume it has every one. It decides how a Date goes: BIGDATETIMEN,
-   * or DATETIMN(8) where the server didn't grant BIGDATETIME (02 §6).
+   * What the server can read (01 §5, 02 §6), or `undefined` to assume it
+   * reads everything. One field, so a context that knows what was granted
+   * also checks it.
    */
-  readonly granted?: ReadonlySet<number> | undefined;
-  /**
-   * Vets each parameter's format before it's framed, throwing an
-   * `AseError` for one the server can't take: the session checks it
-   * granted the request capabilities the type needs (src/session/encode.ts).
-   */
-  readonly checkFormat?: ((info: TypeInfo, userType: number) => void) | undefined;
+  readonly capabilities?: ServerCapabilities | undefined;
   /**
    * The parameters are a procedure call's (DBRPC), not a language
    * command's: a BLOB then takes the usertype of the LOB type it stands
@@ -61,6 +55,22 @@ export interface ParamContext {
    * a call's do (LIVE, 03 §4.3). Default: `rpc`.
    */
   readonly lobUserTypes?: boolean | undefined;
+}
+
+/** What the server can read, as the session knows it (src/session/encode.ts). */
+export interface ServerCapabilities {
+  /**
+   * The request capabilities the server granted. They decide how a Date
+   * goes: BIGDATETIMEN, or DATETIMN(8) where the server didn't grant
+   * BIGDATETIME (02 §6).
+   */
+  readonly granted: ReadonlySet<number>;
+  /**
+   * Vets each parameter's format before it's framed, throwing an
+   * `AseError` (`EPARAM`) for one the server can't read: one whose type
+   * needs a request capability it didn't grant.
+   */
+  checkFormat(info: TypeInfo, userType: number): void;
 }
 
 /** A type and data to send: the encoder's result before it's framed. */

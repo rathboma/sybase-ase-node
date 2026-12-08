@@ -1543,8 +1543,10 @@ describe('the capabilities a type needs (02 §6)', () => {
   };
   /** A context that knows what was granted, checked as the session checks it (src/session/encode.ts). */
   const withGranted = (granted: ReadonlySet<number>): Partial<ParamContext> => ({
-    granted,
-    checkFormat: (info, userType) => checkGranted(info, userType, granted),
+    capabilities: {
+      granted,
+      checkFormat: (info, userType) => checkGranted(info, userType, granted),
+    },
   });
 
   it.each([

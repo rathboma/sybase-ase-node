@@ -124,8 +124,10 @@ export class RequestEncoder {
       charset: this.charsets.current,
       serverCharset: this.charsets.serverCodecOrUndefined(),
       timeZone: types.timeZone,
-      granted,
-      checkFormat: (info, userType) => checkGranted(info, userType, granted),
+      capabilities: {
+        granted,
+        checkFormat: (info, userType) => checkGranted(info, userType, granted),
+      },
       rpc: kind === 'rpc',
       lobUserTypes: kind !== 'language',
     };

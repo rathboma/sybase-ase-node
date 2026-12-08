@@ -236,11 +236,6 @@ function familyOf({ info, userType = 0 }: Encoded): Family {
   }
 }
 
-/** How a value is sent, for messages: `INTN(4)`, `VARCHAR`, `BLOB 3`. */
-function describeEncoded({ info, userType }: Encoded): string {
-  return describeFormat(info, userType);
-}
-
 /**
  * One format for values whose own formats differ, every value encoded to
  * it, or `EPARAM` when there's none that keeps them all:
@@ -314,7 +309,7 @@ function widen(
   const param = params[other?.r ?? 0] as ParamInput;
   throw new AseError(
     'EPARAM',
-    `parameter ${labelOf(param)}: row ${firstRow + (head?.r ?? 0)} sends it as ${describeEncoded(head?.encoded as Encoded)} and row ${firstRow + (other?.r ?? 0)} as ${describeEncoded(other?.encoded as Encoded)}, and one format describes every row: give the parameter a type ({ type: sql.VarChar, value }, say), the same in every row`,
+    `parameter ${labelOf(param)}: row ${firstRow + (head?.r ?? 0)} sends it as ${describeFormat(head?.encoded.info as TypeInfo, head?.encoded.userType)} and row ${firstRow + (other?.r ?? 0)} as ${describeFormat(other?.encoded.info as TypeInfo, other?.encoded.userType)}, and one format describes every row: give the parameter a type ({ type: sql.VarChar, value }, say), the same in every row`,
   );
 }
 

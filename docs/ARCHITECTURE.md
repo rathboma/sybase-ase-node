@@ -227,7 +227,9 @@ encoder of each type under `param-encode/` (`numeric.ts`, `temporal.ts`,
 `text.ts`), which use the families' low-level writers (`writeNumeric`,
 `writeMoney`, `writeBlob`...). Whether the server granted the request
 capability a parameter's format needs is the session's check
-(`src/session/encode.ts`, through `ParamContext.checkFormat`).
+(`src/session/encode.ts`, through `ParamContext.capabilities`); the
+encoder only reads what was granted to send a Date as BIGDATETIMEN or,
+without it, DATETIMN(8).
 
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
 (`src/types/type-options.ts`) changes it on the connection and per request,

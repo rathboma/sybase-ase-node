@@ -187,6 +187,7 @@ function exact(dataType: number): TypeEncoder {
   };
 }
 
+/** money is an int64 of 1/10 000 units, smallmoney an int32 (02 §3.5). */
 const MONEY_RANGE = INTEGER_FORMATS.bigint;
 const SMALLMONEY_RANGE = INTEGER_FORMATS.int;
 
