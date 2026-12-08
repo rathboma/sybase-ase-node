@@ -11,9 +11,17 @@
 
 import { AseError } from '../errors.ts';
 import { type ParamFormat, ParamStatus } from '../protocol/tokens/paramfmt.ts';
-import { DataType, type TypeInfo, UserType } from './datatypes.ts';
+import {
+  DataType,
+  describeFormat,
+  isUnicodeLongBinary,
+  type TypeInfo,
+  UserType,
+} from './datatypes.ts';
 import { BlobType } from './lob.ts';
 import { MAX_PRECISION } from './numeric.ts';
+import { withPrefix } from './param-encode/common.ts';
+import { INTEGER_FORMATS, type IntegerTypeName, integerTypeOf } from './param-encode/numeric.ts';
 import {
   type Encoded,
   encodeTyped,
@@ -124,14 +132,7 @@ function refuseBlob(
 
 /** Runs `encode`, an `AseError` from it naming the row and the parameter. */
 function labelled<T>(row: number, param: ParamInput, encode: () => T): T {
-  try {
-    return encode();
-  } catch (error) {
-    if (!(error instanceof AseError)) throw error;
-    throw new AseError(error.code, `row ${row}, parameter ${labelOf(param)}: ${error.message}`, {
-      cause: error,
-    });
-  }
+  return withPrefix(`row ${row}, parameter ${labelOf(param)}`, encode);
 }
 
 function labelOf(param: ParamInput): string {
@@ -224,9 +225,7 @@ function familyOf({ info, userType = 0 }: Encoded): Family {
     case DataType.VARBINARY:
       return 'binary';
     case DataType.LONGBINARY:
-      return userType === UserType.UNICHAR || userType === UserType.UNIVARCHAR
-        ? 'unichar'
-        : 'binary';
+      return isUnicodeLongBinary(info, userType) ? 'unichar' : 'binary';
     case DataType.BLOB:
       if (info.blobType === BlobType.LONG_CHAR) return 'char';
       if (info.blobType === BlobType.UNICHAR) return 'unichar';
@@ -238,27 +237,8 @@ function familyOf({ info, userType = 0 }: Encoded): Family {
 }
 
 /** How a value is sent, for messages: `INTN(4)`, `VARCHAR`, `BLOB 3`. */
-function describeFormat({ info, userType = 0 }: Encoded): string {
-  const name =
-    Object.entries(DataType).find(([, code]) => code === info.dataType)?.[0] ??
-    `datatype 0x${info.dataType.toString(16)}`;
-  switch (info.dataType) {
-    case DataType.INTN:
-    case DataType.UINTN:
-    case DataType.FLTN:
-    case DataType.MONEYN:
-    case DataType.DATETIMN:
-      return `${name}(${info.length})`;
-    case DataType.NUMN:
-    case DataType.DECN:
-      return `${name}(${info.precision}, ${info.scale})`;
-    case DataType.BLOB:
-      return `BLOB ${info.blobType}`;
-    case DataType.LONGBINARY:
-      return userType === 0 ? name : `${name} usertype ${userType}`;
-    default:
-      return name;
-  }
+function describeEncoded({ info, userType }: Encoded): string {
+  return describeFormat(info, userType);
 }
 
 /**
@@ -334,7 +314,7 @@ function widen(
   const param = params[other?.r ?? 0] as ParamInput;
   throw new AseError(
     'EPARAM',
-    `parameter ${labelOf(param)}: row ${firstRow + (head?.r ?? 0)} sends it as ${describeFormat(head?.encoded as Encoded)} and row ${firstRow + (other?.r ?? 0)} as ${describeFormat(other?.encoded as Encoded)}, and one format describes every row: give the parameter a type ({ type: sql.VarChar, value }, say), the same in every row`,
+    `parameter ${labelOf(param)}: row ${firstRow + (head?.r ?? 0)} sends it as ${describeEncoded(head?.encoded as Encoded)} and row ${firstRow + (other?.r ?? 0)} as ${describeEncoded(other?.encoded as Encoded)}, and one format describes every row: give the parameter a type ({ type: sql.VarChar, value }, say), the same in every row`,
   );
 }
 
@@ -378,21 +358,22 @@ function exactAsDouble(value: unknown): void {
   }
 }
 
-/** The range each integer format holds, as [min, max]. */
+/** The range each integer format holds, as [min, max]: BIT's, INTN's and UINTN's. */
 function integerRange({ info }: Encoded): readonly [bigint, bigint] {
-  const bits = BigInt((info.length ?? 1) * 8);
   if (info.dataType === DataType.BIT) return [0n, 1n];
-  // INTN(1) is unsigned (02 §3.2), as UINTN is.
-  if (info.dataType === DataType.UINTN || info.length === 1) return [0n, 2n ** bits - 1n];
-  return [-(2n ** (bits - 1n)), 2n ** (bits - 1n) - 1n];
+  const name = integerTypeOf(info);
+  if (name === undefined) throw new Error(`not an integer format: ${describeFormat(info)}`);
+  const { min, max } = INTEGER_FORMATS[name];
+  return [min, max];
 }
 
-const INTEGER_TYPES: readonly [ResolvedType['type'], bigint, bigint][] = [
-  ['tinyint', 0n, 255n],
-  ['smallint', -(2n ** 15n), 2n ** 15n - 1n],
-  ['int', -(2n ** 31n), 2n ** 31n - 1n],
-  ['bigint', -(2n ** 63n), 2n ** 63n - 1n],
-  ['unsigned bigint', 0n, 2n ** 64n - 1n],
+/** The integer types a batch widens to, smallest first. */
+const WIDENING: readonly IntegerTypeName[] = [
+  'tinyint',
+  'smallint',
+  'int',
+  'bigint',
+  'unsigned bigint',
 ];
 
 /** The smallest integer type that holds every format's range: NUMN(20, 0) past them all. */
@@ -404,8 +385,11 @@ function integerType(formats: readonly Encoded[]): ResolvedType {
     if (lo < min) min = lo;
     if (hi > max) max = hi;
   }
-  const fits = INTEGER_TYPES.find(([, lo, hi]) => lo <= min && max <= hi);
-  return fits === undefined ? { type: 'numeric', precision: 20, scale: 0 } : { type: fits[0] };
+  const fits = WIDENING.find((name) => {
+    const range = INTEGER_FORMATS[name];
+    return range.min <= min && max <= range.max;
+  });
+  return fits === undefined ? { type: 'numeric', precision: 20, scale: 0 } : { type: fits };
 }
 
 /** Digits enough for every format (all of scale 0), integers counting their range's digits. */

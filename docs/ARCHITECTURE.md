@@ -221,10 +221,13 @@ to JS. `readTypeInfo()`/`writeTypeInfo()` (`datatypes.ts`) read and write
 the per-column format info in ROWFMT/PARAMFMT (length, precision/scale,
 locale...), and `readValue()`/`writeValue()` (`values.ts`) decode a value
 for ROW/PARAMS and frame encoded bytes by the type's layout. The JS side
-of parameters (type inference, checks, conversion) is all in
-`param-encoder.ts` (and `param-batch.ts` for `executeMany`), which uses
-the families' low-level writers (`writeNumeric`, `writeMoney`,
-`writeBlob`...).
+of parameters (type inference, checks, conversion) is in
+`param-encoder.ts` (and `param-batch.ts` for `executeMany`), with the
+encoder of each type under `param-encode/` (`numeric.ts`, `temporal.ts`,
+`text.ts`), which use the families' low-level writers (`writeNumeric`,
+`writeMoney`, `writeBlob`...). Whether the server granted the request
+capability a parameter's format needs is the session's check
+(`src/session/encode.ts`, through `ParamContext.checkFormat`).
 
 Default JS mapping (`docs/protocol/02-datatypes.md` §4). The `types` option
 (`src/types/type-options.ts`) changes it on the connection and per request,

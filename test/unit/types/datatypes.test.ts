@@ -7,8 +7,11 @@ import {
   DataType,
   type DataTypeName,
   dataTypeName,
+  describeFormat,
+  isUnicodeLongBinary,
   readTypeInfo,
   type TypeInfo,
+  UserType,
 } from '../../../src/types/datatypes.ts';
 import { parseAllSplits } from '../../helpers/chunked.ts';
 
@@ -176,5 +179,34 @@ describe('dataTypeName', () => {
   it('gives every datatype its own code', () => {
     const codes = Object.values(DataType);
     expect(new Set(codes).size).toBe(codes.length);
+  });
+});
+
+describe('describeFormat', () => {
+  it.each([
+    [{ dataType: DataType.INTN, length: 8 }, 0, 'INTN(8)'],
+    [{ dataType: DataType.UINTN, length: 4 }, 0, 'UINTN(4)'],
+    [{ dataType: DataType.FLTN, length: 8 }, 0, 'FLTN(8)'],
+    [{ dataType: DataType.NUMN, length: 6, precision: 10, scale: 2 }, 0, 'NUMN(10, 2)'],
+    [{ dataType: DataType.VARCHAR, length: 255 }, 0, 'VARCHAR'],
+    [{ dataType: DataType.DATEN, length: 4 }, 0, 'DATEN'],
+    [{ dataType: DataType.BLOB, blobType: 3, classId: '' }, 0, 'BLOB 3'],
+    [{ dataType: DataType.LONGBINARY, length: 10 }, 0, 'LONGBINARY'],
+    [{ dataType: DataType.LONGBINARY, length: 10 }, UserType.UNIVARCHAR, 'LONGBINARY usertype 35'],
+  ])('%o, usertype %i: %s', (info, userType, text) => {
+    expect(describeFormat(info, userType)).toBe(text);
+  });
+});
+
+describe('isUnicodeLongBinary', () => {
+  it('is LONGBINARY with usertype 34 or 35', () => {
+    const info = { dataType: DataType.LONGBINARY, length: 10 };
+    expect(isUnicodeLongBinary(info, UserType.UNICHAR)).toBe(true);
+    expect(isUnicodeLongBinary(info, UserType.UNIVARCHAR)).toBe(true);
+    expect(isUnicodeLongBinary(info, 0)).toBe(false);
+    expect(isUnicodeLongBinary(info, UserType.BINARY)).toBe(false);
+    expect(
+      isUnicodeLongBinary({ dataType: DataType.VARBINARY, length: 10 }, UserType.UNICHAR),
+    ).toBe(false);
   });
 });

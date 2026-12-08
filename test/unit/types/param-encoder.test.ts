@@ -17,6 +17,7 @@ import { ByteWriter } from '../../../src/protocol/bytes/byte-writer.ts';
 import { type ParamFormat, ParamStatus } from '../../../src/protocol/tokens/paramfmt.ts';
 import type { ColumnFormat } from '../../../src/protocol/tokens/rowfmt.ts';
 import { createParseContext } from '../../../src/protocol/tokens/token-stream-parser.ts';
+import { checkGranted } from '../../../src/session/encode.ts';
 import { type ColumnMetadata, columnMetadata } from '../../../src/types/column-metadata.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import { BLOB_CHUNK } from '../../../src/types/lob.ts';
@@ -1540,6 +1541,11 @@ describe('the capabilities a type needs (02 §6)', () => {
     for (const bit of missing) granted.delete(bit);
     return granted;
   };
+  /** A context that knows what was granted, checked as the session checks it (src/session/encode.ts). */
+  const withGranted = (granted: ReadonlySet<number>): Partial<ParamContext> => ({
+    granted,
+    checkFormat: (info, userType) => checkGranted(info, userType, granted),
+  });
 
   it.each([
     [2 ** 40, 51, 'DATA_INT8'],
@@ -1555,13 +1561,13 @@ describe('the capabilities a type needs (02 §6)', () => {
     [{ type: sql.Image, value: Buffer.of(1) }, 57, 'OBJECT_BINARY'],
     [{ type: sql.UniText, value: 'x' }, 84, 'REQ_BLOB_NCHAR_16'],
   ])('%o needs request bit %i (%s)', (value, bit, name) => {
-    expect(() => encode(value, 'le', { granted: ALL_BUT(bit) })).toThrow(
+    expect(() => encode(value, 'le', withGranted(ALL_BUT(bit)))).toThrow(
       expect.objectContaining({
         code: 'EPARAM',
         message: expect.stringContaining(`didn't grant request capability ${bit} (${name})`),
       }),
     );
-    expect(() => encode(value, 'le', { granted: ALL_BUT() })).not.toThrow();
+    expect(() => encode(value, 'le', withGranted(ALL_BUT()))).not.toThrow();
     // Unknown, every capability is assumed.
     expect(() => encode(value, 'le')).not.toThrow();
   });
@@ -1570,28 +1576,28 @@ describe('the capabilities a type needs (02 §6)', () => {
     'an untyped Date goes as DATETIMN(8), rounded to 1/300 s, without request bit %i',
     (bit) => {
       const date = new Date(Date.UTC(2026, 9, 12, 13, 14, 15, 123));
-      const encoded = encode(date, 'le', { granted: ALL_BUT(bit) });
+      const encoded = encode(date, 'le', withGranted(ALL_BUT(bit)));
       expect(encoded.format).toMatchObject({ dataType: DataType.DATETIMN, length: 8 });
       expect(decodeBack(encoded, 'le')).toBe('2026-10-12 13:14:15.123');
-      expect(encode(date, 'le', { granted: ALL_BUT() }).format.dataType).toBe(
+      expect(encode(date, 'le', withGranted(ALL_BUT())).format.dataType).toBe(
         DataType.BIGDATETIMEN,
       );
       expect(encode(date, 'le').format.dataType).toBe(DataType.BIGDATETIMEN);
-      expect(() => encode(new Date('1700-01-01'), 'le', { granted: ALL_BUT(bit) })).toThrow(
+      expect(() => encode(new Date('1700-01-01'), 'le', withGranted(ALL_BUT(bit)))).toThrow(
         /1753-01-01.*didn't grant request capabilities 93 and 94/,
       );
     },
   );
 
   it('a NULL of the type needs it too; the base types and LONGCHAR/LONGBINARY need nothing', () => {
-    expect(() => encode({ type: sql.BigInt, value: null }, 'le', { granted: new Set() })).toThrow(
+    expect(() => encode({ type: sql.BigInt, value: null }, 'le', withGranted(new Set()))).toThrow(
       /capability 51/,
     );
     for (const value of [1, 1.5, 'x', 'x'.repeat(1000), Buffer.alloc(1000), true, null]) {
-      expect(() => encode(value, 'le', { granted: new Set() })).not.toThrow();
+      expect(() => encode(value, 'le', withGranted(new Set()))).not.toThrow();
     }
     expect(() =>
-      encode({ type: sql.Decimal(10, 2), value: '1.5' }, 'le', { granted: new Set() }),
+      encode({ type: sql.Decimal(10, 2), value: '1.5' }, 'le', withGranted(new Set())),
     ).not.toThrow();
   });
 });
