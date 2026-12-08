@@ -139,7 +139,7 @@ const LOGOUT_GRACE_MS = 1000;
 /**
  * How a login went, when it didn't throw: `done`, or `retryInClear` when
  * the server offers only an old encryption scheme and `passwordEncryption`
- * is `auto`, so a new connection should send the password in clear.
+ * is `prefer`, so a new connection should send the password in clear.
  */
 export type LoginResult = 'done' | 'retryInClear';
 
@@ -379,7 +379,7 @@ export class Session {
         );
       }
       const old = msgId === MsgId.SEC_ENCRYPT || msgId === MsgId.SEC_ENCRYPT2;
-      if (old && this.config.passwordEncryption === 'auto') return 'retryInClear';
+      if (old && this.config.passwordEncryption === 'prefer') return 'retryInClear';
       const reply = passwordReply(
         outcome,
         passwordBytes(this.config.password, this.charsets.client),

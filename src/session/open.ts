@@ -1,5 +1,5 @@
 // Opening a session (01 §6-§7): the stream, the login (and again, the
-// password in clear, for a server too old to encrypt it under `auto`), an
+// password in clear, for a server too old to encrypt it under `prefer`), an
 // expired password's change, then the setup. Bounded by the connect
 // timeout and the caller's signal.
 
@@ -12,7 +12,7 @@ import { type LoginResult, Session, type SessionConfig } from './session.ts';
 /**
  * Opens a session: the stream, the login with the password encrypted
  * unless `passwordEncryption` is `disable` (and a second stream and login,
- * the password in clear, for a server too old to encrypt it under `auto`),
+ * the password in clear, for a server too old to encrypt it under `prefer`),
  * then the setup batch (`set textsize` and the session options, `use` for
  * `config.database`) and `config.init`. The connect timeout and `config.signal` cover all of it;
  * they reject with `ETIMEOUT` and `ECANCEL`. A refused login rejects with
@@ -80,7 +80,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
   try {
     let [opened, result] = await start(login, encrypt);
     if (result === 'retryInClear') {
-      // An old server: start again, the password in clear (`auto` only).
+      // An old server: start again, the password in clear (`prefer` only).
       opened.destroy();
       [opened] = await start(loginMessage(false), false);
     }

@@ -61,11 +61,11 @@ export interface SessionConfig {
 }
 
 /**
- * `auto`: encrypt the password, or send it in clear on a second connection
- * when the server offers only a scheme older than ENCRYPT3; `require`:
- * encrypt or fail; `disable`: send it in clear (01 §7, D15).
+ * `require`: encrypt the password or fail; `prefer`: encrypt it, or send
+ * it in clear on a second connection when the server offers only a scheme
+ * older than ENCRYPT3; `disable`: send it in clear (01 §7, D15).
  */
-export type PasswordEncryption = 'auto' | 'require' | 'disable';
+export type PasswordEncryption = 'require' | 'prefer' | 'disable';
 
 export interface ServerInfo {
   /** The server program, from LOGINACK: `ASE`. */

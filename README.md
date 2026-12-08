@@ -65,8 +65,9 @@ run build`) and install the folder.
 Earlier 16.0 service packs and other 15.x releases should work but aren't
 tested yet; a compatibility run over more versions comes before 1.0
 ([#46](https://github.com/rathboma/sybase-ase-node/issues/46)). ASE 15.0.2
-or later is needed for an encrypted password; an older server gets it in
-clear unless you set `passwordEncryption: 'require'`. Microsoft SQL Server
+or later is needed for an encrypted password; for an older server, set
+`passwordEncryption: 'prefer'` to let the login fall back to sending it in
+clear (use TLS then). Microsoft SQL Server
 speaks TDS 7, which this driver doesn't: use
 [tedious](https://www.npmjs.com/package/tedious) for it.
 
@@ -110,7 +111,7 @@ most:
 | `appName` | `sybase-ase-node` | shown in `sysprocesses.program_name` |
 | `clientHostName`, `clientProcessId` | host name, process id | shown in `sysprocesses.hostname` and `hostprocess` |
 | `newPassword` | | changes an expired password while connecting ([Errors](#errors)) |
-| `passwordEncryption` | `'auto'` | `'require'` refuses to send it in clear; `'disable'` never encrypts |
+| `passwordEncryption` | `'require'` | `'prefer'` sends it in clear to a server too old to encrypt it; `'disable'` never encrypts |
 | `charset` | `'utf8'` | the client charset ([Character sets](#character-sets)) |
 | `tls` | off | `true` or `tls.connect` options, for an SSL port ([TLS](#tls)) |
 | `connectTimeoutMs` | `15000` | the whole connect, login included |

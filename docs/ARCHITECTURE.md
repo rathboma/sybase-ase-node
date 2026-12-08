@@ -557,7 +557,7 @@ const conn = await connect({
   host: 'localhost', port: 5000, user: 'sa', password: 'sybase',
   database: 'ase_node_test', appName: 'my-app',
   tls: false,                    // true | tls.connect options, for an SSL port
-  passwordEncryption: 'auto',    // 'auto' | 'require' | 'disable'
+  passwordEncryption: 'require', // 'require' | 'prefer' | 'disable'
 });
 // or a URL: plain options in the query, unknown names refused (#95)
 const c2 = await connect('sybase://sa:sybase@localhost:5000/ase_node_test?charset=utf8');

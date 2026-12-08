@@ -382,7 +382,7 @@ describe('password encryption (01 §7.2)', () => {
   it.each([
     [MsgId.SEC_ENCRYPT, 'require'],
     [MsgId.SEC_ENCRYPT2, 'require'],
-    [99, 'auto'],
+    [99, 'prefer'],
   ] as const)('MSG %i with passwordEncryption %s: ELOGIN', async (msgId, passwordEncryption) => {
     const server = new FakeServer(script('le', offer('le', msgId)));
     const error = await rejection(openSession(config(server, { passwordEncryption })));
@@ -393,7 +393,7 @@ describe('password encryption (01 §7.2)', () => {
   });
 
   it.each([MsgId.SEC_ENCRYPT, MsgId.SEC_ENCRYPT2])(
-    'MSG %i with passwordEncryption auto: a second connection, the password in clear',
+    'MSG %i with passwordEncryption prefer: a second connection, the password in clear',
     async (msgId) => {
       const servers = [
         new FakeServer(script('le', offer('le', msgId))),
@@ -406,7 +406,9 @@ describe('password encryption (01 §7.2)', () => {
           ? Promise.reject(new Error('a third connection'))
           : server.socket();
       };
-      const session = await openSession(config(servers[0] as FakeServer, { socket }));
+      const session = await openSession(
+        config(servers[0] as FakeServer, { socket, passwordEncryption: 'prefer' }),
+      );
       expect(session.state).toBe('ready');
       expect(opened).toBe(2);
       expect(servers[0]?.stream.destroyed).toBe(true);
@@ -611,7 +613,7 @@ describe('login', () => {
       opened = true;
       return server.socket();
     };
-    for (const passwordEncryption of ['auto', 'require', 'disable'] as const) {
+    for (const passwordEncryption of ['require', 'prefer', 'disable'] as const) {
       const options = { charset: 'iso_1', password: 'pass€word', passwordEncryption, socket };
       const error = await openSession(config(server, options)).then(
         () => undefined,
