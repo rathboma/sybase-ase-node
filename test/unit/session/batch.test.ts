@@ -11,7 +11,9 @@ import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
+import { type ParamFormat, ParamStatus } from '../../../src/protocol/tokens/paramfmt.ts';
 import { BatchTracker, packBatch } from '../../../src/session/batch.ts';
+import { DataType } from '../../../src/types/datatypes.ts';
 import type { EncodedRows } from '../../../src/types/param-batch.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import { splitBatchRequest } from '../../helpers/params.ts';
@@ -289,6 +291,7 @@ describe('packBatch (D47, 03 §2.4)', () => {
   const encoded = (sizes: number[]): EncodedRows => ({
     formats: [],
     rows: sizes.map((n) => Buffer.alloc(n)),
+    nullNumeric: sizes.map(() => []),
   });
 
   it('fills each request up to the room, and says where each starts', () => {
@@ -303,5 +306,45 @@ describe('packBatch (D47, 03 §2.4)', () => {
     const { payloads, starts } = packBatch(text, encoded([10, 5000, 10]), options, 1000);
     expect(starts).toEqual([0, 1, 2, 3]);
     expect(payloads[1]?.length).toBeGreaterThan(1000);
+  });
+
+  it('sends a row with a NULL numeric alone, the NULLs described as INTN (ASE 16.0 crash)', () => {
+    const numeric: ParamFormat = {
+      name: '@p1',
+      status: ParamStatus.NULL_ALLOWED,
+      userType: 0,
+      dataType: DataType.NUMN,
+      length: 6,
+      precision: 10,
+      scale: 2,
+      locale: '',
+    };
+    const rows: EncodedRows = {
+      formats: [numeric],
+      // NULL, 1.50, NULL, NULL, 1.50: each value a length byte and the data.
+      rows: [[0], [3, 0, 0, 150], [0], [0], [3, 0, 0, 150]].map((r) => Buffer.from(r)),
+      nullNumeric: [[0], [], [0], [0], []],
+    };
+    const formatOf = (payload: Buffer | undefined) =>
+      splitBatchRequest(payload as Buffer, 'le').formats[0];
+    // A later row of a request may have one.
+    const wide = packBatch(text, rows, options, 1000);
+    expect(wide.starts).toEqual([0, 1, 5]);
+    expect(formatOf(wide.payloads[0])).toMatchObject({
+      dataType: DataType.INTN,
+      length: 4,
+      status: ParamStatus.NULL_ALLOWED,
+    });
+    expect(formatOf(wide.payloads[1])).toMatchObject({ dataType: DataType.NUMN, precision: 10 });
+    // One row to a request: each NULL row goes as INTN.
+    const narrow = packBatch(text, rows, options, 1);
+    expect(narrow.starts).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(narrow.payloads.map((p) => formatOf(p)?.dataType)).toEqual([
+      DataType.INTN,
+      DataType.NUMN,
+      DataType.INTN,
+      DataType.INTN,
+      DataType.NUMN,
+    ]);
   });
 });

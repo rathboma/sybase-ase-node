@@ -30,6 +30,12 @@ export interface EncodedRows {
   readonly formats: readonly ParamFormat[];
   /** Each row's values as PARAMS carries them, without the PARAMS token byte. */
   readonly rows: readonly Buffer[];
+  /**
+   * By row, the parameters (by index) that are a NULL numeric or decimal.
+   * ASE 16.0 SP03 ends the session when the first row of a batched request
+   * has one (a stack trace in `comnb_numtonum`, LIVE): see `packBatch`.
+   */
+  readonly nullNumeric: readonly (readonly number[])[];
 }
 
 /**
@@ -46,7 +52,7 @@ export function encodeParamRows(
   firstRow = 0,
 ): EncodedRows {
   const first = rows[0];
-  if (first === undefined) return { formats: [], rows: [] };
+  if (first === undefined) return { formats: [], rows: [], nullNumeric: [] };
   const columns: Encoded[][] = first.map(() => []);
   for (const [r, row] of rows.entries()) {
     for (const [j, param] of row.entries()) {
@@ -65,6 +71,7 @@ export function encodeParamRows(
   }
   const formats: ParamFormat[] = [];
   const data: Buffer[][] = rows.map(() => []);
+  const nullNumeric: number[][] = rows.map(() => []);
   for (const [j, column] of columns.entries()) {
     const params = rows.map((row) => row[j] as ParamInput);
     refuseBlob(params, column, firstRow);
@@ -78,7 +85,10 @@ export function encodeParamRows(
         frameParam(param.name, encoded, false, ctx),
       );
       format ??= framed.format;
-      nullable ||= encoded.data === null;
+      if (encoded.data === null) {
+        nullable = true;
+        if (NUMERIC.has(encoded.info.dataType)) (nullNumeric[r] as number[]).push(j);
+      }
       (data[r] as Buffer[]).push(framed.data);
     }
     const status = (format as ParamFormat).status & ~ParamStatus.NULL_ALLOWED;
@@ -87,8 +97,10 @@ export function encodeParamRows(
       status: nullable ? status | ParamStatus.NULL_ALLOWED : status,
     });
   }
-  return { formats, rows: data.map((values) => Buffer.concat(values)) };
+  return { formats, rows: data.map((values) => Buffer.concat(values)), nullNumeric };
 }
+
+const NUMERIC: ReadonlySet<number> = new Set([DataType.NUMN, DataType.DECN]);
 
 /**
  * Throws `EPARAM` for a BLOB in the column: ASE runs the first row of a

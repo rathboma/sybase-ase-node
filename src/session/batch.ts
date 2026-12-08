@@ -42,7 +42,9 @@ import {
   rowCount,
   TranState,
 } from '../protocol/tokens/done.ts';
+import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import type { BatchRowError } from '../result.ts';
+import { DataType } from '../types/datatypes.ts';
 import type { EncodedRows } from '../types/param-batch.ts';
 import { EedExtraData, isErrorMessage, NO_MESSAGE, serverMessage } from './messages.ts';
 
@@ -69,6 +71,12 @@ const ROLLED_BACK: ServerMessage = {
  * more. ASE 15.7 reads the packets after the one where a row stopped the
  * batch as requests of their own, so row data there could run as SQL.
  * `starts` holds the first row of each request, then the row count.
+ *
+ * ASE 16.0 SP03 ends the session when the first row of a batched request
+ * has a NULL numeric or decimal parameter (LIVE, 03 §2.4); in a later row
+ * it's fine. So such a row goes in a request of its own, those parameters
+ * described as INTN: a NULL is the same byte in both, and converts to any
+ * numeric column.
  */
 export function packBatch(
   text: Uint8Array,
@@ -81,6 +89,16 @@ export function packBatch(
   const starts: number[] = [];
   let first = 0;
   while (first < encoded.rows.length) {
+    const nulls = encoded.nullNumeric[first] ?? [];
+    if (nulls.length > 0) {
+      const formats = encoded.formats.map((format, j) =>
+        nulls.includes(j) ? nullInt(format) : format,
+      );
+      starts.push(first);
+      payloads.push(encodeLanguageBatch(text, formats, [encoded.rows[first] as Buffer], options));
+      first += 1;
+      continue;
+    }
     let end = first + 1;
     let size = header + 1 + (encoded.rows[first] as Buffer).length;
     while (end < encoded.rows.length) {
@@ -96,6 +114,11 @@ export function packBatch(
   }
   starts.push(first);
   return { payloads, starts };
+}
+
+/** How a NULL numeric parameter is described when its row leads a request (see `packBatch`). */
+function nullInt({ name, status, locale }: ParamFormat): ParamFormat {
+  return { name, status, locale, userType: 0, dataType: DataType.INTN, length: 4 };
 }
 
 /** Counts and errors by row, from the tokens of a batch's responses. */
