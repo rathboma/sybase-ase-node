@@ -126,6 +126,26 @@ describeIntegration('core values', () => {
     expect(rows).toEqual([[' ']]);
   });
 
+  it('gives a computed NULL text, unitext and image back as null, and a computed empty text as one space (02 §3.12)', async () => {
+    const s = await session();
+    await s.runSql(
+      "create table #lob (id int, t text null, i image null)\ninsert #lob values (1, 'x', 0x01)",
+    );
+    // ASE sends these with the all-ff dummy pointer and no data.
+    const computed = await select(
+      s,
+      'select convert(text, null), convert(image, null), convert(unitext, null)',
+    );
+    expect(computed.rows).toEqual([[null, null, null]]);
+    const unmatched = await select(
+      s,
+      'select case when id = 2 then t end, case when id = 2 then i end from #lob',
+    );
+    expect(unmatched.rows).toEqual([[null, null]]);
+    const empty = await select(s, "select convert(text, '')");
+    expect(empty.rows).toEqual([[' ']]);
+  });
+
   it('decodes all 300 ticks of a second to the milliseconds ASE reports', async () => {
     // Milliseconds 0-998 cover every tick; 999 rounds to the next second.
     const s = await session();

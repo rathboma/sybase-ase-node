@@ -157,6 +157,16 @@ const raw: ValueDecoder = (reader, length) => reader.bytes(length);
 const TEXT_TIMESTAMP_LENGTH = 8;
 
 /**
+ * Whether a text pointer is the all-`ff` placeholder ASE sends for a
+ * computed value (`convert(text, …)`, a CASE, a union branch), which has
+ * no row behind it (02 §3.12).
+ */
+function isDummyPointer(pointer: Buffer): boolean {
+  for (let i = 0; i < pointer.length; i++) if (pointer[i] !== 0xff) return false;
+  return true;
+}
+
+/**
  * Reads one value of a ROW, ALTROW or PARAMS token, as `format` describes
  * it. In every type with a length before the data, a length of 0 means
  * NULL (02 §0.3). A datatype with no known framing is `EPROTOCOL`: there's
@@ -164,9 +174,11 @@ const TEXT_TIMESTAMP_LENGTH = 8;
  *
  * TEXT, IMAGE, UNITEXT and XML values are their data, without the text
  * pointer and timestamp (02 §3.12). For them a text pointer of length 0 is
- * NULL; a pointer with no data after it is an empty value, which only a
- * `set textsize` too small for one character gives (LIVE). BLOB values are
- * read by `readBlob`.
+ * NULL, and so is the all-`ff` dummy pointer of a computed value with no
+ * data after it: that is how ASE sends a computed NULL, since a real empty
+ * text is one space (LIVE). A real pointer with no data after it is an
+ * empty value, which only a `set textsize` too small for one character
+ * gives (LIVE). BLOB values are read by `readBlob`.
  */
 export function readValue(reader: ByteReader, format: ValueFormat, ctx: ParseContext): Value {
   if ((format.status & COLUMN_STATUS) !== 0 && (reader.u8() & STATUS_NULL) !== 0) return null;
@@ -224,10 +236,13 @@ function valueReader(dataType: number, skipping: boolean): ValueReader | undefin
       };
     case 'textptr':
       return (reader, format, ctx) => {
-        const pointer = reader.u8();
-        if (pointer === 0) return null;
-        reader.skip(pointer + TEXT_TIMESTAMP_LENGTH);
-        return decode(reader, reader.u32(), format, ctx);
+        const pointerLength = reader.u8();
+        if (pointerLength === 0) return null;
+        const pointer = reader.view(pointerLength);
+        reader.skip(TEXT_TIMESTAMP_LENGTH);
+        const length = reader.u32();
+        if (length === 0 && isDummyPointer(pointer)) return null;
+        return decode(reader, length, format, ctx);
       };
     case 'blob':
       return skipping

@@ -682,6 +682,21 @@ const VECTORS: Vector[] = [
     le: `10${'ff'.repeat(24)}030000006c6974`,
     value: 'lit',
   },
+  // A computed NULL (convert(text, null), a CASE with no match): the dummy pointer, no data (LIVE).
+  {
+    name: 'convert(text, null): a dummy pointer with no data is NULL',
+    format: textPtr(DataType.TEXT),
+    write: (w) => w.u8(16).bytes(Buffer.alloc(24, 0xff)).u32(0),
+    le: `10${'ff'.repeat(24)}00000000`,
+    value: null,
+  },
+  {
+    name: 'convert(image, null): a dummy pointer with no data is NULL',
+    format: textPtr(DataType.IMAGE),
+    write: (w) => w.u8(16).bytes(Buffer.alloc(24, 0xff)).u32(0),
+    le: `10${'ff'.repeat(24)}00000000`,
+    value: null,
+  },
   {
     name: 'image 0x0102',
     format: textPtr(DataType.IMAGE),
