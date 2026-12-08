@@ -2,20 +2,26 @@
 // the `Connection` it resolves with. A thin face over the session.
 
 import { EventEmitter } from 'node:events';
-import { checkKnownOptions, checkOptionsObject, type OptionNames } from './check.ts';
-import {
-  type ConnectOptions,
-  checkErrorMode,
-  checkHighWaterMark,
-  checkRowMode,
-  checkSignal,
-  checkTimeout,
-  resolveConfig,
-} from './config.ts';
+import { type ConnectOptions, resolveConfig } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
 import { AseError, isAseError, reworded, ServerError, type ServerMessage } from './errors.ts';
 import { PreparedStatement } from './prepared.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
+import {
+  BATCH_OPTIONS,
+  BEGIN_OPTIONS,
+  checkBatchArgs,
+  checkFunction,
+  checkProcedureArgs,
+  checkSql,
+  isolationOf,
+  PROCEDURE_OPTIONS,
+  REQUEST_OPTIONS,
+  ROLLBACK_OPTIONS,
+  resultOptionsOf,
+  WAIT_OPTIONS,
+  waitOptions,
+} from './request-checks.ts';
 import type {
   BatchOptions,
   BatchResult,
@@ -45,15 +51,14 @@ import type {
 } from './session/session.ts';
 import {
   beginTransaction,
-  checkIsolationLevel,
   checkSavepoint,
   commitTransaction,
-  type IsolationLevel,
   rollbackTransaction,
   runTransaction,
   saveTransaction,
   type TransactionScope,
 } from './session/transaction.ts';
+import { TransactionSlot } from './session/transaction-state.ts';
 import { paramInput, refuseOutput } from './sql/binding.ts';
 import {
   type BoundParameter,
@@ -62,9 +67,8 @@ import {
   parameterBinder,
 } from './sql/placeholders.ts';
 import { preparedText } from './sql/prepared.ts';
-import { isStatement, type Statement } from './sql/statement.ts';
+import type { Statement } from './sql/statement.ts';
 import type { ParamInput } from './types/param-encoder.ts';
-import { resolveTypeMapping, type TypeMapping } from './types/type-options.ts';
 import { optionsFrom } from './url.ts';
 import { noop } from './util.ts';
 
@@ -126,7 +130,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   protected readonly session: Session;
   private accessOnce: ConnectionAccess | undefined;
   /** A top-level `transaction()` runs on this connection. */
-  private readonly transactionLock = { running: false };
+  private readonly transactionSlot = new TransactionSlot();
 
   /**
    * Use {@link connect}. `listen`: hear the session's close and messages
@@ -814,7 +818,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     const { access } = this;
     const open = (scope: TransactionScope): Connection =>
       new TransactionConnection(this.session, () => access.live(), scope);
-    return runTransaction(access, this.transactionLock, open, fn, isolationLevel);
+    return runTransaction(access, this.transactionSlot, open, fn, isolationLevel);
   }
 
   /**
@@ -1040,125 +1044,12 @@ class TransactionAccess extends ConnectionAccess {
 /** "The untyped variable ? is allowed only in a WHERE clause..." (03 §4.2): ASE won't precompile it. */
 const CANNOT_PRECOMPILE = 7332;
 
-/** The options a request takes (`query()`, `execute()`, `executeMany()`...). */
-export const WAIT_OPTIONS: OptionNames<PingOptions> = { signal: true, timeoutMs: true };
-export const REQUEST_OPTIONS: OptionNames<RequestOptions> = {
-  ...WAIT_OPTIONS,
-  rowMode: true,
-  types: true,
-  errors: true,
-  highWaterMark: true,
-};
-export const PROCEDURE_OPTIONS: OptionNames<ProcedureOptions> = {
-  ...REQUEST_OPTIONS,
-  recompile: true,
-};
-export const BATCH_OPTIONS: OptionNames<BatchOptions> = {
-  ...WAIT_OPTIONS,
-  types: true,
-  errors: true,
-};
-const BEGIN_OPTIONS: OptionNames<BeginTransactionOptions> = {
-  ...WAIT_OPTIONS,
-  isolationLevel: true,
-};
-const ROLLBACK_OPTIONS: OptionNames<RollbackOptions> = { ...WAIT_OPTIONS, savepoint: true };
-const TRANSACTION_OPTIONS: OptionNames<TransactionOptions> = { isolationLevel: true };
-
-/**
- * What `options` says about a request's results, checked (throws what
- * the request would fail with: an option `known` doesn't name is a
- * `TypeError`), `defaults` filling in its `types`.
- */
-export function resultOptionsOf(
-  options: RequestOptions | undefined,
-  defaults: TypeMapping,
-  known: Readonly<Record<string, true>> = REQUEST_OPTIONS,
-): ResultOptions {
-  checkOptions(options, known);
-  const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);
-  const types = resolveTypeMapping(options?.types, defaults);
-  const errors = options?.errors === undefined ? undefined : checkErrorMode(options.errors);
-  const highWaterMark =
-    options?.highWaterMark === undefined ? undefined : checkHighWaterMark(options.highWaterMark);
-  return { rowMode, types, errors, highWaterMark, ...waitOptions(options, known) };
-}
-
-/** Throws a `TypeError` unless `options` is an object, or left out, naming only options of `known`. */
-function checkOptions(options: object | undefined, known: Readonly<Record<string, true>>): void {
-  checkOptionsObject(options);
-  if (options !== undefined) checkKnownOptions('options', options, known);
-}
-
 /** What a transaction's connection rejects `what` with: `transaction()` ends the transaction. */
 function ownedByTransaction(what: string, instead: string): AseError {
   return new AseError(
     'ETRANSACTION',
     `${what} can't be used on the connection transaction() gives its function, as transaction() ends the transaction: ${instead}`,
   );
-}
-
-/**
- * Throws a `TypeError` unless `sql` is a string, or a `Statement` from the
- * `sql` tag without `params` (it carries its own).
- */
-export function checkSql(sql: unknown, params: unknown): asserts sql is string | Statement {
-  if (typeof sql === 'string') return;
-  if (!isStatement(sql)) {
-    throw new TypeError('sql must be a string, or a Statement from the sql tag');
-  }
-  if (params !== undefined) {
-    throw new TypeError('a Statement carries its own parameters: leave params out');
-  }
-}
-
-/** Throws a `TypeError` unless `procedure` is a non-empty string and `options.recompile` a boolean, if given. */
-export function checkProcedureArgs(
-  procedure: unknown,
-  options: ProcedureOptions | undefined,
-): void {
-  if (typeof procedure !== 'string' || procedure === '') {
-    throw new TypeError('procedure must be the name of a procedure, a non-empty string');
-  }
-  const recompile = options?.recompile;
-  if (recompile !== undefined && typeof recompile !== 'boolean') {
-    throw new TypeError(`options.recompile must be a boolean, not ${typeof recompile}`);
-  }
-}
-
-/** Throws a `TypeError` unless `executeMany()` got SQL text and an array of rows. */
-export function checkBatchArgs(sql: unknown, rows: unknown): void {
-  if (typeof sql !== 'string') throw new TypeError('sql must be a string');
-  if (!Array.isArray(rows)) {
-    throw new TypeError('rows must be an array of rows of values: arrays, or objects');
-  }
-}
-
-/** Throws a `TypeError` unless `fn` is a function. */
-export function checkFunction(fn: unknown): void {
-  if (typeof fn !== 'function') throw new TypeError('fn must be a function');
-}
-
-/** `options.isolationLevel`, checked, and that `options` names only options of `known`. */
-export function isolationOf(
-  options: TransactionOptions | undefined,
-  known: Readonly<Record<string, true>> = TRANSACTION_OPTIONS,
-): IsolationLevel | undefined {
-  checkOptions(options, known);
-  const level = options?.isolationLevel;
-  return level === undefined ? undefined : checkIsolationLevel('isolationLevel', level);
-}
-
-/** `options.signal` and `options.timeoutMs`, checked, and that `options` names only options of `known`. */
-function waitOptions(
-  options: PingOptions | undefined,
-  known: Readonly<Record<string, true>>,
-): PingOptions {
-  checkOptions(options, known);
-  const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
-  const timeoutMs =
-    options?.timeoutMs === undefined ? undefined : checkTimeout('timeoutMs', options.timeoutMs);
-  return { signal, timeoutMs };
 }
 
 /** The result of a batch of no rows: nothing to send. */

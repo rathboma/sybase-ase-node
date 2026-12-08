@@ -426,7 +426,10 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   prepared statements and `runTransaction()` take the access of the
   handle that made them. What the helpers remember of a session's
   transaction (the isolation level to put back, the savepoint count) is
-  `Session.transactionState`. `transaction(fn)` gives `fn` a `TransactionConnection`
+  `Session.transactions`, a `TransactionMemory`; the guard that keeps two
+  `transaction()` calls on one handle (or one scope) from overlapping is a
+  `TransactionSlot` (both in `src/session/transaction-state.ts`).
+  `transaction(fn)` gives `fn` a `TransactionConnection`
   (`src/connection.ts`): the same session, reached through `live()`, which
   throws once `fn` has settled or the outer connection can't be used (a
   released pooled one), and with a turn check on every request
@@ -664,6 +667,8 @@ src/
   index.ts  connection.ts  pool.ts  config.ts  url.ts (sybase:// connection URLs)  errors.ts  result.ts
   diagnostics.ts (debug events, tracing)  debug.ts (sybase-ase-node/debug)
   util.ts (noop, errorMessage, plural: pure, so any layer may import it)
+  check.ts (value checks: option names, timeouts, signals, integers)
+  request-checks.ts (a request's arguments and options, for the connection and the pool)
   timeout.ts (within(): the driver's own bounded waits)  pool/ (DeferredExecution)
   protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts
   types/    charset/  sql/  session/  transport/
