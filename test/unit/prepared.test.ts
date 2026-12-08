@@ -206,6 +206,10 @@ describe('prepare()', () => {
     expect(ps).toMatchObject({ precompiled: false, parameters: [], columns: [], closed: false });
     // It runs as query() would: a language command with the value.
     await ps.query([5]);
+    // Nothing to deallocate: its options are checked all the same (#156).
+    await expect(ps.close({ zz: 1 } as never)).rejects.toBeInstanceOf(TypeError);
+    await expect(ps.close({ timeoutMs: 'x' } as never)).rejects.toBeInstanceOf(RangeError);
+    expect(ps.closed).toBe(false);
     await ps.close();
     expect(ps.closed).toBe(true);
     await expect(ps.query([5])).rejects.toMatchObject({ code: 'ECLOSED' });
@@ -363,6 +367,9 @@ describe('PreparedStatement', () => {
     const server = dynamicServer();
     const conn = await open(server);
     const ps = await conn.prepare('insert t values (?, ?)');
+    // Bad options: refused at once, nothing sent, the statement still open (#156).
+    await expect(ps.close({ zz: 1 } as never)).rejects.toBeInstanceOf(TypeError);
+    expect(ps.closed).toBe(false);
     const running = ps.query([1, 'a']);
     const closing = ps.close();
     expect(ps.close()).toBe(closing);
