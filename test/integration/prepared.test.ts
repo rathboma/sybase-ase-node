@@ -213,6 +213,8 @@ describeIntegration('prepared statements, live', () => {
     expect((await ps.query(['a', 3])).rows).toEqual([{ x: 'a', y: 4 }]);
     const named = await conn.prepare('select :v as v');
     expect((await named.query({ v: 'n' })).rows).toEqual([{ v: 'n' }]);
+    // Its values are checked as a precompiled statement's are.
+    await expect(ps.query()).rejects.toMatchObject({ code: 'EPARAM' });
     await ps.close();
     await named.close();
     await expect(ps.query([1, 1])).rejects.toMatchObject({ code: 'ECLOSED' });
@@ -225,13 +227,18 @@ describeIntegration('prepared statements, live', () => {
     expect(ps.parameters.map((p) => p.type)).toEqual(['int', 'numeric']);
     await ps.query(['1', null]);
     await ps.query([2, '2.5']);
-    await ps.query(['3', '1.005']);
+    // Sent as written, not rounded: the server's own error for too many decimals.
+    expect((await serverError(ps.query(['3', '1.005']))).number).toBe(241);
     const { rows } = await conn.query('select id, d from #pn order by id');
     expect(rows).toEqual([
       { id: 1, d: null },
       { id: 2, d: '2.50' },
-      { id: 3, d: '1.01' },
     ]);
+    // A comparison too: never against a rounded value (the server's 241, as for a typed one).
+    const find = await conn.prepare('select id from #pn where d = ?');
+    expect((await find.query(['2.5'])).rows).toEqual([{ id: 2 }]);
+    expect((await serverError(find.query(['2.505']))).number).toBe(241);
+    await find.close();
     await ps.close();
   });
 

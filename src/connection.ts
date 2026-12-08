@@ -525,9 +525,10 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * the SET of an UPDATE, and the VALUES of an INSERT. Elsewhere (`select
    * ? as a`, `exec p ?`) ASE refuses to precompile it (error 7332), and
    * the statement runs as {@link query} runs it instead, each time, as
-   * SAP's jConnect does: its `precompiled` is `false`. The tables it names
-   * must exist when it is prepared (a temp table too), and it runs in the
-   * database it was prepared in.
+   * SAP's jConnect does: its `precompiled` is `false`. The tables a
+   * precompiled statement names must exist when it is prepared (a temp
+   * table too); a fallback one is checked only when it runs, in the
+   * current database.
    *
    * Rejects with a `ServerError` when the server refuses the statement
    * otherwise (208 for a missing table, a syntax error), nothing left

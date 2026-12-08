@@ -397,11 +397,14 @@ jConnect does; its `ps.precompiled` is `false`. The tables a statement
 names, temp tables too, must exist when it is prepared. `ps.parameters`
 has the type the server inferred for each placeholder and `ps.columns` the
 result set it describes; `ps.execute()` streams as `conn.execute()` does.
-The server won't turn a string into a number (error 257), so an untyped
-string for a numeric placeholder is sent as the placeholder's type,
-rounded to its scale. A typed value goes as typed: a `Decimal(12, 4)` with
-more decimals than a `numeric(10, 2)` placeholder takes is the server's
-error 241. A statement belongs to its connection:
+The server won't turn a string into a number (error 257), so the driver
+does: an untyped string for an int or float placeholder is sent as that
+type, and one for a numeric or money placeholder as a numeric of its own
+scale, never rounded (a value with more decimals than the placeholder
+takes is the server's error 241, in a WHERE clause too, as for a typed
+`Decimal(12, 4)`; `query()` gets 3624 there instead). A fallback statement
+isn't checked by the server until it runs: a missing table is an error of
+the first execution, and it runs in the current database. A statement belongs to its connection:
 it is deallocated by `close()`, when the connection closes, and when a
 pooled connection is released.
 
