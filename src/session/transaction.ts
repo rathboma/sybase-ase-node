@@ -12,6 +12,7 @@ import { AseError, ServerError } from '../errors.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { type SessionAccess, tryLive } from './access.ts';
 import type { Session, WaitOptions } from './session.ts';
+import { TransactionSlot } from './transaction-state.ts';
 
 /**
  * ASE's isolation levels (`set transaction isolation level`): 0 read
@@ -49,17 +50,6 @@ export function checkSavepoint(name: unknown): string {
   return name;
 }
 
-/** What the helpers remember about a session's transaction: kept on the session ({@link Session.transactionState}). */
-export interface TransactionState {
-  /**
-   * A transaction begun through the API set an isolation level other
-   * than the session's: the session's goes back once it ends.
-   */
-  restoreIsolation: boolean;
-  /** The savepoints `transaction()` has named so far: the next one's number is one more. */
-  savepoints: number;
-}
-
 /**
  * Runs the SQL `build` makes when the request's turn comes; resolves once
  * its response is in. When the transaction ended with it, the session's
@@ -71,14 +61,13 @@ async function run(
   options: WaitOptions = {},
 ): Promise<void> {
   await session.executeAtTurn<never>(build, options).collect();
-  if (!session.inTransaction) session.transactionState.restoreIsolation = false;
+  if (!session.inTransaction) session.transactions.ended();
 }
 
 /** `begin tran`, at `isolationLevel` when given. */
 function beginSql(session: Session, isolationLevel: IsolationLevel | undefined): string {
   if (isolationLevel === undefined) return 'begin tran';
-  const state = session.transactionState;
-  if (isolationLevel !== session.config.isolationLevel) state.restoreIsolation = true;
+  if (isolationLevel !== session.config.isolationLevel) session.transactions.isolationChanged();
   return `set transaction isolation level ${isolationLevel}\nbegin tran`;
 }
 
@@ -89,14 +78,14 @@ function beginSql(session: Session, isolationLevel: IsolationLevel | undefined):
  * transaction, in chained mode on 15.7 either (LIVE).
  */
 function commitSql(session: Session): string {
-  if (!session.transactionState.restoreIsolation) return 'commit tran';
+  if (!session.transactions.restoresIsolation) return 'commit tran';
   const level = session.config.isolationLevel;
   return `commit tran\nif @@trancount = 0 set transaction isolation level ${level}`;
 }
 
 /** `rollback tran`, then the session's isolation level back if a transaction changed it. */
 function rollbackSql(session: Session): string {
-  if (!session.transactionState.restoreIsolation) return 'rollback tran';
+  if (!session.transactions.restoresIsolation) return 'rollback tran';
   return `rollback tran\nset transaction isolation level ${session.config.isolationLevel}`;
 }
 
@@ -156,8 +145,7 @@ export function saveTransaction(
  */
 export async function resetSession(session: Session, database: string): Promise<void> {
   await session.drain();
-  const state = session.transactionState;
-  const rollback = session.inTransaction || state.restoreIsolation;
+  const rollback = session.inTransaction || session.transactions.restoresIsolation;
   const use = database !== '' && session.database !== database;
   if (session.state === 'closed' || !(rollback || use)) return;
   await run(session, () => {
@@ -178,8 +166,8 @@ export async function resetSession(session: Session, database: string): Promise<
 export class TransactionScope {
   /** `fn` hasn't settled yet. */
   active = true;
-  /** A nested `transaction()` is running in it. */
-  running = false;
+  /** Taken while a nested `transaction()` runs in it. */
+  readonly nested: TransactionSlot = new TransactionSlot();
   readonly parent: TransactionScope | undefined;
 
   constructor(parent: TransactionScope | undefined) {
@@ -194,7 +182,7 @@ export class TransactionScope {
    */
   checkRequest(): void {
     this.checkActive();
-    if (this.running) {
+    if (this.nested.busy) {
       throw new AseError(
         'ETRANSACTION',
         'a transaction() nested in this one is running: make requests through the connection it ' +
@@ -238,16 +226,6 @@ export class TransactionScope {
 }
 
 /**
- * Set while a top-level `transaction()` runs on a connection handle (a
- * scope's own `running` stands for it when nested). Per handle, not per
- * session: a pool's next holder isn't kept waiting by a released one's
- * transaction, whose requests are refused anyway.
- */
-export interface TransactionLock {
-  running: boolean;
-}
-
-/**
  * Runs `fn` in a transaction (`conn.transaction(fn)`): begins one, runs
  * `fn` with a connection scoped to it, and commits once `fn` resolves, or
  * rolls back if it throws, rethrowing what it threw. On a scoped
@@ -277,7 +255,7 @@ export interface TransactionLock {
  */
 export async function runTransaction<C, T>(
   access: SessionAccess,
-  lock: TransactionLock,
+  slot: TransactionSlot,
   open: (scope: TransactionScope) => C,
   fn: (connection: C) => Promise<T>,
   isolationLevel: IsolationLevel | undefined,
@@ -291,8 +269,8 @@ export async function runTransaction<C, T>(
   }
   const session = access.live();
   parent?.checkActive();
-  const owner: TransactionLock = parent ?? lock;
-  if (owner.running) {
+  const owner = parent?.nested ?? slot;
+  if (!owner.take()) {
     throw new AseError(
       'ETRANSACTION',
       parent === undefined
@@ -301,13 +279,12 @@ export async function runTransaction<C, T>(
         : 'another nested transaction() is running in this transaction: run them one after another',
     );
   }
-  owner.running = true;
   try {
     return await (parent === undefined
       ? topLevel(access, open, session, fn, isolationLevel)
       : nested(access, open, parent, fn));
   } finally {
-    owner.running = false;
+    owner.release();
   }
 }
 
@@ -385,9 +362,7 @@ async function nested<C, T>(
   fn: (connection: C) => Promise<T>,
 ): Promise<T> {
   const session = access.live();
-  const state = session.transactionState;
-  state.savepoints += 1;
-  const savepoint = `sybase_ase_node_sp_${state.savepoints}`;
+  const savepoint = session.transactions.nextSavepoint();
   await run(session, () => `save tran ${savepoint}`, {
     check: () => parent.checkTurn(session),
   });
@@ -428,7 +403,7 @@ async function runIn<C, T>(
     throw error;
   }
   scope.active = false;
-  if (scope.running) {
+  if (scope.nested.busy) {
     await undo(access, savepoint);
     throw new AseError(
       'ETRANSACTION',

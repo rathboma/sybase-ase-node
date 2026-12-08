@@ -46,7 +46,7 @@ import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import { ResponseChannel } from './response-channel.ts';
 import { StatementRegistry, type StatementState } from './statements.ts';
-import type { TransactionState } from './transaction.ts';
+import { TransactionMemory } from './transaction-state.ts';
 import { RequestTurn, type Turn, type TurnHost } from './turn.ts';
 import type {
   BatchRequest,
@@ -192,7 +192,7 @@ export class Session {
   /** The statements prepared on this session and not deallocated. */
   private readonly statements = new StatementRegistry();
   /** What the transaction helpers remember of this session (src/session/transaction.ts). */
-  readonly transactionState: TransactionState = { restoreIsolation: false, savepoints: 0 };
+  readonly transactions: TransactionMemory = new TransactionMemory();
 
   /**
    * Takes over `stream`. Use {@link openSession}, which also logs in.

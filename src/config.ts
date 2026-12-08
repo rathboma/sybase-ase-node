@@ -5,10 +5,20 @@
 import { hostname } from 'node:os';
 import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
-import { checkKnownOptions, checkObject, checkOneOf, type OptionNames } from './check.ts';
+import {
+  checkInteger,
+  checkKnownOptions,
+  checkObject,
+  checkOneOf,
+  checkRowMode,
+  checkSignal,
+  checkTimeout,
+  MAX_TIMEOUT_MS,
+  type OptionNames,
+} from './check.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
-import type { ErrorMode, RowMode } from './result.ts';
+import type { RowMode } from './result.ts';
 import type { PasswordEncryption, SessionConfig } from './session/session.ts';
 import { checkIsolationLevel, type IsolationLevel } from './session/transaction.ts';
 import type { SocketFactory } from './transport/socket.ts';
@@ -278,12 +288,9 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 5000;
 /** How long a connection is idle before `keepAlive: true` starts probing. */
 const DEFAULT_KEEP_ALIVE_DELAY_MS = 30_000;
-/** The longest delay a timer takes: 2^31 - 1 ms, some 24 days. */
-const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The largest `set textsize`: 2^31 - 1. */
 export const MAX_TEXT_SIZE = 2_147_483_647;
 const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['require', 'prefer', 'disable'];
-const ROW_MODES: readonly RowMode[] = ['object', 'array'];
 
 /** Every option `connect()` takes. */
 export const CONNECT_OPTIONS: OptionNames<ConnectOptions> = {
@@ -443,46 +450,6 @@ function checkOptionalBoolean(name: string, value: unknown): void {
   }
 }
 
-/** `value` if it is a {@link RowMode}; throws a `RangeError` otherwise. */
-export function checkRowMode(value: RowMode): RowMode {
-  return checkOneOf('rowMode', value, ROW_MODES);
-}
-
-const ERROR_MODES: readonly ErrorMode[] = ['throw', 'report'];
-
-/** `value` if it is an {@link ErrorMode}; throws a `RangeError` otherwise. */
-export function checkErrorMode(value: ErrorMode): ErrorMode {
-  return checkOneOf('errors', value, ERROR_MODES);
-}
-
-/** `value` if it is a whole number of events, 0 or more; throws a `RangeError` otherwise. */
-export function checkHighWaterMark(value: number): number {
-  if (!(Number.isSafeInteger(value) && value >= 0)) {
-    throw new RangeError(`highWaterMark must be a whole number, 0 or more, not ${String(value)}`);
-  }
-  return value;
-}
-
-/** `value` if it is a time in ms a timer can take, 0 for none; throws a `RangeError` otherwise. */
-export function checkTimeout(name: string, value: number): number {
-  checkInteger(name, value, 0, MAX_TIMEOUT_MS);
-  return value;
-}
-
-/** `value` if it is an `AbortSignal`, of any realm; throws a `TypeError` otherwise. */
-export function checkSignal(value: AbortSignal): AbortSignal {
-  const signal = value as Partial<AbortSignal> | null;
-  if (
-    typeof signal !== 'object' ||
-    signal === null ||
-    typeof signal.aborted !== 'boolean' ||
-    typeof signal.addEventListener !== 'function'
-  ) {
-    throw new TypeError('signal must be an AbortSignal');
-  }
-  return value;
-}
-
 /**
  * The options for `tls.connect`, with the secure context made from them
  * (`secureContextFor`), or `undefined` for no TLS.
@@ -522,11 +489,4 @@ function keepAliveDelay(
   // The system counts it in seconds: under one it would mean its own default, hours.
   checkInteger('keepAlive.initialDelayMs', initialDelayMs, 1000, MAX_TIMEOUT_MS);
   return initialDelayMs;
-}
-
-/** Throws a `RangeError` unless `value` is an integer from `min` to `max`. */
-export function checkInteger(name: string, value: number, min: number, max: number): void {
-  if (!(Number.isInteger(value) && value >= min && value <= max)) {
-    throw new RangeError(`${name} must be an integer from ${min} to ${max}, not ${value}`);
-  }
 }

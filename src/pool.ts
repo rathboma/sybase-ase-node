@@ -7,25 +7,21 @@
 
 import { EventEmitter } from 'node:events';
 import {
+  checkInteger,
   checkKnownOptions,
   checkObject,
   checkOneOf,
   checkOptionsObject,
-  type OptionNames,
-} from './check.ts';
-import {
-  CONNECT_OPTIONS,
-  type ConnectOptions,
-  checkInteger,
   checkSignal,
   checkTimeout,
-  resolveConfig,
-} from './config.ts';
+  type OptionNames,
+} from './check.ts';
+import { CONNECT_OPTIONS, type ConnectOptions, resolveConfig } from './config.ts';
+import { Connection, ConnectionAccess, type ConnectionState } from './connection.ts';
+import { AseError } from './errors.ts';
+import { DeferredExecution } from './pool/deferred-execution.ts';
 import {
   BATCH_OPTIONS,
-  Connection,
-  ConnectionAccess,
-  type ConnectionState,
   checkBatchArgs,
   checkFunction,
   checkProcedureArgs,
@@ -33,9 +29,7 @@ import {
   isolationOf,
   PROCEDURE_OPTIONS,
   resultOptionsOf,
-} from './connection.ts';
-import { AseError } from './errors.ts';
-import { DeferredExecution } from './pool/deferred-execution.ts';
+} from './request-checks.ts';
 import type {
   BatchOptions,
   BatchResult,
@@ -619,12 +613,22 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
       if (this.config.validate === 'onAcquire') void this.validate(member);
       else this.handOver(member);
     }
-    while (
-      this.waiters.length > this.validating + this.opening + this.preparing &&
-      this.members.size + this.opening + this.closing.size < this.config.max
-    ) {
-      this.create();
-    }
+    while (this.unservedWaiters() > 0 && this.hasRoom()) this.create();
+  }
+
+  /** The waiters no connection is on its way to yet: none being validated, opened or prepared for them. */
+  private unservedWaiters(): number {
+    return this.waiters.length - (this.validating + this.opening + this.preparing);
+  }
+
+  /** Fewer than `max` connections are open, opening or closing: another may be opened. */
+  private hasRoom(): boolean {
+    return this.members.size + this.opening + this.closing.size < this.config.max;
+  }
+
+  /** Connections open or being opened (not those closing): what `min` counts. */
+  private get kept(): number {
+    return this.members.size + this.opening;
   }
 
   /** Gives `member` to the longest waiting caller. */
@@ -671,10 +675,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     const failed = (error: unknown): void => {
       this.opening -= 1;
       // The longest waiting caller nothing else is coming for hears why.
-      const waiter =
-        !this.ended && this.waiters.length > this.validating + this.opening + this.preparing
-          ? this.waiters[0]
-          : undefined;
+      const waiter = !this.ended && this.unservedWaiters() > 0 ? this.waiters[0] : undefined;
       waiter?.reject(error);
       this.dispense();
       this.checkEmpty();
@@ -874,14 +875,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
 
   /** Opens connections until `min` are open or opening. */
   private fillToMin(): void {
-    const { min, max } = this.config;
-    while (
-      !this.ended &&
-      this.members.size + this.opening < min &&
-      this.members.size + this.opening + this.closing.size < max
-    ) {
-      this.create();
-    }
+    while (!this.ended && this.kept < this.config.min && this.hasRoom()) this.create();
   }
 
   private expired(member: Member): boolean {
@@ -906,7 +900,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
       if (this.expired(member)) {
         this.retire(member);
         this.fillToMin();
-      } else if (idleTimedOut && this.members.size + this.opening > this.config.min) {
+      } else if (idleTimedOut && this.kept > this.config.min) {
         this.retire(member);
       } else {
         // Kept for `min`: only its lifetime can close it now.
