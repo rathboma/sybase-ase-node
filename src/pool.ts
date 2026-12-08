@@ -23,6 +23,7 @@ import {
   resolveConfig,
 } from './config.ts';
 import {
+  BATCH_OPTIONS,
   Connection,
   ConnectionAccess,
   type ConnectionState,
@@ -166,10 +167,8 @@ const VALIDATE_MODES: readonly ValidateMode[] = ['never', 'onAcquire'];
  */
 export function createPool(options: PoolOptions): Pool;
 export function createPool(url: string | URL, options?: Partial<PoolOptions>): Pool;
-export function createPool(
-  options: PoolOptions | string | URL,
-  more?: Partial<PoolOptions>,
-): Pool {
+export function createPool(options: PoolOptions | string | URL): Pool;
+export function createPool(options: PoolOptions | string | URL, more?: Partial<PoolOptions>): Pool {
   return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options, more)), (config) =>
     openSession(config),
   );
@@ -498,7 +497,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: BatchOptions,
   ): Promise<BatchResult> {
     checkBatchArgs(sql, rows);
-    resultOptionsOf(options, this.config.session.types);
+    resultOptionsOf(options, this.config.session.types, BATCH_OPTIONS);
     return this.withConnection(
       (connection) => connection.executeMany(sql, rows, options),
       acquireOptions(options),

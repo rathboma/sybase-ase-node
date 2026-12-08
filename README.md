@@ -270,8 +270,9 @@ On ASE 15.7 (ESD#1 at least) an error that aborts the batch, in the first
 row of one of its requests, makes the server end the session: a server bug
 that SAP's jConnect hits too.
 On ASE 16.0 SP03 a NULL numeric or decimal in the first row of a request
-does the same. The driver works around that one: it sends such a row in a
-request of its own, with the NULL described as an int.
+does the same. The driver works around that one: a request it starts with
+such a row describes the NULL as an int. Where the parameter is part of an
+expression (`isnull(?, 1.25)`), type it otherwise or use `query()`.
 
 ## Streaming
 

@@ -308,7 +308,7 @@ describe('packBatch (D47, 03 §2.4)', () => {
     expect(payloads[1]?.length).toBeGreaterThan(1000);
   });
 
-  it('sends a row with a NULL numeric alone, the NULLs described as INTN (ASE 16.0 crash)', () => {
+  it('on 16.0, describes NULL numerics leading a request as INTN, for the run of rows NULL there (ASE 16.0 crash)', () => {
     const numeric: ParamFormat = {
       name: '@p1',
       status: ParamStatus.NULL_ALLOWED,
@@ -328,7 +328,7 @@ describe('packBatch (D47, 03 §2.4)', () => {
     const formatOf = (payload: Buffer | undefined) =>
       splitBatchRequest(payload as Buffer, 'le').formats[0];
     // A later row of a request may have one.
-    const wide = packBatch(text, rows, options, 1000);
+    const wide = packBatch(text, rows, options, 1000, false);
     expect(wide.starts).toEqual([0, 1, 5]);
     expect(formatOf(wide.payloads[0])).toMatchObject({
       dataType: DataType.INTN,
@@ -337,7 +337,7 @@ describe('packBatch (D47, 03 §2.4)', () => {
     });
     expect(formatOf(wide.payloads[1])).toMatchObject({ dataType: DataType.NUMN, precision: 10 });
     // One row to a request: each NULL row goes as INTN.
-    const narrow = packBatch(text, rows, options, 1);
+    const narrow = packBatch(text, rows, options, 1, false);
     expect(narrow.starts).toEqual([0, 1, 2, 3, 4, 5]);
     expect(narrow.payloads.map((p) => formatOf(p)?.dataType)).toEqual([
       DataType.INTN,
@@ -346,5 +346,19 @@ describe('packBatch (D47, 03 §2.4)', () => {
       DataType.INTN,
       DataType.NUMN,
     ]);
+    // A run of rows NULL there goes in one request.
+    const run: EncodedRows = {
+      formats: [numeric],
+      rows: [[0], [0], [3, 0, 0, 150], [0]].map((r) => Buffer.from(r)),
+      nullNumeric: [[0], [0], [], [0]],
+    };
+    const grouped = packBatch(text, run, options, 1000, false);
+    expect(grouped.starts).toEqual([0, 2, 4]);
+    expect(grouped.payloads.map((p) => formatOf(p)?.dataType)).toEqual([
+      DataType.INTN,
+      DataType.NUMN,
+    ]);
+    // Elsewhere (15.7) nothing changes.
+    expect(packBatch(text, run, options, 1000).starts).toEqual([0, 4]);
   });
 });

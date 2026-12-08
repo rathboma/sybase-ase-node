@@ -74,42 +74,40 @@ const ROLLED_BACK: ServerMessage = {
  *
  * ASE 16.0 SP03 ends the session when the first row of a batched request
  * has a NULL numeric or decimal parameter (LIVE, 03 §2.4); in a later row
- * it's fine. So such a row goes in a request of its own, those parameters
- * described as INTN: a NULL is the same byte in both, and converts to any
- * numeric column.
+ * it's fine, and 15.7 doesn't. With `nullNumericLeads` false (a server of
+ * 16.0 or later), a request that such a row leads describes those
+ * parameters as INTN, which a NULL is the same byte in, and holds only
+ * the rows after it that are NULL there too: one format fits them all.
  */
 export function packBatch(
   text: Uint8Array,
   encoded: EncodedRows,
   options: LanguageParamsOptions,
   room: number,
+  nullNumericLeads = true,
 ): { payloads: Buffer[]; starts: number[] } {
   const header = encodeLanguageBatch(text, encoded.formats, [], options).length;
   const payloads: Buffer[] = [];
   const starts: number[] = [];
+  const nullsOf = (row: number): readonly number[] => encoded.nullNumeric[row] ?? [];
   let first = 0;
   while (first < encoded.rows.length) {
-    const nulls = encoded.nullNumeric[first] ?? [];
-    if (nulls.length > 0) {
-      const formats = encoded.formats.map((format, j) =>
-        nulls.includes(j) ? nullInt(format) : format,
-      );
-      starts.push(first);
-      payloads.push(encodeLanguageBatch(text, formats, [encoded.rows[first] as Buffer], options));
-      first += 1;
-      continue;
-    }
+    const nulls = nullNumericLeads ? [] : nullsOf(first);
+    const formats =
+      nulls.length === 0
+        ? encoded.formats
+        : encoded.formats.map((format, j) => (nulls.includes(j) ? nullInt(format) : format));
     let end = first + 1;
+    // An INTN format is no longer than the numeric one it stands for.
     let size = header + 1 + (encoded.rows[first] as Buffer).length;
     while (end < encoded.rows.length) {
+      if (nulls.length > 0 && !nulls.every((j) => nullsOf(end).includes(j))) break;
       size += 1 + (encoded.rows[end] as Buffer).length;
       if (size > room) break;
       end += 1;
     }
     starts.push(first);
-    payloads.push(
-      encodeLanguageBatch(text, encoded.formats, encoded.rows.slice(first, end), options),
-    );
+    payloads.push(encodeLanguageBatch(text, formats, encoded.rows.slice(first, end), options));
     first = end;
   }
   starts.push(first);

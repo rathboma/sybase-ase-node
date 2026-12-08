@@ -757,7 +757,10 @@ export class Session {
       const text = this.charsets.current.encode(request.sql);
       const encoded = encodeParamRows(rows, this.encoder.paramContext(types));
       const room = this.currentPacketSize - HEADER_LENGTH;
-      const packed = packBatch(text, encoded, this.encoder.options(), room);
+      // ASE 16.0 SP03 dies on a NULL numeric leading a request; 15.7 doesn't (03 §2.4).
+      const major = Number.parseInt(this.info.version, 10);
+      const nullNumericLeads = major < 16;
+      const packed = packBatch(text, encoded, this.encoder.options(), room, nullNumericLeads);
       starts = packed.starts;
       return packed.payloads;
     };

@@ -139,7 +139,8 @@ export function parseConnectionUrl(url: string | URL): ConnectOptions {
 
 /**
  * `connect()`'s and `createPool()`'s arguments as options: a string or
- * `URL` is a URL, `more` options on top of it (`more` wins). With options
+ * `URL` is a URL, `more` options on top of it (`more` wins, but for those
+ * it leaves `undefined`). With options
  * in the first argument, `more` is a `TypeError`: put them all there.
  */
 export function optionsFrom<T extends ConnectOptions>(
@@ -152,7 +153,9 @@ export function optionsFrom<T extends ConnectOptions>(
     if (typeof more !== 'object' || more === null) {
       throw new TypeError('the options after a connection URL must be an object');
     }
-    return { ...parsed, ...more } as T;
+    // An option left undefined keeps the URL's (`password: process.env.UNSET`).
+    const given = Object.entries(more).filter(([, value]) => value !== undefined);
+    return { ...parsed, ...Object.fromEntries(given) } as T;
   }
   if (more !== undefined) {
     throw new TypeError(

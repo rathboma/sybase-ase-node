@@ -114,6 +114,7 @@ export async function connect(
   url: string | URL,
   options?: Partial<ConnectOptions>,
 ): Promise<Connection>;
+export async function connect(options: ConnectOptions | string | URL): Promise<Connection>;
 export async function connect(
   options: ConnectOptions | string | URL,
   more?: Partial<ConnectOptions>,
@@ -626,7 +627,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   ): Promise<BatchResult> {
     const session = this.access.forRequest();
     checkBatchArgs(sql, rows);
-    const resultOptions = this.access.resultOptions(options);
+    const resultOptions = this.access.resultOptions(options, BATCH_OPTIONS);
     if (rows.length === 0) return emptyBatch();
     const bind = parameterBinder(sql);
     let text = sql;
@@ -968,7 +969,7 @@ export class ConnectionAccess implements SessionAccess {
 
   resultOptions(
     options: RequestOptions | undefined,
-    known: OptionNames<RequestOptions> = REQUEST_OPTIONS,
+    known: Readonly<Record<string, true>> = REQUEST_OPTIONS,
   ): ResultOptions {
     return {
       ...resultOptionsOf(options, this.session.config.types, known),
@@ -978,7 +979,7 @@ export class ConnectionAccess implements SessionAccess {
 
   waitOptions(
     options: PingOptions | undefined,
-    known: OptionNames<PingOptions> = WAIT_OPTIONS,
+    known: Readonly<Record<string, true>> = WAIT_OPTIONS,
   ): WaitOptions {
     return { ...waitOptions(options, known), check: this.turnCheck() };
   }
@@ -1066,6 +1067,11 @@ export const PROCEDURE_OPTIONS: OptionNames<ProcedureOptions> = {
   ...REQUEST_OPTIONS,
   recompile: true,
 };
+export const BATCH_OPTIONS: OptionNames<BatchOptions> = {
+  ...WAIT_OPTIONS,
+  types: true,
+  errors: true,
+};
 const BEGIN_OPTIONS: OptionNames<BeginTransactionOptions> = {
   ...WAIT_OPTIONS,
   isolationLevel: true,
@@ -1081,7 +1087,7 @@ const TRANSACTION_OPTIONS: OptionNames<TransactionOptions> = { isolationLevel: t
 export function resultOptionsOf(
   options: RequestOptions | undefined,
   defaults: TypeMapping,
-  known: OptionNames<RequestOptions> = REQUEST_OPTIONS,
+  known: Readonly<Record<string, true>> = REQUEST_OPTIONS,
 ): ResultOptions {
   checkOptions(options, known);
   const rowMode = options?.rowMode === undefined ? undefined : checkRowMode(options.rowMode);

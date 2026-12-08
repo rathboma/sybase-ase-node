@@ -343,10 +343,14 @@ Response, per row, all `DONE` (statements of a trigger come inside the row as `D
   one-row request included. The PARAMFMT is fine (NUMN, maxlen 6, precision 10, scale 2,
   NULL_ALLOWED) and the value is length 0, as in `query()`, which works. The same NULL in a
   later row of the request, and NULLs of other types (int, money, datetime, varchar, float)
-  in the first, are fine. 15.7 ESD#1 has no such bug. The driver sends such a row in a
-  request of its own, its NULL numeric parameters described as `INTN(4)`: a NULL is the
-  same byte, converts to any numeric or float column, and the request stays batched, so
-  16816 and compile errors behave as for any other row (`packBatch`, `src/session/batch.ts`).
+  in the first, are fine. 15.7 ESD#1 has no such bug. On 16.0 and later the driver starts a
+  request at such a row with its NULL numeric parameters described as `INTN(4)` (a NULL is
+  the same byte), holding the rows after it that are NULL there too, so a mostly-NULL
+  column still batches; the request stays batched, so 16816 and compile errors behave as
+  for any other row (`packBatch`, `src/session/batch.ts`). The INTN type shows where the
+  parameter is in an expression rather than a column value: `isnull(?, 1.25)` is typed
+  from the int there (16.0: 241 scale error, which aborts the batch), and a NULL int goes
+  into a varchar column where a NULL numeric gets 257.
 * A request of one row can't tell a compile error after binding (208, 207, 257) from an
   aborting error in its row: both are one `DONE(ERROR)` (LIVE). The driver reports it as the
   row's error.

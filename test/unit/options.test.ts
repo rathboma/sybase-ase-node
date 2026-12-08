@@ -2,9 +2,11 @@
 // as `timeoutMS` would otherwise turn a timeout off without a word.
 
 import { describe, expect, it } from 'vitest';
+import type { ConnectOptions } from '../../src/config.ts';
 import { resolveConfig } from '../../src/config.ts';
 import { connect } from '../../src/connection.ts';
-import { createPool } from '../../src/pool.ts';
+import { createPool, type PoolOptions } from '../../src/pool.ts';
+import { optionsFrom } from '../../src/url.ts';
 import { open, rejection, scripted } from '../helpers/connections.ts';
 import { doneBytes } from '../helpers/tokens.ts';
 
@@ -82,6 +84,22 @@ describe('connect(url, options)', () => {
       /has no option maxSize/,
     );
     await expect(connect('sybase://u@h', { packetSize: 1 })).rejects.toThrow(/packetSize/);
+  });
+
+  it('keeps what the URL sets for an option given as undefined', () => {
+    expect(optionsFrom('sybase://u:pw@h', { password: undefined, appName: 'a' })).toEqual({
+      host: 'h',
+      user: 'u',
+      password: 'pw',
+      appName: 'a',
+    });
+  });
+
+  it('still takes options that may be a URL or an object (a union)', () => {
+    const either = (x: ConnectOptions | string): Promise<unknown> => connect(x);
+    const pool = (x: PoolOptions | URL) => createPool(x);
+    expect(typeof either).toBe('function');
+    expect(typeof pool).toBe('function');
   });
 
   it('refuses a second argument after options', async () => {
