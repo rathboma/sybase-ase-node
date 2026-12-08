@@ -40,6 +40,7 @@ describe('resolveConfig', () => {
       requestTimeoutMs: 0,
       cancelTimeoutMs: 5000,
       keepAliveDelayMs: 30_000,
+      padFixedLength: false,
       signal: undefined,
       socket: undefined,
       tls: undefined,

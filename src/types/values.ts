@@ -11,7 +11,14 @@ import type { ByteReader } from '../protocol/bytes/byte-reader.ts';
 import type { ByteWriter } from '../protocol/bytes/byte-writer.ts';
 import type { ParseContext } from '../protocol/tokens/token-stream-parser.ts';
 import { isUnichar, readText, readUnicode } from './character.ts';
-import { DataType, dataTypeName, FIXED_LENGTHS, layoutOf, type TypeInfo } from './datatypes.ts';
+import {
+  DataType,
+  dataTypeName,
+  FIXED_LENGTHS,
+  layoutOf,
+  type TypeInfo,
+  UserType,
+} from './datatypes.ts';
 import {
   readBigDateTime,
   readBigTime,
@@ -88,11 +95,28 @@ const text: ValueDecoder = (reader, length, _format, ctx) => readText(reader, le
 const unicode: ValueDecoder = (reader, length, _format, ctx) => readUnicode(reader, length, ctx);
 
 /** Binary data (02 §3.10), copied out of the packet. */
-const binary: ValueDecoder = (reader, length) => reader.bytes(length);
+const binary: ValueDecoder = (reader, length, format, ctx) =>
+  padded(reader.bytes(length), format, ctx);
+
+/**
+ * A nullable binary(n) arrives with its trailing zeros stripped, and an
+ * all-zero one as one zero (02 §3.10): under `padBinary`, zeros put back
+ * up to the format's length, which is n.
+ */
+function padded(bytes: Buffer, format: ValueFormat, ctx: ParseContext): Buffer {
+  const { length } = format;
+  if (!ctx.padBinary || format.userType !== UserType.BINARY || length === undefined) return bytes;
+  if (bytes.length >= length) return bytes;
+  const out = Buffer.alloc(length);
+  bytes.copy(out);
+  return out;
+}
 
 /** LONGBINARY: unichar and univarchar (usertype 34 or 35) are UTF-16, the rest bytes (02 §3.11). */
 const longBinary: ValueDecoder = (reader, length, format, ctx) =>
-  isUnichar(format.userType) ? readUnicode(reader, length, ctx) : reader.bytes(length);
+  isUnichar(format.userType)
+    ? readUnicode(reader, length, ctx)
+    : padded(reader.bytes(length), format, ctx);
 
 /** NUMERIC and DECIMAL, at the format's scale (02 §3.8). */
 const numeric: ValueDecoder = (reader, length, format, ctx) =>

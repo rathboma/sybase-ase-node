@@ -118,6 +118,7 @@ most:
 | `requestTimeoutMs` | none | default timeout for each request |
 | `cancelTimeoutMs` | `5000` | how long a cancel may take before the connection is dropped |
 | `keepAlive` | `true` | TCP keepalive, after 30 s idle |
+| `padFixedLength` | `false` | pad nullable `char(n)` and `binary(n)` values to their length, as jConnect does |
 | `rowMode` | `'object'` | rows as objects, or `'array'` |
 | `types` | exact | how bigint, decimal and date values decode ([Values](#values)) |
 | `textSize` | 2 GB | `set textsize`; ASE's own default cuts text and image values at 32 KB |
@@ -133,7 +134,7 @@ in the API reference has them all.
 the user, password and database (`encodeURIComponent`). The query may set
 `appName`, `clientHostName`, `clientProcessId`, `language`, `charset`,
 `passwordEncryption`, `rowMode`, `packetSize`, `textSize`, the three
-timeouts, `tls` and `keepAlive` (`true`/`false`); there a `+` is a space
+timeouts, and `tls`, `keepAlive` and `padFixedLength` (`true`/`false`); there a `+` is a space
 (write `%2B`), and an empty value means the default. Any other name is
 refused, `newPassword` included. For the rest (TLS certificates, `session`,
 hooks, pool sizes), pass options after the URL; they win over its own:
@@ -655,7 +656,11 @@ ASE 16.0 SP03 and 15.7:
 - **`create procedure` takes the rest of its batch as its body**, and
   `create trigger` too: send each in a `query()` of its own.
 - **A `not null` `char(n)` comes back padded with spaces** to its length.
-  ASE stores a nullable `char` as a `varchar`, so that one isn't.
+  ASE stores a nullable `char` as a `varchar`, so that one isn't, and a
+  nullable `binary(n)` loses its trailing zeros. `padFixedLength: true`
+  pads both, as jConnect does; the server pads the `char` to n bytes of
+  the session charset, so where that's utf8 and the server's isn't, a
+  value with accents gets fewer blanks.
 - **Quoted identifiers are on** (`session.quotedIdentifier`), so
   `"Order Date"` is a name and strings take single quotes; `[Order Date]`
   works too.

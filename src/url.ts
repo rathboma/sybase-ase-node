@@ -22,6 +22,7 @@ const PARAMS = {
   cancelTimeoutMs: integer,
   tls: boolean,
   keepAlive: boolean,
+  padFixedLength: boolean,
 } as const satisfies Record<string, (name: string, value: string) => unknown>;
 
 type UrlParam = keyof typeof PARAMS;
@@ -65,8 +66,8 @@ function decode(name: string, value: string): string {
  * refused rather than dropped or passed on. The query may set `appName`,
  * `clientHostName`, `clientProcessId`, `language`, `charset`,
  * `passwordEncryption`, `rowMode`, `packetSize`, `textSize`,
- * `connectTimeoutMs`, `requestTimeoutMs`, `cancelTimeoutMs`, `tls` and
- * `keepAlive` (`true`/`false` or `1`/`0`). In the query a `+` is a space,
+ * `connectTimeoutMs`, `requestTimeoutMs`, `cancelTimeoutMs`, and `tls`,
+ * `keepAlive` and `padFixedLength` (`true`/`false` or `1`/`0`). In the query a `+` is a space,
  * as in a form: write `%2B` for a plus. An empty value (`?appName=`) means
  * the option's default. Any other name is refused, so that a typo isn't
  * ignored; so is `newPassword`, which belongs to one connect, not to a

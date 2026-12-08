@@ -4,10 +4,21 @@
 // timeout and the caller's signal.
 
 import { AseError, ServerError } from '../errors.ts';
+import {
+  CANONICAL_CAPABILITIES,
+  type Capabilities,
+  ResponseCapability,
+} from '../protocol/capabilities.ts';
 import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
 import { openStream } from '../transport/socket.ts';
 import { charsetResolver } from './charsets.ts';
 import { type LoginResult, Session, type SessionConfig } from './session.ts';
+
+/** What `padFixedLength` asks for: the canonical set and NOSTRIPBLANKS (response 34, 02 §6). */
+const PAD_FIXED_LENGTH: Capabilities = Object.freeze({
+  request: CANONICAL_CAPABILITIES.request,
+  response: new Set([...CANONICAL_CAPABILITIES.response, ResponseCapability.RES_NOSTRIPBLANKS]),
+});
 
 /**
  * Opens a session: the stream, the login with the password encrypted
@@ -27,18 +38,21 @@ export async function openSession(config: SessionConfig): Promise<Session> {
   const charsets = charsetResolver(config.codec);
   const clientCharset = charsets(config.charset);
   const loginMessage = (encryptPassword: boolean): Buffer =>
-    encodeLoginMessage({
-      user: config.user,
-      password: config.password,
-      encryptPassword,
-      appName: config.appName,
-      hostName: config.hostName,
-      hostProcess: config.hostProcess,
-      language: config.language,
-      charset: clientCharset,
-      packetSize: config.packetSize,
-      byteOrder: config.byteOrder,
-    });
+    encodeLoginMessage(
+      {
+        user: config.user,
+        password: config.password,
+        encryptPassword,
+        appName: config.appName,
+        hostName: config.hostName,
+        hostProcess: config.hostProcess,
+        language: config.language,
+        charset: clientCharset,
+        packetSize: config.packetSize,
+        byteOrder: config.byteOrder,
+      },
+      config.padFixedLength ? PAD_FIXED_LENGTH : CANONICAL_CAPABILITIES,
+    );
   // First, so a user name or password that can't be sent fails before
   // any traffic; an encrypted password is only encoded once the server
   // offers its key.

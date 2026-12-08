@@ -138,8 +138,9 @@ const char: Normalisation = {
   ours: (v) => expectType(v, isString, 'a string'),
   theirs: (s, column) => (column.nullable ? s.replace(/ +$/, '') || ' ' : s),
   why:
-    'jConnect asks the server to pad nullable char(n), nchar(n) and unichar(n) values with ' +
-    'blanks (response capability 34, NOSTRIPBLANKS); the driver leaves the capability off, so ' +
+    'jConnect asks the server to pad nullable char(n) values with blanks (response capability ' +
+    '34, NOSTRIPBLANKS; nchar(n) and unichar(n) stay stripped); the driver leaves it off ' +
+    'unless padFixedLength is set, so ' +
     'the server strips their trailing blanks, leaving an empty one a single blank (02 §3.9, ' +
     '§6). jConnect’s are stripped the same way. NOT NULL ones come padded to both',
 };
@@ -156,7 +157,8 @@ const binary: Normalisation = {
   why:
     'as for varbinary, and jConnect pads nullable binary(n) values to n bytes with zeros ' +
     'itself; the server strips their trailing zeros, capability 34 or not, leaving an all-zero ' +
-    'one a single 00 (02 §3.10), and the driver gives what it sent. jConnect’s are stripped ' +
+    'one a single 00 (02 §3.10), and the driver gives what it sent unless padFixedLength is ' +
+    'set. jConnect’s are stripped ' +
     'the same way',
 };
 

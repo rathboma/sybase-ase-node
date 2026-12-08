@@ -16,6 +16,8 @@ Nothing is published to npm yet. What the first release will hold:
   size, connect timeout and `AbortSignal`, TCP keepalive, a `socket` hook
   for tunnels, and a session setup (`textSize`, `quoted_identifier`,
   chained mode, `ansinull`, isolation level, `init` SQL).
+- `padFixedLength`: nullable `char(n)` and `binary(n)` values padded to
+  their length, as jConnect gives them.
 - `conn.query()`: language batches with every result set, row count and
   message, rows as objects or arrays, and `errors: 'report'` to keep
   going past a server error.

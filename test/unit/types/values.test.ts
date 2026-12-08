@@ -1071,6 +1071,31 @@ describe.each(ORDERS)('value decoders (%s)', (order) => {
     expect(value).toEqual(Buffer.from('6100', 'hex'));
   });
 
+  it('pads a nullable binary(n) to n under padBinary, and nothing else', () => {
+    const read = (format: Format & { userType?: number }, data: string, padBinary: boolean) => {
+      const bytes = Buffer.from(data, 'hex');
+      const w = new ByteWriter(order);
+      if (format.dataType === DataType.LONGBINARY) w.u32(bytes.length);
+      else w.u8(bytes.length);
+      w.bytes(bytes);
+      const reader = new ByteReader(order);
+      reader.push(w.toBuffer());
+      const ctx = { ...createParseContext(order), padBinary };
+      return (readValue(reader, { status: 0, userType: 0, ...format }, ctx) as Buffer).toString(
+        'hex',
+      );
+    };
+    const binary4 = { dataType: DataType.VARBINARY, length: 4, userType: 3 };
+    expect(read(binary4, '01', true)).toBe('01000000');
+    expect(read(binary4, '00', true)).toBe('00000000');
+    expect(read(binary4, '01020304', true)).toBe('01020304');
+    expect(read(binary4, '01', false)).toBe('01');
+    // varbinary (usertype 4) is never padded.
+    expect(read({ ...binary4, userType: 4 }, '01', true)).toBe('01');
+    const binary300 = { dataType: DataType.LONGBINARY, length: 300, userType: 3 };
+    expect(read(binary300, '01', true)).toBe(`01${'00'.repeat(299)}`);
+  });
+
   it('rejects UTF-16 data of an odd length', () => {
     const bytes = new ByteWriter(order).u32(3).bytes(Buffer.from('610062', 'hex')).toBuffer();
     expect(() => decodeBytes(order, unichar(20), bytes)).toThrow(

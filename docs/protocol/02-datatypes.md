@@ -399,7 +399,7 @@ Parameters:
   - **Sending:** a VARCHAR **and a LONGCHAR** parameter with length 0 both arrive as NULL (`datalength` NULL; LIVE). To send an empty string, send one space, as FreeTDS does (`FreeTDS/src/tds/data.c:1077-1085`). Document that `''` and `' '` are the same in ASE.
 - **Padding:**
   - A `char(n) NOT NULL` column arrives as CHAR or LONGCHAR, padded with blanks to n **server characters**. With utf8 the padding is still 5 spaces for char(5), not maxlen 10 (LIVE).
-  - A **nullable** char(n) arrives as VARCHAR with trailing blanks **stripped** (`ab`), unless response cap 34 `TDS_RES_NOSTRIPBLANKS` is set, in which case it is padded (`ab   `; LIVE). jConnect sets it, so its nullable char(n), nchar(n) and unichar(n) values come padded and the driver's don't (§6); the differential tests normalise this away (`test/differential/normalise.ts`).
+  - A **nullable** char(n) arrives as VARCHAR with trailing blanks **stripped** (`ab`), unless response cap 34 `TDS_RES_NOSTRIPBLANKS` is set, in which case it is padded (`ab   `; LIVE). jConnect sets it, so its nullable char(n) values come padded and the driver's don't unless `padFixedLength` is set (§6); the differential tests normalise this away (`test/differential/normalise.ts`). Cap 34 doesn't pad a nullable nchar(n) or unichar(n), and jConnect doesn't either (LIVE Dec 2026, 16.0 and 15.7: `'x'` in an nchar(3) and `'y'` in a unichar(3) came back as `x` and `y`; jConnect reports the nchar as varchar). The server pads a nullable `char(n)` to n bytes of the session charset, so a value with characters that take more bytes there than on the server (`'é'` from an iso_1 server to a utf8 session) comes back with fewer blanks than a NOT NULL one, or none (LIVE, 16.0 and 15.7; jConnect's session charset matched the server's there, so its values had the full padding).
   - **Do not pad client-side from maxlen.**
 - **Limits for parameters:**
   - VARCHAR holds ≤255 bytes.
@@ -415,7 +415,7 @@ Parameters:
 These mirror the character types:
 
 - A `binary(n) NOT NULL` column is 0x00-padded (`04 01000000` for `0x01` in binary(4)).
-- A **nullable** binary arrives as VARBINARY with trailing zeros stripped (`01 01`), response cap 34 (NOSTRIPBLANKS) or not. jConnect pads it to n bytes itself (LIVE: the server sent it `01 01` for `0x0100` in a binary(4), and `getBytes` gave `01000000`); the driver gives what was sent.
+- A **nullable** binary arrives as VARBINARY with trailing zeros stripped (`01 01`), response cap 34 (NOSTRIPBLANKS) or not. jConnect pads it to n bytes itself (LIVE: the server sent it `01 01` for `0x0100` in a binary(4), and `getBytes` gave `01000000`); the driver gives what was sent, or pads it to the format's length (usertype 3: n, also for a LONGBINARY binary(300)) under `padFixedLength`. A nullable varbinary has its trailing zeros stripped too (`0x0100` stored as `01`), which no option undoes.
 - A NULL **expression** of a binary type keeps the fixed type: `convert(binary(4), null)` arrives as BINARY with length 0 (LIVE), while `convert(int, null)` arrives as INTN.
 - Length 0 means NULL. An "empty" binary is impossible, because ASE rejects the literal `0x` and stores `0x00` (LIVE).
 - Values over 255 bytes use LONGBINARY (usertypes 3/4); parameters are truncated to 16 384 bytes (LIVE).
@@ -819,7 +819,7 @@ Bit numbers follow spec Tables 10/11 (p.96-104) and `FreeTDS/include/freetds/enu
 | SENSITIVITY / BOUNDARY | 45 / 46 | 31 / 32 | spec: converted to VARCHAR |
 | VOID | 52 | n/a | n/a |
 | column-status byte | 58 COLUMNSTATUS | 38 | **not granted** by ASE 16 |
-| blank-padded nullable char | n/a | **34 NOSTRIPBLANKS** (acknowledged) | without it, trailing blanks are stripped from nullable char(n) |
+| blank-padded nullable char | n/a | **34 NOSTRIPBLANKS** (acknowledged) | without it, trailing blanks are stripped from nullable char(n); asked for under `padFixedLength` (Dec 2026, #139) |
 
 Bit-name disagreements:
 
@@ -831,7 +831,7 @@ Bit-name disagreements:
 
 - **Request:** 10-32, 45, 46, 49, 51, 52, 55, 57, 59, 61-64, 66, 71, 72, 80, 84, 85, 93, 94. Optionally add 95, plus 101 only together with a locator API.
 - **Do not request:** 82 (SINT1), 69/70 (BLOB nchar 8/SCSU), 58.
-- **Response:** set none of the type-suppressing bits. Consider 34 (NOSTRIPBLANKS) only behind an option, because it changes the visible semantics of nullable char columns.
+- **Response:** set none of the type-suppressing bits. 34 (NOSTRIPBLANKS) only behind an option (`padFixedLength`), because it changes the visible semantics of nullable char columns.
 
 Compared with doc 01's spike set, this adds 45, 46, 52, 55, 57, 84 and 85, and **removes 82 (SINT1)**. Bit 50 (BITN) is harmless but never granted. Doc 01 left the 93/94 downgrade and the per-type conversions as open questions (doc 01 §5.4); they are answered in the table above.
 

@@ -175,6 +175,20 @@ export interface ConnectOptions {
    */
   readonly keepAlive?: boolean | { readonly initialDelayMs: number } | undefined;
   /**
+   * Fixed-length values padded to their length, as jConnect gives them: a
+   * nullable `char(n)` with blanks (the server pads it when asked, response
+   * capability 34) and a nullable `binary(n)` with zeros (the driver pads
+   * it). Without it, which is the default and what isql shows, ASE strips
+   * them, since it stores them as `varchar` and `varbinary`; a NOT NULL one
+   * comes padded either way. Nullable `nchar(n)` and `unichar(n)` stay
+   * stripped, as in jConnect (LIVE). The server pads a char to n bytes of
+   * the session charset, so a value with characters that take more bytes
+   * there than in the server's charset (`é` from an iso_1 server to a utf8
+   * session) gets fewer blanks than a NOT NULL one; set `charset` to the
+   * server's for the full padding.
+   */
+  readonly padFixedLength?: boolean | undefined;
+  /**
    * `set textsize`: the most bytes of a text, image or unitext value the
    * server sends. ASE's default, 32768, truncates large values silently.
    * 1 to 2147483647; default 2147483647 (D8). Not 0, which ASE reads as
@@ -291,6 +305,7 @@ export const CONNECT_OPTIONS: OptionNames<ConnectOptions> = {
   requestTimeoutMs: true,
   cancelTimeoutMs: true,
   keepAlive: true,
+  padFixedLength: true,
   textSize: true,
   session: true,
   rowMode: true,
@@ -349,6 +364,7 @@ export function resolveConfig(
   checkOptionalString('language', options.language);
   checkObject('session', session);
   checkKnownOptions('session', session, SESSION_OPTIONS);
+  checkOptionalBoolean('padFixedLength', options.padFixedLength);
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
   checkOptionalBoolean('session.chained', session.chained);
   checkOptionalBoolean('session.ansiNull', session.ansiNull);
@@ -404,6 +420,7 @@ export function resolveConfig(
     requestTimeoutMs,
     cancelTimeoutMs,
     keepAliveDelayMs: keepAliveDelay(options.keepAlive ?? true),
+    padFixedLength: options.padFixedLength ?? false,
     signal: options.signal === undefined ? undefined : checkSignal(options.signal),
     socket: options.socket,
     tls,
