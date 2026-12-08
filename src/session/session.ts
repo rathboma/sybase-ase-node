@@ -782,6 +782,7 @@ export class Session {
     const resultOf = (collected: QueryResult<never>): BatchResult => ({
       ...collected,
       rowCounts: tracker.rowCounts,
+      statementCounts: tracker.rowCounts,
       rowsRun: tracker.rowCounts.length,
       rowErrors: tracker.rowErrors,
     });
@@ -812,7 +813,13 @@ export class Session {
           // error), or the error itself when it has none (destroy(mine)).
           throw new AseError(error.code, error.message, {
             cause: error.cause ?? error,
-            partial: resultOf({ resultSets: [], rows: [], rowCounts: [], messages: [] }),
+            partial: resultOf({
+              resultSets: [],
+              rows: [],
+              rowCounts: [],
+              statementCounts: [],
+              messages: [],
+            }),
           });
         }
         throw error;

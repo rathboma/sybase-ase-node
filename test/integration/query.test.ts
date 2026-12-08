@@ -90,6 +90,27 @@ describeIntegration('query()', () => {
     expect(error.partial?.resultSets).toEqual([]);
   });
 
+  it("a trigger's counts are in rowCounts, not in statementCounts; done events say which", async () => {
+    const conn = await connection();
+    const t = `trg_${process.pid}_${Math.floor(Math.random() * 1e6)}`;
+    await conn.query(`create table ${t}_a (i int)
+      create table ${t}_b (i int)
+      insert ${t}_b values (1) insert ${t}_b values (2) insert ${t}_b values (3)`);
+    try {
+      await conn.query(`create trigger ${t}_t on ${t}_a for insert as update ${t}_b set i = i + 1`);
+      const result = await conn.query(`insert ${t}_a values (1)`);
+      expect(result.rowCounts).toEqual([3, 1]);
+      expect(result.statementCounts).toEqual([1]);
+      const tokens: string[] = [];
+      for await (const event of conn.execute(`insert ${t}_a values (2)`)) {
+        if (event.kind === 'done') tokens.push(`${event.token} ${event.rowCount}`);
+      }
+      expect(tokens).toEqual(['DONEINPROC 3', 'DONE 1']);
+    } finally {
+      await conn.query(`drop table ${t}_a drop table ${t}_b`);
+    }
+  });
+
   it('DML row counts, and none for DDL', async () => {
     const conn = await connection();
     const result = await conn.query(

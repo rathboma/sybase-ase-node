@@ -1193,7 +1193,15 @@ function waitOptions(
 
 /** The result of a batch of no rows: nothing to send. */
 function emptyBatch(): BatchResult {
-  return { resultSets: [], rows: [], rowCounts: [], rowsRun: 0, rowErrors: [], messages: [] };
+  return {
+    resultSets: [],
+    rows: [],
+    rowCounts: [],
+    statementCounts: [],
+    rowsRun: 0,
+    rowErrors: [],
+    messages: [],
+  };
 }
 
 /**

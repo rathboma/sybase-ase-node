@@ -153,6 +153,7 @@ export class ResponseReader {
         const count = rowCount(token);
         this.sink.done({
           kind: 'done',
+          token: token.type,
           ...(count !== undefined && { rowCount: count }),
           more: hasMore(token),
           error,
@@ -261,6 +262,7 @@ export class ResponseReader {
 export class ResultCollector implements ResultSink {
   private readonly resultSets: ResultSet<unknown>[] = [];
   private readonly rowCounts: number[] = [];
+  private readonly statementCounts: number[] = [];
   private rows: unknown[] | undefined;
   private status: number | undefined;
   /**
@@ -307,7 +309,10 @@ export class ResultCollector implements ResultSink {
   }
 
   done(done: DoneEvent): void {
-    if (done.rowCount !== undefined) this.rowCounts.push(done.rowCount);
+    if (done.rowCount !== undefined) {
+      this.rowCounts.push(done.rowCount);
+      if (done.token !== 'DONEINPROC') this.statementCounts.push(done.rowCount);
+    }
     if (this.firstRows !== undefined) this.inFirst = false;
     this.afterCompute = false;
   }
@@ -327,6 +332,7 @@ export class ResultCollector implements ResultSink {
       resultSets,
       rows: (this.firstRows ?? []) as R[],
       rowCounts: this.rowCounts,
+      statementCounts: this.statementCounts,
       messages,
       ...(this.status !== undefined && { returnStatus: this.status }),
     };

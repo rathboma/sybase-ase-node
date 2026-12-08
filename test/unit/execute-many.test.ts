@@ -68,6 +68,7 @@ describe('executeMany()', () => {
       resultSets: [],
       rows: [],
       rowCounts: [1, 1, 1],
+      statementCounts: [1, 1, 1],
       rowsRun: 3,
       rowErrors: [],
       messages: [],
@@ -113,6 +114,7 @@ describe('executeMany()', () => {
     const conn = await open(server);
     expect(await conn.executeMany('insert t values (?)', [])).toMatchObject({
       rowCounts: [],
+      statementCounts: [],
       rowsRun: 0,
     });
     expect(sent(server)).toEqual([]);

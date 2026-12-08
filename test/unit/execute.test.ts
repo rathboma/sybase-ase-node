@@ -75,6 +75,7 @@ describe('execute()', () => {
     expect(events[8]).toEqual({ kind: 'row', resultSet: 1, row: { a: 1 } });
     expect(events.at(-1)).toEqual({
       kind: 'done',
+      token: 'DONE',
       rowCount: 1,
       more: false,
       error: false,
@@ -336,7 +337,7 @@ describe("errors: 'report'", () => {
     }
     expect(events).toEqual([
       { kind: 'message', message: expect.objectContaining({ number: 50000 }) },
-      { kind: 'done', more: false, error: true, inTransaction: false },
+      { kind: 'done', token: 'DONE', more: false, error: true, inTransaction: false },
     ]);
     await conn.close();
   });

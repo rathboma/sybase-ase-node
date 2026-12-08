@@ -139,13 +139,13 @@ describe('ExecutionStream events', () => {
       { kind: 'columns', resultSet: 0, columns: [expect.objectContaining({ name: 'a' })] },
       { kind: 'row', resultSet: 0, row: { a: 1 } },
       { kind: 'row', resultSet: 0, row: { a: 2 } },
-      { kind: 'done', rowCount: 2, more: true, error: false, inTransaction: false },
+      { kind: 'done', token: 'DONE', rowCount: 2, more: true, error: false, inTransaction: false },
       { kind: 'message', message: expect.objectContaining({ message: 'hi', severity: 10 }) },
-      { kind: 'done', more: true, error: false, inTransaction: false },
+      { kind: 'done', token: 'DONE', more: true, error: false, inTransaction: false },
       { kind: 'returnStatus', value: 7 },
       { kind: 'columns', resultSet: 1, columns: [expect.objectContaining({ name: 'a' })] },
       { kind: 'row', resultSet: 1, row: { a: 1 } },
-      { kind: 'done', rowCount: 1, more: false, error: false, inTransaction: true },
+      { kind: 'done', token: 'DONE', rowCount: 1, more: false, error: false, inTransaction: true },
     ]);
     // The events carried it: an iterator's execution keeps the errors only.
     expect(execution.messages).toEqual([]);
@@ -166,7 +166,7 @@ describe('ExecutionStream events', () => {
         compute: { id: 1, by: [] },
       },
       { kind: 'row', resultSet: 1, row: { 'sum(a)': 3 } },
-      { kind: 'done', rowCount: 3, more: false, error: false, inTransaction: false },
+      { kind: 'done', token: 'DONE', rowCount: 3, more: false, error: false, inTransaction: false },
     ]);
   });
 
@@ -237,7 +237,7 @@ describe('ExecutionStream events', () => {
     const third = iterator.next();
     push(doneBytes('le', COUNT, 1));
     execution.end();
-    expect((await third).value).toMatchObject({ kind: 'done', rowCount: 1 });
+    expect((await third).value).toMatchObject({ kind: 'done', token: 'DONE', rowCount: 1 });
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
   });
