@@ -271,6 +271,7 @@ export class Session {
       context: {
         ...createParseContext(config.byteOrder),
         decodeText: this.charsets.current.decode,
+        padBinary: config.padFixedLength,
       },
       ...(debug !== undefined && {
         onSkip: ({ name, code, length }) => {

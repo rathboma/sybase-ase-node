@@ -44,6 +44,11 @@ export interface ParseContext {
    * result set and clears them.
    */
   altFormats: Map<number, AltFormat>;
+  /**
+   * Pad a nullable binary(n) (VARBINARY or LONGBINARY of usertype 3) with
+   * zeros to its format's length, as jConnect does (`padFixedLength`).
+   */
+  padBinary: boolean;
 }
 
 /**
@@ -61,6 +66,7 @@ export function createParseContext(
     paramFormat: undefined,
     rowFormat: undefined,
     altFormats: new Map(),
+    padBinary: false,
   };
 }
 

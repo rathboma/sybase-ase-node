@@ -72,6 +72,8 @@ export const MAX_DECLARED_LENGTH = 0x7fff_ffff;
  * usertype (100 and up), but one based on univarchar arrived as 35 (LIVE).
  */
 export const UserType = {
+  /** binary(n): a nullable one arrives as VARBINARY or LONGBINARY with usertype 3. */
+  BINARY: 3,
   TEXT: 19,
   IMAGE: 20,
   UNICHAR: 34,

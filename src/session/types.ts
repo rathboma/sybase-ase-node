@@ -51,6 +51,8 @@ export interface SessionConfig {
   readonly cancelTimeoutMs: number;
   /** TCP keepalive probes after this long idle; `undefined` for none. */
   readonly keepAliveDelayMs: number | undefined;
+  /** Ask the server to pad nullable char(n) (response capability 34), and pad nullable binary(n). */
+  readonly padFixedLength: boolean;
   readonly signal: AbortSignal | undefined;
   readonly socket: SocketFactory | undefined;
   /** TLS over the stream, from its first byte, with these options; `undefined` for none. */
