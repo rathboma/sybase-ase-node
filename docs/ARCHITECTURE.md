@@ -664,6 +664,7 @@ src/
   index.ts  connection.ts  pool.ts  config.ts  url.ts (sybase:// connection URLs)  errors.ts  result.ts
   diagnostics.ts (debug events, tracing)  debug.ts (sybase-ase-node/debug)
   util.ts (noop, errorMessage, plural: pure, so any layer may import it)
+  timeout.ts (within(): the driver's own bounded waits)  pool/ (DeferredExecution)
   protocol/ bytes/ packet.ts packet-reader.ts packet-writer.ts tokens/ requests/ login/ capabilities.ts
   types/    charset/  sql/  session/  transport/
 test/

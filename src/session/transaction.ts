@@ -10,7 +10,7 @@
 
 import { AseError, ServerError } from '../errors.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
-import type { SessionAccess } from './access.ts';
+import { type SessionAccess, tryLive } from './access.ts';
 import type { Session, WaitOptions } from './session.ts';
 
 /**
@@ -450,7 +450,7 @@ async function runIn<C, T>(
  * pool's reset rolls back). Never throws.
  */
 async function undo(access: SessionAccess, savepoint: string | undefined): Promise<void> {
-  const session = owned(access);
+  const session = tryLive(access);
   if (session === undefined) return;
   if (savepoint !== undefined) {
     try {
@@ -464,10 +464,10 @@ async function undo(access: SessionAccess, savepoint: string | undefined): Promi
     }
   }
   try {
-    if (owned(access) === undefined) return;
+    if (tryLive(access) === undefined) return;
     await run(session, () => rollbackSql(session));
   } catch (error) {
-    if (owned(access) !== undefined && session.state !== 'closed') {
+    if (tryLive(access) !== undefined && session.state !== 'closed') {
       session.destroy(
         new AseError(
           'ETRANSACTION',
@@ -476,14 +476,5 @@ async function undo(access: SessionAccess, savepoint: string | undefined): Promi
         ),
       );
     }
-  }
-}
-
-/** The session, while the connection can still be used through `access`. */
-function owned(access: SessionAccess): Session | undefined {
-  try {
-    return access.live();
-  } catch {
-    return undefined;
   }
 }

@@ -2,7 +2,7 @@
 // of the session, what they produce, and how they word an error.
 
 import type { Charset } from '../../charset/index.ts';
-import { AseError } from '../../errors.ts';
+import { AseError, reworded } from '../../errors.ts';
 import type { ByteOrder } from '../../protocol/bytes/byte-reader.ts';
 import type { TypeInfo } from '../datatypes.ts';
 import type { ParamTypeName, ResolvedType } from '../param-types.ts';
@@ -97,7 +97,7 @@ export function withPrefix<T>(prefix: string, encode: () => T): T {
     return encode();
   } catch (error) {
     if (!(error instanceof AseError)) throw error;
-    throw new AseError(error.code, `${prefix}: ${error.message}`, { cause: error });
+    throw reworded(error, (message) => `${prefix}: ${message}`);
   }
 }
 

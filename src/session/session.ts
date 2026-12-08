@@ -4,7 +4,6 @@
 // the bytes.
 
 import type { Duplex } from 'node:stream';
-import { setTimeout as delay } from 'node:timers/promises';
 import { emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import { type Capabilities, RequestCapability } from '../protocol/capabilities.ts';
@@ -32,6 +31,7 @@ import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
+import { within } from '../timeout.ts';
 import { Transport } from '../transport/transport.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
 import { DEFAULT_TYPE_MAPPING } from '../types/type-options.ts';
@@ -107,7 +107,11 @@ interface BatchHooks {
   proceed(index: number): boolean;
 }
 
-/** What {@link Session.runSql} produced, for tests: the response's tokens and messages. */
+/**
+ * What {@link Session.runSql} produced, for tests: the response's tokens and messages.
+ *
+ * @internal
+ */
 export interface SqlResponse {
   readonly tokens: readonly Token[];
   readonly messages: readonly ServerMessage[];
@@ -500,6 +504,8 @@ export class Session {
   /**
    * {@link own}, keeping the response's tokens and messages: for tests,
    * which look at the wire's datatypes and messages.
+   *
+   * @internal
    */
   async runSql(sql: string): Promise<SqlResponse> {
     const tokens: Token[] = [];
@@ -1037,15 +1043,8 @@ export class Session {
   private async logout(): Promise<void> {
     if (this.currentState === 'closed') return;
     this.setState('closing');
-    // Each wait's timer is cleared once the wait is over.
-    const after = async <T>(ms: number, wait: Promise<T>): Promise<T | typeof LATE> => {
-      const timer = new AbortController();
-      try {
-        return await Promise.race([wait, delay(ms, LATE, { signal: timer.signal })]);
-      } finally {
-        timer.abort();
-      }
-    };
+    const after = <T>(ms: number, wait: Promise<T>): Promise<T | typeof LATE> =>
+      within(ms, wait, () => LATE);
     try {
       const answer = this.exchange(PacketType.NORMAL, encodeLogout());
       // Left waiting when the server is silent: the destroy below rejects it.

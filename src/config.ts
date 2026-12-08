@@ -273,11 +273,11 @@ export type TlsOptions = Omit<
   'host' | 'port' | 'path' | 'socket' | 'secureContext'
 >;
 
-export const DEFAULT_PORT = 5000;
-export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-export const DEFAULT_CANCEL_TIMEOUT_MS = 5000;
+const DEFAULT_PORT = 5000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_CANCEL_TIMEOUT_MS = 5000;
 /** How long a connection is idle before `keepAlive: true` starts probing. */
-export const DEFAULT_KEEP_ALIVE_DELAY_MS = 30_000;
+const DEFAULT_KEEP_ALIVE_DELAY_MS = 30_000;
 /** The longest delay a timer takes: 2^31 - 1 ms, some 24 days. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The largest `set textsize`: 2^31 - 1. */

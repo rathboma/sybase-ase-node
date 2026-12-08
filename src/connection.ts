@@ -13,7 +13,7 @@ import {
   resolveConfig,
 } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
-import { AseError, isAseError, ServerError, type ServerMessage } from './errors.ts';
+import { AseError, isAseError, reworded, ServerError, type ServerMessage } from './errors.ts';
 import { PreparedStatement } from './prepared.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
@@ -632,13 +632,7 @@ export class Connection extends EventEmitter<ConnectionEvents> {
         if (index === 0) text = statement.sql;
         return statement.params.map(boundInput);
       } catch (error) {
-        if (error instanceof AseError) {
-          throw new AseError(error.code, `row ${index}: ${error.message}`, { cause: error });
-        }
-        if (error instanceof TypeError) {
-          throw new TypeError(`row ${index}: ${error.message}`, { cause: error });
-        }
-        throw error;
+        throw reworded(error, (message) => `row ${index}: ${message}`);
       }
     });
     const request: BatchRequest = { sql: text, rows: bound, ...resultOptions };

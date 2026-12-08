@@ -180,6 +180,41 @@ for (const [cls, name] of [
   });
 }
 
+/**
+ * `error` again with its message changed by `reword` (a prefix saying
+ * which row or parameter, a note on what happened before): a new error of
+ * the same kind, with the same code and fields, `cause: error`, as `error`
+ * may be shared. Works on an `AseError`, a `ServerError` and a
+ * `TypeError`; anything else is returned as it is.
+ */
+export function reworded(error: unknown, reword: (message: string) => string): unknown {
+  if (error instanceof ServerError) {
+    const { number, severity, state, procedure, line, server, sqlState } = error;
+    const { code, messages, partial, row } = error;
+    return new ServerError(
+      {
+        number,
+        severity,
+        state,
+        line,
+        message: reword(error.message),
+        ...(procedure !== undefined && { procedure }),
+        ...(server !== undefined && { server }),
+        ...(sqlState !== undefined && { sqlState }),
+      },
+      { code, messages, partial, row, cause: error },
+    );
+  }
+  if (error instanceof AseError) {
+    return new AseError(error.code, reword(error.message), {
+      cause: error,
+      partial: error.partial,
+    });
+  }
+  if (error instanceof TypeError) return new TypeError(reword(error.message), { cause: error });
+  return error;
+}
+
 /** True for any error from this driver, whichever copy of the package made it. */
 export function isAseError(value: unknown): value is AseError {
   // Any class name: a newer copy may brand subclasses this one doesn't know.

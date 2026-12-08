@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AseError, isAseError, ServerError, type ServerMessage } from '../../src/errors.ts';
+import {
+  AseError,
+  isAseError,
+  reworded,
+  ServerError,
+  type ServerMessage,
+} from '../../src/errors.ts';
 
 const loginFailed: ServerMessage = {
   number: 4002,
@@ -118,5 +124,40 @@ describe('across two copies of the package', () => {
     expect(retryable).toBeInstanceOf(AseError);
     expect(isAseError(retryable)).toBe(true);
     expect(new AseError('ETIMEOUT', 'x')).not.toBeInstanceOf(RetryableError);
+  });
+});
+
+describe('reworded', () => {
+  const prefix = (message: string): string => `row 2: ${message}`;
+
+  it('a ServerError: same kind, code and fields, the message changed, the original as cause', () => {
+    const partial = { resultSets: [], rowCounts: [], rowsAffected: -1, messages: [] } as never;
+    const original = new ServerError(missingTable, {
+      code: 'ESERVER',
+      messages: [loginFailed, missingTable],
+      partial,
+      row: 2,
+    });
+    const error = reworded(original, prefix) as ServerError;
+    expect(error).toBeInstanceOf(ServerError);
+    expect(error.message).toBe('row 2: nope_t not found.');
+    expect(error.cause).toBe(original);
+    expect(error.number).toBe(208);
+    expect(error.procedure).toBe('p');
+    expect(error.messages).toEqual([loginFailed, missingTable]);
+    expect(error.partial).toBe(partial);
+    expect(error.row).toBe(2);
+  });
+
+  it('an AseError keeps its code and partial; a TypeError stays one; others pass as they are', () => {
+    const partial = { resultSets: [] } as never;
+    const ase = reworded(new AseError('EPARAM', 'bad', { partial }), prefix) as AseError;
+    expect(ase).toMatchObject({ code: 'EPARAM', message: 'row 2: bad' });
+    expect(ase.partial).toBe(partial);
+    const type = reworded(new TypeError('no'), prefix);
+    expect(type).toBeInstanceOf(TypeError);
+    expect((type as TypeError).message).toBe('row 2: no');
+    const other = new RangeError('x');
+    expect(reworded(other, prefix)).toBe(other);
   });
 });
