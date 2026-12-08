@@ -738,8 +738,15 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     freeze: () => void,
   ): Promise<void> {
     if (member.holder === holder) member.holder = undefined;
-    // The holder's requests are its own: they finish first, and its handle shows their outcome.
+    // The holder's requests are its own: they finish first, and its handle
+    // shows their outcome. But its executions won't be read now: one that
+    // fills is cancelled rather than hold the connection for good (D50).
+    member.session.abandonUnread(
+      new AseError('ECLOSED', 'the connection was released before this execution was read'),
+      true,
+    );
     await member.session.drain();
+    member.session.keepUnread();
     freeze();
     return this.reset(member);
   }
@@ -963,7 +970,9 @@ export class PooledConnection extends Connection {
    * Gives the connection back to the pool, which resets it ({@link
    * ReleaseMode}) once the requests made on it have finished, and hands
    * it out again. Make no request on it after; one still running holds
-   * it until it ends, and an execution left unread for good. Resolves
+   * it until it ends. An `execute()` not read to the end, read or not, is
+   * cancelled once it fills (`highWaterMark`), and reading on fails with
+   * `ECLOSED`: the holder has let go of it (D50). Resolves
    * once the connection is back in the pool, or closed if it couldn't be
    * reset; never rejects. Calling it again does nothing more.
    */

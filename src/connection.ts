@@ -823,7 +823,9 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * An `execute()` left unread (never iterated, no `rows()` or
    * `collect()`) doesn't hold it: once it fills (`highWaterMark`) it is
    * cancelled, and reading it fails with `ECLOSED`. One being read, and a
-   * request that is running, are waited for.
+   * request that is running, are waited for: so is an iterator dropped
+   * part-way without `break` or `return()`, which can't be told from a
+   * slow reader. Leave a loop with `break`, or cancel the execution.
    */
   close(): Promise<void> {
     const session = tryLive(this.access);

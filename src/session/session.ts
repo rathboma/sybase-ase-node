@@ -217,6 +217,8 @@ export class Session {
   private closing: Promise<void> | undefined;
   /** Set by {@link abandonUnread}: what an execution that would pause fails with. */
   private unreadReason: AseError | undefined;
+  /** Set by {@link abandonUnread}: executions a reader has taken are abandoned too. */
+  private abandonClaimed = false;
   private readonly closed = Promise.withResolvers<void>();
   /** Why the session closed, once it has: `undefined` after `close()` or a `destroy()` without reason. */
   private closeReason: AseError | undefined;
@@ -905,11 +907,11 @@ export class Session {
         this.transport.pause();
         // The server only waits on TCP now: its time is what counts (D51).
         deadline?.pause();
-        // Left unread when the connection is closing: nobody will read it
-        // now (D50), so cancel it rather than wait. Not from inside the
-        // push that paused it. A reader that has it is waited for.
+        // Left unread when the connection is closing or going back to its
+        // pool: nobody will read it now (D50), so cancel it rather than
+        // wait. Not from inside the push that paused it.
         const reason = this.unreadReason;
-        if (reason !== undefined && !execution.claimed) {
+        if (reason !== undefined && (this.abandonClaimed || !execution.claimed)) {
           queueMicrotask(() => void execution.abort(reason));
         }
       },
@@ -1094,14 +1096,27 @@ export class Session {
    * it, `rows()`, `collect()`) is cancelled with `reason` once it fills
    * (`highWaterMark`) instead of pausing the connection, and the one paused
    * so now is cancelled at once (D50): the connection is closing, nobody
-   * will read it, and waiting would hold the close for good. Executions
-   * being read, and requests running or queued, go on as usual.
+   * will read it, and waiting would hold the close for good. With
+   * `claimed`, so is one a reader has taken: a pool's `release()`, whose
+   * holder has let go of the connection, can't tell a reader dropped
+   * part-way (an iterator neither finished nor returned) from a slow one.
+   * `close()` waits for readers (D50). Requests running or queued go on as
+   * usual. {@link keepUnread} undoes it.
    */
-  abandonUnread(reason: AseError): void {
+  abandonUnread(reason: AseError, claimed = false): void {
     this.unreadReason ??= reason;
+    this.abandonClaimed ||= claimed;
     const turn = this.current;
     const inFlight = turn !== undefined && this.pending?.turn === turn;
-    if (inFlight && turn.paused && turn.unread()) void turn.cancel(this.unreadReason);
+    if (inFlight && turn.paused && (this.abandonClaimed || turn.unread())) {
+      void turn.cancel(this.unreadReason);
+    }
+  }
+
+  /** Executions pause again for their readers: undoes {@link abandonUnread} (a pooled session handed out again). */
+  keepUnread(): void {
+    this.unreadReason = undefined;
+    this.abandonClaimed = false;
   }
 
   /**

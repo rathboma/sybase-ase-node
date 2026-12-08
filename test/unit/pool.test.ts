@@ -191,6 +191,37 @@ describe('acquire() and release()', () => {
     });
   });
 
+  it.each([
+    ['left unread', false],
+    ['dropped part-way', true],
+  ])('release() cancels an execute() %s, and the slot comes back', async (_, started) => {
+    const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
+    const many = (statement: string): Buffer[] | undefined =>
+      statement === 'select 3000'
+        ? [
+            rowFmt2Bytes('le', A),
+            ...Array.from({ length: 3000 }, (_, i) => rowBytes('le', A, [i])),
+            doneBytes('le', DoneStatus.COUNT, 3000),
+          ]
+        : undefined;
+    const { pool, made } = fakePool({ max: 1 }, () => transactional(undefined, { extra: many }));
+    const conn = await pool.acquire();
+    const execution = conn.execute('select 3000', undefined, { highWaterMark: 10 });
+    const rows = execution.rows()[Symbol.asyncIterator]();
+    if (started) await rows.next();
+    while (made[0]?.server.stream.isPaused() !== true) await sleep(1);
+    await conn.release();
+    expect(sent(made[0]?.server as FakeServer)).toContain('ATTN');
+    expect(await rejection(drain(rows))).toMatchObject({
+      code: 'ECLOSED',
+      message: 'the connection was released before this execution was read',
+    });
+    // The slot is free: the next holder gets the same session.
+    expect((await pool.query('select 1')).rowCounts).toBeDefined();
+    expect(made).toHaveLength(1);
+    await pool.end();
+  });
+
   it('end() in the same tick as pool.execute() cancels it too', async () => {
     const A: ResultColumn[] = [{ name: 'a', type: 'int' }];
     const many = (statement: string): Buffer[] | undefined =>
@@ -949,3 +980,8 @@ describe('execute(), failing as it is handed its connection', () => {
     await pool.end();
   });
 });
+
+/** Reads an iterator to its end. */
+async function drain(iterator: AsyncIterator<unknown>): Promise<void> {
+  while (!(await iterator.next()).done);
+}
