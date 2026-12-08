@@ -31,12 +31,12 @@ import {
   checkFunction,
   checkProcedureArgs,
   checkSql,
-  executeInto,
   isolationOf,
   PROCEDURE_OPTIONS,
   resultOptionsOf,
 } from './connection.ts';
 import { AseError } from './errors.ts';
+import { DeferredExecution } from './pool/deferred-execution.ts';
 import type {
   BatchOptions,
   BatchResult,
@@ -49,10 +49,10 @@ import type {
   TransactionOptions,
 } from './result.ts';
 import { abortError, onAbort } from './session/abort.ts';
-import { DEFAULT_HIGH_WATER_MARK, ExecutionStream } from './session/execution.ts';
+import { ExecutionStream } from './session/execution.ts';
 import { openSession } from './session/open.ts';
 import type { ProcedureParams } from './session/procedure.ts';
-import type { ResultOptions, Session, SessionConfig } from './session/session.ts';
+import type { Session, SessionConfig } from './session/session.ts';
 import { resetSession } from './session/transaction.ts';
 import type { Params } from './sql/placeholders.ts';
 import type { Statement } from './sql/statement.ts';
@@ -527,38 +527,17 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
-    let resolved: ResultOptions;
+    let signal: AbortSignal | undefined;
     try {
       checkSql(sql, params);
-      resolved = resultOptionsOf(options, this.config.session.types);
+      ({ signal } = resultOptionsOf(options, this.config.session.types));
     } catch (error) {
       return ExecutionStream.failed<R>(error);
     }
-    const {
-      rowMode = this.config.session.rowMode,
-      highWaterMark = DEFAULT_HIGH_WATER_MARK,
-      errors = 'throw',
-      signal,
-    } = resolved;
-    // The execution is the caller's at once; the session it runs on comes
-    // later. Until then a cancel (the signal's too) stops waiting for a
-    // connection, and the request is never sent.
-    const waiting = new AbortController();
-    const execution = new ExecutionStream<R>(
-      { rowMode, highWaterMark, errors },
-      {
-        pause: noop,
-        resume: noop,
-        cancel: (reason) => {
-          waiting.abort(reason);
-          return undefined;
-        },
-      },
-    );
-    if (signal !== undefined) execution.watch(signal);
-    this.acquire({ signal: waiting.signal }).then(
+    const execution = new DeferredExecution<R>(signal);
+    this.acquire({ signal: execution.waiting }).then(
       (connection) => {
-        if (waiting.signal.aborted) {
+        if (execution.waiting.aborted) {
           void connection.release();
           return;
         }
@@ -567,13 +546,14 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
         if (this.ended) this.abandon(connection);
         // Back as soon as the connection is done with the request, read or
         // not: what the reader hasn't taken yet waits in the execution.
-        // The reading's end waits for it, so a caller that read it finds it
-        // free: held first, as the call below may fail the execution at once.
-        execution.holdReadingUntil(execution.settled.then(() => connection.release()));
-        executeInto<R>(connection, sql, params, options, execution);
+        const running = connection.executeForPool<R>(sql, params, options);
+        execution.start(
+          running,
+          running.settled.then(() => connection.release()),
+        );
       },
       (error: unknown) => {
-        if (!waiting.signal.aborted) execution.fail(error);
+        if (!execution.waiting.aborted) execution.fail(error);
       },
     );
     return execution;
@@ -983,6 +963,19 @@ export class PooledConnection extends Connection {
   constructor(session: Session, giveBack: (freeze: () => void) => Promise<void>) {
     super(session, false);
     this.giveBack = giveBack;
+  }
+
+  /**
+   * `pool.execute()`'s request: {@link Connection.execute}, as the stream it is.
+   *
+   * @internal
+   */
+  executeForPool<R>(
+    sql: string | Statement,
+    params: Params | undefined,
+    options: RequestOptions | undefined,
+  ): ExecutionStream<R> {
+    return this.stream<R>(sql, params, options);
   }
 
   override get state(): ConnectionState {

@@ -20,7 +20,6 @@ import type {
   RowEvent,
   RowMode,
 } from '../result.ts';
-import { noop } from '../util.ts';
 import { abortError, onAbort } from './abort.ts';
 import { type OutputParam, ResponseReader, ResultCollector } from './response.ts';
 
@@ -53,13 +52,20 @@ export interface ExecutionOptions<R, T extends QueryResult<R> = QueryResult<R>> 
 }
 
 /** Who reads the execution: its async iterator, `rows()`, or `collect()`. */
-type Consumer = 'iterator' | 'rows' | 'collect';
+export type Consumer = 'iterator' | 'rows' | 'collect';
 
 const CONSUMERS: Record<Consumer, string> = {
   iterator: 'as an async iterable',
   rows: 'with rows()',
   collect: 'with collect()',
 };
+
+/** What reading an execution a second time throws: it is already read by `consumer`. */
+export function readingTwice(consumer: Consumer): TypeError {
+  return new TypeError(
+    `this Execution is already being read ${CONSUMERS[consumer]}: it can be read only once`,
+  );
+}
 
 interface Waiter {
   resolve(result: IteratorResult<unknown> | Promise<IteratorResult<unknown>>): void;
@@ -81,7 +87,7 @@ const NO_CONTROL: ExecutionControl = {
  */
 export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> implements Execution<R> {
   private readonly options: ExecutionOptions<R, T>;
-  private control: ExecutionControl;
+  private readonly control: ExecutionControl;
   private readonly reader: ResponseReader;
   /** Waiting events, from {@link head} on; taken ones are cleared. */
   private queue: (ResultEvent<R> | undefined)[] = [];
@@ -109,8 +115,6 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
   /** The iterator has ended (done, thrown or returned): it has nothing more to give. */
   private finished = false;
   private readonly over = Promise.withResolvers<void>();
-  /** What the end of the reading waits for besides the request: {@link holdReadingUntil}. */
-  private holding: Promise<void> | undefined;
 
   constructor(options: ExecutionOptions<R, T>, control: ExecutionControl) {
     this.options = options;
@@ -149,6 +153,18 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
     return execution;
   }
 
+  /**
+   * The execution `start` makes, or one that failed with what it threw:
+   * the public `execute()` methods throw nothing, their reading fails.
+   */
+  static attempt<R>(start: () => ExecutionStream<R>): ExecutionStream<R> {
+    try {
+      return start();
+    } catch (error) {
+      return ExecutionStream.failed<R>(error);
+    }
+  }
+
   get messages(): readonly ServerMessage[] {
     return this.reader.messages;
   }
@@ -167,36 +183,6 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
   }
 
   // The session's side.
-
-  /**
-   * Hands an execution made before its request had a connection (`pool.execute()`)
-   * to the session that runs it: from now on `control` pauses, resumes and
-   * cancels it. Until then, the control it was made with stands in.
-   */
-  attach(control: ExecutionControl): void {
-    this.control = control;
-  }
-
-  /**
-   * The reading ends (the loop's last step, `collect()`, `cancel()`, leaving
-   * the loop) only once `promise` has settled too: a pooled execution's
-   * connection going back to the pool, so a caller that has read it to
-   * the end finds the connection free.
-   */
-  holdReadingUntil(promise: Promise<void>): void {
-    this.holding = promise.then(noop, noop);
-  }
-
-  /** `value`, once whatever {@link holdReadingUntil} named has settled. */
-  private held<V>(value: V): Promise<V> {
-    return this.holding === undefined ? Promise.resolve(value) : this.holding.then(() => value);
-  }
-
-  /** Rejects with `error`, once whatever {@link holdReadingUntil} named has settled. */
-  private async heldThrow(error: unknown): Promise<never> {
-    if (this.holding !== undefined) await this.holding;
-    throw error;
-  }
 
   /**
    * Cancels the execution when `signal` aborts, at once if it already
@@ -267,10 +253,7 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
       // listeners included: what they throw rejects, as a promise should.
       return Promise.reject(error);
     }
-    return collecting.then(
-      (result) => this.held(result),
-      (error: unknown) => this.heldThrow(error),
-    );
+    return collecting;
   }
 
   private startCollecting(): Promise<T> {
@@ -306,8 +289,7 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
   }
 
   cancel(): Promise<void> {
-    const stopping = this.abort(new AseError('ECANCEL', 'the request was cancelled'));
-    return this.holding === undefined ? stopping : stopping.then(() => this.held(undefined));
+    return this.abort(new AseError('ECANCEL', 'the request was cancelled'));
   }
 
   /**
@@ -362,12 +344,7 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
 
   private iterator<T>(): AsyncIterableIterator<T> {
     const next = (): Promise<IteratorResult<T>> => this.next() as Promise<IteratorResult<T>>;
-    const stop = async (): Promise<IteratorResult<T>> => {
-      const step = (await this.stop()) as IteratorResult<T>;
-      // A pooled execution: the cancel, then the connection back, first.
-      if (this.holding !== undefined) await this.held(undefined);
-      return step;
-    };
+    const stop = (): Promise<IteratorResult<T>> => this.stop() as Promise<IteratorResult<T>>;
     return {
       next,
       return: stop,
@@ -383,11 +360,7 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
   }
 
   private claim(consumer: Consumer): void {
-    if (this.consumer !== undefined) {
-      throw new TypeError(
-        `this Execution is already being read ${CONSUMERS[this.consumer]}: it can be read only once`,
-      );
-    }
+    if (this.consumer !== undefined) throw readingTwice(this.consumer);
     this.consumer = consumer;
   }
 
@@ -414,7 +387,7 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
     this.finished = true;
     this.release();
     const error = this.endError();
-    return error === undefined ? this.held(DONE) : this.heldThrow(error);
+    return error === undefined ? Promise.resolve(DONE) : Promise.reject(error);
   }
 
   /** The iterators' return(): `break` in `for await`. Cancels the request if it is still going. */
@@ -481,10 +454,9 @@ export class ExecutionStream<R, T extends QueryResult<R> = QueryResult<R>> imple
     this.finished = true;
     this.release();
     const error = this.endError();
-    // The end of the reading: once what it is held for has settled.
-    if (error === undefined) first?.resolve(this.held(DONE));
-    else first?.resolve(this.heldThrow(error));
-    for (const waiter of rest) waiter.resolve(this.held(DONE));
+    if (error === undefined) first?.resolve(DONE);
+    else first?.reject(error);
+    for (const waiter of rest) waiter.resolve(DONE);
   }
 
   /** What the iterator ends with: the failure, or the server's error unless reporting errors. */
