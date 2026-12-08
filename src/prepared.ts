@@ -208,11 +208,7 @@ export class PreparedStatement implements AsyncDisposable {
   ): Execution<R>;
   execute<R = Row>(params?: Params, options?: RequestOptions): Execution<R>;
   execute<R>(params?: Params, options?: RequestOptions): Execution<R> {
-    try {
-      return this.start<R>(params, options);
-    } catch (error) {
-      return ExecutionStream.failed<R>(error);
-    }
+    return ExecutionStream.attempt(() => this.start<R>(params, options));
   }
 
   private start<R>(

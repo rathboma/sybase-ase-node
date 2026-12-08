@@ -105,11 +105,6 @@ interface StreamHooks<R, T extends QueryResult<R> = QueryResult<R>> {
   readonly settled?: ((error: unknown) => void) | undefined;
   /** Sends a batch's messages ({@link executeMany}). */
   readonly batch?: BatchHooks | undefined;
-  /**
-   * The execution to stream into, made before the request had a session
-   * (`pool.execute()`): its options stand, and it watches its own signal.
-   */
-  readonly into?: ExecutionStream<R, T> | undefined;
 }
 
 /** How {@link Session.stream} sends a batch's messages. */
@@ -532,8 +527,8 @@ export class Session {
    * execution before anything is sent (`EPARAM`, `ECHARSET`). Values
    * decode as `types` says. Follows `set char_convert` as every request does, before the execution ends.
    */
-  execute<R>(request: SqlRequest, into?: ExecutionStream<R>): ExecutionStream<R> {
-    return this.stream<R>(() => this.encoder.sql(request), request.sql, request, { into });
+  execute<R>(request: SqlRequest): ExecutionStream<R> {
+    return this.stream<R>(() => this.encoder.sql(request), request.sql, request);
   }
 
   /**
@@ -877,7 +872,7 @@ export class Session {
     encode: () => Uint8Array | readonly Uint8Array[],
     sql: string | undefined,
     options: ResultOptions,
-    { finish, observe: watch, settled, batch, into }: StreamHooks<R, T> = {},
+    { finish, observe: watch, settled, batch }: StreamHooks<R, T> = {},
   ): ExecutionStream<R, T> {
     const {
       rowMode = this.config.rowMode,
@@ -938,13 +933,10 @@ export class Session {
         return turn.over.promise;
       },
     };
-    const execution: ExecutionStream<R, T> =
-      into ??
-      new ExecutionStream<R, T>(
-        { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
-        control,
-      );
-    into?.attach(control);
+    const execution = new ExecutionStream<R, T>(
+      { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
+      control,
+    );
     this.serialize(async () => {
       if (turn.cancelled !== undefined) return;
       turn.started = true;
@@ -999,7 +991,7 @@ export class Session {
       // nothing it throws may become an unhandled rejection.
       .catch((error: unknown) => execution.fail(error));
     // Last: a signal that has already aborted cancels at once.
-    if (signal !== undefined && into === undefined) execution.watch(signal);
+    if (signal !== undefined) execution.watch(signal);
     return execution;
   }
 
