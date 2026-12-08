@@ -13,7 +13,7 @@ import {
   resolveConfig,
 } from './config.ts';
 import { type QueryTraceContext, queryChannel } from './diagnostics.ts';
-import { AseError, isAseError, type ServerMessage } from './errors.ts';
+import { AseError, isAseError, ServerError, type ServerMessage } from './errors.ts';
 import { PreparedStatement } from './prepared.ts';
 import type { Capabilities } from './protocol/capabilities.ts';
 import type {
@@ -520,16 +520,17 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * then `close()` it. ASE compiles the statement once, as a temporary
    * procedure, and each execution sends only the values (03 §4).
    *
-   * Placeholders are `?`, or `:name` (not both), and ASE takes them only
-   * where it can tell their type from the SQL: in a WHERE clause, the SET
-   * of an UPDATE, and the VALUES of an INSERT. Elsewhere (`select ? as
-   * a`) the prepare fails with the server's error 7332; use
-   * {@link query}, whose parameters go anywhere. The tables it names must
-   * exist when it is prepared (a temp table too), and it runs in the
+   * Placeholders are `?`, or `:name` (not both), and ASE compiles them
+   * only where it can tell their type from the SQL: in a WHERE clause,
+   * the SET of an UPDATE, and the VALUES of an INSERT. Elsewhere (`select
+   * ? as a`, `exec p ?`) ASE refuses to precompile it (error 7332), and
+   * the statement runs as {@link query} runs it instead, each time, as
+   * SAP's jConnect does: its `precompiled` is `false`. The tables it names
+   * must exist when it is prepared (a temp table too), and it runs in the
    * database it was prepared in.
    *
    * Rejects with a `ServerError` when the server refuses the statement
-   * (7332, 208 for a missing table, a syntax error), nothing left
+   * otherwise (208 for a missing table, a syntax error), nothing left
    * prepared; with `EPARAM` for SQL with both kinds of placeholder;
    * `ECHARSET` when `sql` can't be sent in the session charset; and as
    * {@link ping} does (`options.signal`, `options.timeoutMs`, a closed
@@ -542,18 +543,30 @@ export class Connection extends EventEmitter<ConnectionEvents> {
     }
     const text = preparedText(sql);
     const request = { sql: text.sql, ...this.access.waitOptions(options) };
-    return session.prepare(request).then(async (prepared) => {
-      const statement = new PreparedStatement(this.access, session, sql, text, prepared);
-      if (prepared.params.length !== text.count) {
-        // ASE saw other placeholders than the driver: the values would go to the wrong ones.
-        await statement.close().catch(noop);
-        throw new AseError(
-          'EPARAM',
-          `the server found ${prepared.params.length} placeholders in the statement where the driver found ${text.count}`,
+    return session.prepare(request).then(
+      async (prepared) => {
+        const statement = new PreparedStatement(this.access, session, sql, text, prepared);
+        if (prepared.params.length !== text.count) {
+          // ASE saw other placeholders than the driver: the values would go to the wrong ones.
+          await statement.close().catch(noop);
+          throw new AseError(
+            'EPARAM',
+            `the server found ${prepared.params.length} placeholders in the statement where the driver found ${text.count}`,
+          );
+        }
+        return statement;
+      },
+      (error: unknown) => {
+        if (!(error instanceof ServerError) || error.number !== CANNOT_PRECOMPILE) throw error;
+        return new PreparedStatement(
+          this.access,
+          session,
+          sql,
+          text,
+          (params, requestOptions) => this.sqlRequest(sql, params, requestOptions)[1],
         );
-      }
-      return statement;
-    });
+      },
+    );
   }
 
   /**
@@ -1053,6 +1066,9 @@ class TransactionAccess extends ConnectionAccess {
     return () => this.transactionScope.checkTurn(session);
   }
 }
+
+/** "The untyped variable ? is allowed only in a WHERE clause..." (03 §4.2): ASE won't precompile it. */
+const CANNOT_PRECOMPILE = 7332;
 
 /** The options a request takes (`query()`, `execute()`, `executeMany()`...). */
 export const WAIT_OPTIONS: OptionNames<PingOptions> = { signal: true, timeoutMs: true };
