@@ -560,7 +560,9 @@ With `dateTime: 'date'`, `timeZone: 'utc'` (the default) puts the server's
 time in the `Date`'s UTC fields, and `'local'` in its local ones. A
 `bigint` can't go through `JSON.stringify`; use `bigint: 'string'` where
 rows become JSON. A `Date` parameter is sent from its UTC fields, or its
-local ones under `timeZone: 'local'`.
+local ones under `timeZone: 'local'`. It goes as a `bigdatetime`, exact to
+the millisecond; a server without that type (before ASE 15.5) gets a
+`datetime`, rounded to 1/300 second, from 1753-01-01 on.
 
 ## Errors
 
@@ -657,6 +659,12 @@ ASE 16.0 SP03 and 15.7:
 - **Quoted identifiers are on** (`session.quotedIdentifier`), so
   `"Order Date"` is a name and strings take single quotes; `[Order Date]`
   works too.
+- **`= NULL` matches NULLs** (`session.ansiNull` is off, ASE's own
+  default), so `where x = null` finds the rows where `x` is NULL. SAP's
+  ODBC driver turns `ansinull` on and quoted identifiers off by default,
+  so SQL written for an ODBC tool can behave differently here: set
+  `session: { ansiNull: true, quotedIdentifier: false }` to match it.
+  jConnect turns quoted identifiers on, as this driver does.
 
 ## Paging a table
 

@@ -54,7 +54,14 @@ export function isErrorMessage(message: ServerMessage): boolean {
 /**
  * Whether the tokens being read are an EED's extra data: the PARAMFMT and
  * PARAMS after an EED with `FOLLOWS`, which are the message's, not the
- * response's, up to the DONE that closes them (03 §6.1).
+ * response's, up to the DONE(MORE) that closes them (03 §6.1). The FS
+ * (p.217-219) ends the extra data with that DONE, and every live response
+ * has it straight after the PARAMS (2601, 233, and `raiserror ... with
+ * errordata` inside a procedure with output parameters, whose outputs came
+ * after that DONE; 16.0 and 15.7). Other readings take only
+ * the PARAMFMT and PARAMS that follow the EED; the two differ only if a
+ * procedure's output parameters came between the PARAMS and the DONE,
+ * which hasn't been seen.
  */
 export class EedExtraData {
   private open = false;

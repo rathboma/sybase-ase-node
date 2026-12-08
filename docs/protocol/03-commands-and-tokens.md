@@ -855,7 +855,10 @@ Status:u8 | TranState:u16 | MsgLen:u16 msg | ServerLen:u8 server | ProcLen:u8 pr
   — library-private (cluster redirect), must not be shown to the application (FS p.216–219;
   go-dblib drops it, `go-dblib/tds/channel.go:258`). LIVE: status 1 for 2601 (index, database,
   owner, table, column) and 233 (database, owner, table, column); always narrow PARAMFMT
-  (L1, L5). Never observed status 2.
+  (L1, L5). Never observed status 2. The DONE(MORE) comes straight after the PARAMS even
+  inside a procedure with output parameters (`raiserror ... with errordata`, and 2601, as its
+  last statement or before `return`; LIVE Dec 2026, 16.0 and 15.7): the procedure's
+  DONEINPROC, RETURNSTATUS and output PARAMFMT2/PARAMS follow it.
 * The PARAMFMT/PARAMS after an `EED_FOLLOWS` are **not** output parameters. FreeTDS consumes them
   right after the EED (`freetds/src/tds/token.c:2390` onward). AdoNetCore does not special-case
   them (`adonet/Internal/Handler/ResponseParameterTokenHandler.cs`), and go-ase's result loop

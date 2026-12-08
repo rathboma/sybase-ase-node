@@ -1544,8 +1544,8 @@ describe('the capabilities a type needs (02 §6)', () => {
   it.each([
     [2 ** 40, 51, 'DATA_INT8'],
     [2n ** 63n, 64, 'DATA_UINTN'],
-    [new Date(0), 93, 'DATA_BIGDATETIME'],
-    [new Date(0), 94, 'DATA_USECS'],
+    [{ type: sql.BigDateTime, value: new Date(0) }, 93, 'DATA_BIGDATETIME'],
+    [{ type: sql.BigDateTime, value: new Date(0) }, 94, 'DATA_USECS'],
     [{ type: sql.BigTime, value: '13:14:15' }, 94, 'DATA_USECS'],
     [{ type: sql.Date, value: '2026-01-02' }, 71, 'DATA_DATE'],
     [{ type: sql.Time, value: '13:14:15' }, 72, 'DATA_TIME'],
@@ -1565,6 +1565,23 @@ describe('the capabilities a type needs (02 §6)', () => {
     // Unknown, every capability is assumed.
     expect(() => encode(value, 'le')).not.toThrow();
   });
+
+  it.each([93, 94])(
+    'an untyped Date goes as DATETIMN(8), rounded to 1/300 s, without request bit %i',
+    (bit) => {
+      const date = new Date(Date.UTC(2026, 9, 12, 13, 14, 15, 123));
+      const encoded = encode(date, 'le', { granted: ALL_BUT(bit) });
+      expect(encoded.format).toMatchObject({ dataType: DataType.DATETIMN, length: 8 });
+      expect(decodeBack(encoded, 'le')).toBe('2026-10-12 13:14:15.123');
+      expect(encode(date, 'le', { granted: ALL_BUT() }).format.dataType).toBe(
+        DataType.BIGDATETIMEN,
+      );
+      expect(encode(date, 'le').format.dataType).toBe(DataType.BIGDATETIMEN);
+      expect(() => encode(new Date('1700-01-01'), 'le', { granted: ALL_BUT(bit) })).toThrow(
+        /1753-01-01.*didn't grant request capabilities 93 and 94/,
+      );
+    },
+  );
 
   it('a NULL of the type needs it too; the base types and LONGCHAR/LONGBINARY need nothing', () => {
     expect(() => encode({ type: sql.BigInt, value: null }, 'le', { granted: new Set() })).toThrow(

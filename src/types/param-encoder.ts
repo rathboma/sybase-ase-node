@@ -13,7 +13,7 @@
 // the server's charset can't hold as UTF-16 (univarchar), so it isn't
 // refused with error 2402, and one with a U+0000 the server's conversion
 // would cut there; integers as INTN, a
-// Date as BIGDATETIMEN; an untyped NULL as VARBINARY, which converts
+// Date as BIGDATETIMEN (DATETIMN(8) on a server without it); an untyped NULL as VARBINARY, which converts
 // implicitly to every type but text (a VARCHAR NULL can't go into a
 // numeric column: error 257). Nothing is sent as SINT1 (it drops the
 // connection), TEXT, IMAGE or UNITEXT (refused in language commands).
@@ -203,7 +203,7 @@ export function encodeParams(params: readonly ParamInput[], ctx: ParamContext): 
  * | bigint in int64 / uint64 / beyond | INTN(8) / UINTN(8) / NUMN(p, 0), up to 38 digits |
  * | string | VARCHAR, LONGCHAR, BLOB 3; UTF-16 (univarchar, BLOB 5) when the session's or the server's charset can't hold it |
  * | Uint8Array (Buffer) | VARBINARY, LONGBINARY, BLOB 4 |
- * | Date | BIGDATETIMEN, its wall-clock time as `ctx.timeZone` reads it |
+ * | Date | BIGDATETIMEN, its wall-clock time as `ctx.timeZone` reads it; DATETIMN(8) where the server didn't grant BIGDATETIME |
  *
  * Anything else is `EPARAM`.
  */
@@ -445,7 +445,7 @@ function infer(value: unknown, ctx: ParamContext, sized: boolean): Encoded {
       return inferString(value, ctx);
     case 'object':
       if (value instanceof Uint8Array) return encodeTyped(value, { type: 'varbinary' }, ctx);
-      if (value instanceof Date) return encodeTyped(value, { type: 'bigdatetime' }, ctx);
+      if (value instanceof Date) return encodeDate(value, ctx);
       break;
     case 'undefined':
     case 'symbol':
@@ -453,6 +453,33 @@ function infer(value: unknown, ctx: ParamContext, sized: boolean): Encoded {
       break;
   }
   throw new AseError('EPARAM', `${describe(value)} can't be sent as a parameter`);
+}
+
+/**
+ * A Date goes as BIGDATETIMEN, exact to the ms, where the server granted
+ * the capabilities for it (93, 94), and as DATETIMN(8), rounded to 1/300 s,
+ * where it didn't (ASE before 15.5, gateways, other TDS 5.0 servers), as
+ * SAP's drivers keep the newer temporal types behind a capability
+ * (02 §3.7, §6; rounding §3.6). A JS Date has no microseconds to lose, and
+ * ASE rounds a bigdatetime into a datetime column the same way (LIVE).
+ */
+function encodeDate(value: Date, ctx: ParamContext): Encoded {
+  const { granted } = ctx;
+  if (
+    granted === undefined ||
+    (granted.has(RequestCapability.DATA_BIGDATETIME) && granted.has(RequestCapability.DATA_USECS))
+  ) {
+    return encodeTyped(value, { type: 'bigdatetime' }, ctx);
+  }
+  try {
+    return encodeTyped(value, { type: 'datetime' }, ctx);
+  } catch (error) {
+    if (!(error instanceof AseError)) throw error;
+    throw new AseError(
+      'EPARAM',
+      `${error.message} (a Date goes as a datetime, as the server didn't grant request capabilities 93 and 94 for bigdatetime)`,
+    );
+  }
 }
 
 /**

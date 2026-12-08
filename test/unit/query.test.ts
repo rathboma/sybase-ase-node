@@ -519,7 +519,7 @@ describe('query() with parameters', () => {
     };
     await refused(2 ** 40, 51, 'DATA_INT8');
     await refused(2n ** 63n, 64, 'DATA_UINTN');
-    await refused(new Date(0), 93, 'DATA_BIGDATETIME');
+    await refused({ type: sqlTag.BigDateTime, value: new Date(0) }, 93, 'DATA_BIGDATETIME');
     await refused({ type: sqlTag.Date, value: '2026-01-02' }, 71, 'DATA_DATE');
     await refused({ type: sqlTag.Time, value: '13:14:15' }, 72, 'DATA_TIME');
     await refused('a中', 66, 'DATA_NLBIN');
@@ -528,8 +528,14 @@ describe('query() with parameters', () => {
     await refused({ type: sqlTag.UniText, value: 'x' }, 84, 'REQ_BLOB_NCHAR_16');
     expect(server.received).toHaveLength(2);
     // What every server takes still goes.
-    await conn.query('select ?, ?, ?, ?', [1, 'x', 1.5, Buffer.of(1)]);
-    expect(lastRequest(server).values).toEqual([1, 'x', 1.5, Buffer.of(1)]);
+    await conn.query('select ?, ?, ?, ?, ?', [1, 'x', 1.5, Buffer.of(1), new Date(0)]);
+    expect(lastRequest(server).values).toEqual([
+      1,
+      'x',
+      1.5,
+      Buffer.of(1),
+      '1970-01-01 00:00:00.000',
+    ]); // a datetime
     await conn.close();
   });
 
