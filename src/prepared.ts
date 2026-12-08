@@ -4,6 +4,7 @@
 // or an ended transaction stops it as it stops that connection.
 
 import { AseError } from './errors.ts';
+import { WAIT_OPTIONS, waitOptions } from './request-checks.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
 import { type SessionAccess, tryLive, tryOwner } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
@@ -259,6 +260,13 @@ export class PreparedStatement implements AsyncDisposable {
    * again then tries the deallocation again.
    */
   close(options?: PingOptions): Promise<void> {
+    // Checked first, as every method's options are, whether or not there
+    // turns out to be anything to deallocate.
+    try {
+      waitOptions(options, WAIT_OPTIONS);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     this.closeRequested = true;
     if (this.closing === undefined) {
       const closing = this.deallocate(options);
