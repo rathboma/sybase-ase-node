@@ -7,8 +7,15 @@
 
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { checkObject, checkOneOf, checkOptionsObject } from './check.ts';
 import {
+  checkKnownOptions,
+  checkObject,
+  checkOneOf,
+  checkOptionsObject,
+  type OptionNames,
+} from './check.ts';
+import {
+  CONNECT_OPTIONS,
   type ConnectOptions,
   checkInteger,
   checkSignal,
@@ -25,6 +32,7 @@ import {
   checkSql,
   executeInto,
   isolationOf,
+  PROCEDURE_OPTIONS,
   resultOptionsOf,
 } from './connection.ts';
 import { AseError } from './errors.ts';
@@ -153,14 +161,39 @@ const VALIDATE_MODES: readonly ValidateMode[] = ['never', 'onAcquire'];
  * ```
  *
  * Takes a connection URL in place of options (see
- * {@link parseConnectionUrl}); for pool options as well, spread it:
- * `createPool({ ...parseConnectionUrl(url), max: 5 })`.
+ * {@link parseConnectionUrl}), and pool and other options as a second
+ * argument, which win over the URL's: `createPool(url, { max: 5 })`.
  */
-export function createPool(options: PoolOptions | string | URL): Pool {
-  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options)), (config) =>
+export function createPool(options: PoolOptions): Pool;
+export function createPool(url: string | URL, options?: Partial<PoolOptions>): Pool;
+export function createPool(
+  options: PoolOptions | string | URL,
+  more?: Partial<PoolOptions>,
+): Pool {
+  return new Pool(resolvePoolConfig(optionsFrom<PoolOptions>(options, more)), (config) =>
     openSession(config),
   );
 }
+
+const { signal: _signal, newPassword: _newPassword, ...CONNECTION_OPTIONS } = CONNECT_OPTIONS;
+
+/** Every option `createPool()` takes. */
+const POOL_OPTIONS: OptionNames<PoolOptions> = {
+  ...CONNECTION_OPTIONS,
+  max: true,
+  min: true,
+  acquireTimeoutMs: true,
+  idleTimeoutMs: true,
+  maxLifetimeMs: true,
+  validate: true,
+  onRelease: true,
+};
+
+const ACQUIRE_OPTIONS: OptionNames<AcquireOptions> = { signal: true };
+const POOL_TRANSACTION_OPTIONS: OptionNames<TransactionOptions & AcquireOptions> = {
+  signal: true,
+  isolationLevel: true,
+};
 
 function resolvePoolConfig(options: PoolOptions): PoolConfig {
   checkObject('options', options);
@@ -172,7 +205,7 @@ function resolvePoolConfig(options: PoolOptions): PoolConfig {
       'newPassword is not a pool option: change an expired password with connect() first',
     );
   }
-  const session = resolveConfig(options);
+  const session = resolveConfig(options, POOL_OPTIONS);
   const max = options.max ?? DEFAULT_POOL_MAX;
   checkInteger('max', max, 1, 65_535);
   const min = options.min ?? 0;
@@ -311,6 +344,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
    */
   async acquire(options?: AcquireOptions): Promise<PooledConnection> {
     checkOptionsObject(options);
+    if (options !== undefined) checkKnownOptions('options', options, ACQUIRE_OPTIONS);
     const signal = options?.signal === undefined ? undefined : checkSignal(options.signal);
     if (this.ended) throw endedError();
     if (signal?.aborted) throw abortError(signal);
@@ -380,7 +414,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: TransactionOptions & AcquireOptions,
   ): Promise<T> {
     checkFunction(fn);
-    isolationOf(options);
+    isolationOf(options, POOL_TRANSACTION_OPTIONS);
     const acquire = options?.signal === undefined ? undefined : { signal: options.signal };
     const transaction =
       options?.isolationLevel === undefined
@@ -447,7 +481,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
     options?: ProcedureOptions,
   ): Promise<ProcedureResult<R>> {
     checkProcedureArgs(procedure, options);
-    resultOptionsOf(options, this.config.session.types);
+    resultOptionsOf(options, this.config.session.types, PROCEDURE_OPTIONS);
     return this.withConnection(
       (connection) => connection.callProcedure<R>(procedure, params, options),
       acquireOptions(options),

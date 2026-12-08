@@ -4,6 +4,7 @@
 // and a pooled one's (refused once released) differ only here. Prepared
 // statements and transactions made through a handle run through its access.
 
+import type { OptionNames } from '../check.ts';
 import type { PingOptions, QueryResult, RequestOptions } from '../result.ts';
 import type { ResultOptions, Session, WaitOptions } from './session.ts';
 import type { TransactionScope } from './transaction.ts';
@@ -31,9 +32,12 @@ export interface SessionAccess {
   /** The `transaction()` the handle was given for, if it was. */
   readonly scope: TransactionScope | undefined;
   /** What `options` says about the results, checked, the handle's defaults and turn check filled in. */
-  resultOptions(options: RequestOptions | undefined): ResultOptions;
+  resultOptions(
+    options: RequestOptions | undefined,
+    known?: OptionNames<RequestOptions>,
+  ): ResultOptions;
   /** `options.signal` and `options.timeoutMs`, checked, and the handle's turn check. */
-  waitOptions(options: PingOptions | undefined): WaitOptions;
+  waitOptions(options: PingOptions | undefined, known?: OptionNames<PingOptions>): WaitOptions;
   /** Runs a request through the query tracing channel when it has subscribers. */
   traced<T extends QueryResult<unknown>>(
     sql: string,

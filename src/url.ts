@@ -71,8 +71,8 @@ function decode(name: string, value: string): string {
  * the option's default. Any other name is refused, so that a typo isn't
  * ignored; so is `newPassword`, which belongs to one connect, not to a
  * setting. For options a URL can't carry (TLS certificates, `session`,
- * hooks, pool sizes), spread the result:
- * `connect({ ...parseConnectionUrl(url), tls: { ca } })`.
+ * hooks, pool sizes), pass them after the URL, `connect(url, { tls: { ca } })`,
+ * or spread the result: `connect({ ...parseConnectionUrl(url), tls: { ca } })`.
  *
  * Throws a `TypeError` for a URL it can't read. The values are checked as
  * the options would be when the connection or pool is made.
@@ -137,11 +137,27 @@ export function parseConnectionUrl(url: string | URL): ConnectOptions {
   return options;
 }
 
-/** `connect()`'s and `createPool()`'s argument as options: a string or `URL` is a URL. */
+/**
+ * `connect()`'s and `createPool()`'s arguments as options: a string or
+ * `URL` is a URL, `more` options on top of it (`more` wins). With options
+ * in the first argument, `more` is a `TypeError`: put them all there.
+ */
 export function optionsFrom<T extends ConnectOptions>(
   urlOrOptions: string | URL | T,
-): T | ConnectOptions {
-  return typeof urlOrOptions === 'string' || urlOrOptions instanceof URL
-    ? parseConnectionUrl(urlOrOptions)
-    : urlOrOptions;
+  more?: Partial<T>,
+): T {
+  if (typeof urlOrOptions === 'string' || urlOrOptions instanceof URL) {
+    const parsed = parseConnectionUrl(urlOrOptions);
+    if (more === undefined) return parsed as T;
+    if (typeof more !== 'object' || more === null) {
+      throw new TypeError('the options after a connection URL must be an object');
+    }
+    return { ...parsed, ...more } as T;
+  }
+  if (more !== undefined) {
+    throw new TypeError(
+      'a second argument goes with a connection URL only: put every option in the first',
+    );
+  }
+  return urlOrOptions;
 }

@@ -135,11 +135,11 @@ the user, password and database (`encodeURIComponent`). The query may set
 timeouts, `tls` and `keepAlive` (`true`/`false`); there a `+` is a space
 (write `%2B`), and an empty value means the default. Any other name is
 refused, `newPassword` included. For the rest (TLS certificates, `session`,
-hooks, pool sizes), spread `parseConnectionUrl()`:
+hooks, pool sizes), pass options after the URL; they win over its own:
 
 ```ts
 const conn = await connect('sybase://ase_test:pw@localhost:5000/ase_node_test?charset=utf8');
-const pool = createPool({ ...parseConnectionUrl(process.env.ASE_URL!), max: 10 });
+const pool = createPool(process.env.ASE_URL!, { max: 10 });
 ```
 
 A connection runs one request at a time and queues the rest in order, so

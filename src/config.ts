@@ -5,7 +5,7 @@
 import { hostname } from 'node:os';
 import type { ConnectionOptions } from 'node:tls';
 import { type CodecHook, DEFAULT_CHARSET } from './charset/index.ts';
-import { checkObject, checkOneOf } from './check.ts';
+import { checkKnownOptions, checkObject, checkOneOf, type OptionNames } from './check.ts';
 import type { DebugHook } from './diagnostics.ts';
 import { DEFAULT_APP_NAME, DEFAULT_LOGIN_PACKET_SIZE } from './protocol/login/login-record.ts';
 import type { ErrorMode, RowMode } from './result.ts';
@@ -268,13 +268,55 @@ export const MAX_TEXT_SIZE = 2_147_483_647;
 const PASSWORD_ENCRYPTION: readonly PasswordEncryption[] = ['auto', 'require', 'disable'];
 const ROW_MODES: readonly RowMode[] = ['object', 'array'];
 
+/** Every option `connect()` takes. */
+export const CONNECT_OPTIONS: OptionNames<ConnectOptions> = {
+  host: true,
+  port: true,
+  user: true,
+  password: true,
+  newPassword: true,
+  passwordEncryption: true,
+  database: true,
+  appName: true,
+  clientHostName: true,
+  clientProcessId: true,
+  language: true,
+  charset: true,
+  codec: true,
+  packetSize: true,
+  connectTimeoutMs: true,
+  requestTimeoutMs: true,
+  cancelTimeoutMs: true,
+  keepAlive: true,
+  textSize: true,
+  session: true,
+  rowMode: true,
+  types: true,
+  socket: true,
+  tls: true,
+  signal: true,
+  debug: true,
+};
+
+const SESSION_OPTIONS: OptionNames<SessionOptions> = {
+  quotedIdentifier: true,
+  chained: true,
+  ansiNull: true,
+  isolationLevel: true,
+  init: true,
+};
+
 /**
  * Checks `options` and fills in the defaults. Throws a `TypeError` or
  * `RangeError` for an option that can't be right; the login record checks
  * the user name and other strings when it is built.
  */
-export function resolveConfig(options: ConnectOptions): SessionConfig {
+export function resolveConfig(
+  options: ConnectOptions,
+  known: Readonly<Record<string, true>> = CONNECT_OPTIONS,
+): SessionConfig {
   checkObject('options', options);
+  checkKnownOptions('options', options, known);
   const { host, user } = options;
   const session = options.session ?? {};
   if (typeof host !== 'string' || host === '')
@@ -303,6 +345,7 @@ export function resolveConfig(options: ConnectOptions): SessionConfig {
   checkOptionalString('clientProcessId', options.clientProcessId);
   checkOptionalString('language', options.language);
   checkObject('session', session);
+  checkKnownOptions('session', session, SESSION_OPTIONS);
   checkOptionalBoolean('session.quotedIdentifier', session.quotedIdentifier);
   checkOptionalBoolean('session.chained', session.chained);
   checkOptionalBoolean('session.ansiNull', session.ansiNull);
