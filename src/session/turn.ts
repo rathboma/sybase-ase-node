@@ -28,9 +28,9 @@ export interface TurnHost {
    * execution that would pause is cancelled with instead (D50), if nobody
    * reads it.
    */
-  readonly unreadReason: AseError | undefined;
+  unreadReason(): AseError | undefined;
   /** With {@link unreadReason}: executions a reader has taken are cancelled too. */
-  readonly abandonClaimed: boolean;
+  abandonClaimed(): boolean;
   /** Sends one message of `turn` and resolves once its response has been read. */
   send(
     payload: Uint8Array,
@@ -165,8 +165,8 @@ export class RequestTurn<R, T extends QueryResult<R> = QueryResult<R>> implement
     // Left unread when the connection is closing or going back to its
     // pool: nobody will read it now (D50), so cancel it rather than
     // wait. Not from inside the push that paused it.
-    const reason = host.unreadReason;
-    if (reason !== undefined && (host.abandonClaimed || this.unread)) {
+    const reason = host.unreadReason();
+    if (reason !== undefined && (host.abandonClaimed() || this.unread)) {
       queueMicrotask(() => void this.abort(reason));
     }
   }

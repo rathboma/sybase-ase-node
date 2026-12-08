@@ -63,7 +63,7 @@ export interface ChannelHost {
  */
 export interface OpeningPolicy {
   /** The messages of the login so far: a failed script's error carries them. */
-  readonly startup: readonly ServerMessage[];
+  startup(): readonly ServerMessage[];
   /** A failed login script's message has come: these are its messages. */
   scriptFailed(messages: ServerMessage[]): void;
 }
@@ -91,10 +91,12 @@ interface PendingResponse {
   /** The cancel under way, once an attention has been sent for it. */
   attention: Cancel | undefined;
   /**
-   * While the session opens, the messages of the message being read: one
-   * that ends without a final DONE may be a failed login script's (01
-   * §6.4). `undefined` once the session is open.
+   * The opening policy, when it was read while the session opened: then
+   * {@link messages} are kept, as it may be a failed login script's (01
+   * §6.4) if it ends without a final DONE, even once the session is open.
    */
+  readonly opening: OpeningPolicy | undefined;
+  /** With {@link opening}: the messages of the message being read. */
   messages: ServerMessage[] | undefined;
   /**
    * No request asked for it: a message the server sent while the session
@@ -197,6 +199,7 @@ export class ResponseChannel {
         owner,
         inTransaction: this.transactionOpen,
         attention: undefined,
+        opening: this.opening,
         messages: this.opening !== undefined ? [] : undefined,
         unasked: false,
       };
@@ -321,11 +324,13 @@ export class ResponseChannel {
    */
   private unfinished(pending: PendingResponse, last: Token | undefined): AseError {
     // A failed login script's message: a lone EED 1638, no DONE (01 §6.4).
+    // Read while the session opened, it counts as such: the session may
+    // have opened since its first packet.
     const final = last !== undefined && isFinalDone(last);
-    const opening = this.opening;
+    const { opening } = pending;
     if (opening !== undefined && !final) {
       const messages = pending.messages ?? [];
-      const failure = loginScriptFailure(messages, opening.startup);
+      const failure = loginScriptFailure(messages, opening.startup());
       if (failure !== undefined) {
         opening.scriptFailed(messages);
         return failure;
@@ -380,6 +385,7 @@ export class ResponseChannel {
       owner: undefined,
       inTransaction: this.transactionOpen,
       attention: undefined,
+      opening: this.opening,
       messages: [],
       unasked: true,
     };

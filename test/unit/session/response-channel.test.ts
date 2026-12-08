@@ -201,7 +201,7 @@ describe('ResponseChannel', () => {
   describe('while the session opens (01 §6.4)', () => {
     function opening(): OpeningPolicy & { failed: ServerMessage[] | undefined } {
       const policy = {
-        startup: [] as ServerMessage[],
+        startup: () => [] as ServerMessage[],
         failed: undefined as ServerMessage[] | undefined,
         scriptFailed(messages: ServerMessage[]) {
           policy.failed = messages;
@@ -237,6 +237,17 @@ describe('ResponseChannel', () => {
       // The session's close rejects what waited.
       channel.abandon()?.(new AseError('ECLOSED', 'closed', { cause: failure }));
       await expect(response).rejects.toMatchObject({ code: 'ECLOSED' });
+    });
+
+    it('a script failure whose message began while opening is ELOGIN even if the session opened since', () => {
+      const policy = opening();
+      const { channel } = setup(policy);
+      channel.onPacket(packet([message(1638)], false));
+      channel.opened();
+      expect(() => channel.onPacket(packet([]))).toThrow(
+        expect.objectContaining({ code: 'ELOGIN' }),
+      );
+      expect(policy.failed?.map((m) => m.number)).toEqual([1638]);
     });
 
     it('once opened(), the same message is EPROTOCOL', () => {

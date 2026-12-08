@@ -30,8 +30,14 @@ function done(): Token {
 class FakeHost implements TurnHost {
   readonly calls: string[] = [];
   inFlightTurn: Turn | undefined;
-  unreadReason: AseError | undefined;
-  abandonClaimed = false;
+  reason: AseError | undefined;
+  claimed = false;
+  unreadReason(): AseError | undefined {
+    return this.reason;
+  }
+  abandonClaimed(): boolean {
+    return this.claimed;
+  }
   /** Each send's response: resolved by hand. */
   readonly responses: PromiseWithResolvers<void>[] = [];
   inFlight(turn: Turn): boolean {
@@ -152,7 +158,7 @@ describe('RequestTurn', () => {
 
   it('abandoned (D50): an unread execution that would pause is cancelled instead', async () => {
     const host = new FakeHost();
-    host.unreadReason = new AseError('ECLOSED', 'closing');
+    host.reason = new AseError('ECLOSED', 'closing');
     const request = turn(host);
     request.begin();
     void request.send([Buffer.from('q')], noToken, DEFAULT_TYPE_MAPPING).catch(() => {});
@@ -164,7 +170,7 @@ describe('RequestTurn', () => {
 
   it('a claimed execution pauses as usual', async () => {
     const host = new FakeHost();
-    host.unreadReason = new AseError('ECLOSED', 'closing');
+    host.reason = new AseError('ECLOSED', 'closing');
     const request = turn(host);
     request.begin();
     void request.execution[Symbol.asyncIterator]();
@@ -177,8 +183,8 @@ describe('RequestTurn', () => {
 
   it('with abandonClaimed, a claimed execution that would pause is cancelled too', async () => {
     const host = new FakeHost();
-    host.unreadReason = new AseError('ECLOSED', 'releasing');
-    host.abandonClaimed = true;
+    host.reason = new AseError('ECLOSED', 'releasing');
+    host.claimed = true;
     const request = turn(host);
     request.begin();
     void request.execution[Symbol.asyncIterator]();

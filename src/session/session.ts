@@ -250,24 +250,19 @@ export class Session {
       },
       { byteOrder: config.byteOrder, cancelTimeoutMs: config.cancelTimeoutMs, debug },
       {
-        startup: this.startup,
+        startup: () => this.startup,
         scriptFailed: (messages) => {
           this.scriptFailed = messages;
         },
       },
     );
-    const session = this;
     this.turnHost = {
       inFlight: (turn) => this.channel.inFlight(turn),
       pauseReading: () => this.transport.pause(),
       resumeReading: () => this.transport.resume(),
       interrupt: (turn, reason) => this.channel.cancel(turn, reason),
-      get unreadReason() {
-        return session.unreadReason;
-      },
-      get abandonClaimed() {
-        return session.abandonClaimed;
-      },
+      unreadReason: () => this.unreadReason,
+      abandonClaimed: () => this.abandonClaimed,
       send: (payload, onToken, types, turn) =>
         this.channel.send(PacketType.NORMAL, payload, onToken, types, turn),
     };
