@@ -367,6 +367,9 @@ describe('PreparedStatement', () => {
     const server = dynamicServer();
     const conn = await open(server);
     const ps = await conn.prepare('insert t values (?, ?)');
+    // Bad options: refused at once, nothing sent, the statement still open (#156).
+    await expect(ps.close({ zz: 1 } as never)).rejects.toBeInstanceOf(TypeError);
+    expect(ps.closed).toBe(false);
     const running = ps.query([1, 'a']);
     const closing = ps.close();
     expect(ps.close()).toBe(closing);
