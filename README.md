@@ -658,7 +658,9 @@ ASE 16.0 SP03 and 15.7:
 - **A `not null` `char(n)` comes back padded with spaces** to its length.
   ASE stores a nullable `char` as a `varchar`, so that one isn't, and a
   nullable `binary(n)` loses its trailing zeros. `padFixedLength: true`
-  pads both, as jConnect does.
+  pads both, as jConnect does; the server pads the `char` to n bytes of
+  the session charset, so where that's utf8 and the server's isn't, a
+  value with accents gets fewer blanks.
 - **Quoted identifiers are on** (`session.quotedIdentifier`), so
   `"Order Date"` is a name and strings take single quotes; `[Order Date]`
   works too.

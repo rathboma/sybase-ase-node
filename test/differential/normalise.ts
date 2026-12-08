@@ -157,7 +157,8 @@ const binary: Normalisation = {
   why:
     'as for varbinary, and jConnect pads nullable binary(n) values to n bytes with zeros ' +
     'itself; the server strips their trailing zeros, capability 34 or not, leaving an all-zero ' +
-    'one a single 00 (02 §3.10), and the driver gives what it sent. jConnect’s are stripped ' +
+    'one a single 00 (02 §3.10), and the driver gives what it sent unless padFixedLength is ' +
+    'set. jConnect’s are stripped ' +
     'the same way',
 };
 

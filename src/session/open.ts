@@ -14,6 +14,12 @@ import { openStream } from '../transport/socket.ts';
 import { charsetResolver } from './charsets.ts';
 import { type LoginResult, Session, type SessionConfig } from './session.ts';
 
+/** What `padFixedLength` asks for: the canonical set and NOSTRIPBLANKS (response 34, 02 §6). */
+const PAD_FIXED_LENGTH: Capabilities = Object.freeze({
+  request: CANONICAL_CAPABILITIES.request,
+  response: new Set([...CANONICAL_CAPABILITIES.response, ResponseCapability.RES_NOSTRIPBLANKS]),
+});
+
 /**
  * Opens a session: the stream, the login with the password encrypted
  * unless `passwordEncryption` is `disable` (and a second stream and login,
@@ -26,12 +32,6 @@ import { type LoginResult, Session, type SessionConfig } from './session.ts';
  * server charset with none once the server falls back to it. Whatever
  * fails, the stream is closed.
  */
-/** What `padFixedLength` asks for: the canonical set and NOSTRIPBLANKS (response 34, 02 §6). */
-const PAD_FIXED_LENGTH: Capabilities = Object.freeze({
-  request: CANONICAL_CAPABILITIES.request,
-  response: new Set([...CANONICAL_CAPABILITIES.response, ResponseCapability.RES_NOSTRIPBLANKS]),
-});
-
 export async function openSession(config: SessionConfig): Promise<Session> {
   const { host, port, connectTimeoutMs, signal, passwordEncryption } = config;
   // Before any traffic: a client charset with no codec is `ECHARSET`.

@@ -181,7 +181,11 @@ export interface ConnectOptions {
    * it). Without it, which is the default and what isql shows, ASE strips
    * them, since it stores them as `varchar` and `varbinary`; a NOT NULL one
    * comes padded either way. Nullable `nchar(n)` and `unichar(n)` stay
-   * stripped, as in jConnect (LIVE).
+   * stripped, as in jConnect (LIVE). The server pads a char to n bytes of
+   * the session charset, so a value with characters that take more bytes
+   * there than in the server's charset (`é` from an iso_1 server to a utf8
+   * session) gets fewer blanks than a NOT NULL one; set `charset` to the
+   * server's for the full padding.
    */
   readonly padFixedLength?: boolean | undefined;
   /**
