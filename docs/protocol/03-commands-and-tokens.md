@@ -441,7 +441,9 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   past 64 bits (NUMN at its own precision), D39. A positional input goes at the value's own
   size, as jConnect's CallableStatement sends it (LIVE 2026-12-08: `[Decimal '1.5']` into a
   fresh `@t numeric(10,2)` procedure of that shape, as its first call, stored 1.50 on 16.0 and
-  15.7, and `exec p 3.25` afterwards read 3.25). An output still needs its size, as its format
+  15.7, and `exec p 3.25` afterwards read 3.25); one the procedure's type can't hold is the
+  server's error, not a rounding: `'1.555'` into `numeric(10,2)` is 241, `'123456789012.5'`
+  247 (LIVE, 16.0 and 15.7). An output still needs its size, as its format
   bounds what comes back. A caller that names a size other than the procedure's is still
   exposed on 16.0.
 * An output parameter's format bounds what comes back (LIVE, M5.2, M5.4): `varchar(5)` and

@@ -447,11 +447,14 @@ export class Connection extends EventEmitter<ConnectionEvents> {
    * set it `undefined`, for its default; `null` sends NULL. Values are
    * inferred or typed as for {@link query}, and taken as they are at the
    * call; the server converts them to the procedure's types, but not from
-   * varchar to a number (error 257): send a number as a number. A numeric
-   * or decimal type needs the procedure's precision and scale
-   * (`{ type: sql.Decimal(10, 2), value }`), or the call is `EPARAM`: ASE
-   * 16.0 misreads a named numeric parameter of another size, storing
-   * wrong values or dropping the connection.
+   * varchar to a number (error 257): send a number as a number. A named
+   * or output numeric or decimal parameter needs the procedure's
+   * precision and scale (`{ type: sql.Decimal(10, 2), value }`), or the
+   * call is `EPARAM`: ASE 16.0 misreads a named numeric parameter of
+   * another size, storing wrong values or dropping the connection. A
+   * positional input may leave them out; the server then converts it,
+   * failing with 241 (too many decimals) or 247 (too many digits) where
+   * the procedure's type can't hold it.
    *
    * An output parameter is `sql.Output(type)`, or `sql.Output(type,
    * value)` to pass a value in too (`{ type, value, output: true }`

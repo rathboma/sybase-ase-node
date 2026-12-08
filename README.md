@@ -370,7 +370,8 @@ An output parameter is as long as the server returns unless its type gives
 a length. A named or output `numeric` or `decimal` parameter needs the
 procedure's precision and scale: ASE 16.0 misreads a named one of another
 size. A positional input may leave them out (`[{ type: sql.Decimal, value:
-'1.5' }]`). Leave a named parameter out, or `undefined`, for its default; in an
+'1.5' }]`); the server converts it, and a value with more decimals than the
+procedure declares is error 241, one with too many digits 247. Leave a named parameter out, or `undefined`, for its default; in an
 array, `undefined` is NULL. An error inside the procedure rejects with a
 `ServerError` naming the procedure and line, once the whole response is
 in; its `partial` holds the return status and anything the procedure

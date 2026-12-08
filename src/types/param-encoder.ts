@@ -94,9 +94,10 @@ export interface ParamContext {
    * command's: a BLOB then takes the usertype of the LOB type it stands
    * for (19 text, 20 image, 36 unitext), as a language command refuses
    * (error 3811) and a call needs (with 0, error 3805 on 16.0, the
-   * connection dropped on 15.7; LIVE, 02 §3.13); and a numeric or decimal
-   * parameter must give its precision (`EPARAM`), as 16.0 misreads a
-   * named one of another size than the procedure's (03 §3.2).
+   * connection dropped on 15.7; LIVE, 02 §3.13); and a named or output
+   * numeric or decimal parameter must give its precision (`EPARAM`), as
+   * 16.0 misreads a named one of another size than the procedure's
+   * (03 §3.2). A positional input may leave it out.
    */
   readonly rpc?: boolean | undefined;
   /**
@@ -291,11 +292,12 @@ function widest(type: ResolvedType): ResolvedType {
 }
 
 /**
- * In a procedure call, a numeric or decimal parameter needs its
- * precision, and should have the procedure's precision and scale: ASE
- * 16.0 SP03 misreads a **named** one declared otherwise, storing wrong
- * values or killing the server task, and keeps the misreading in the
- * procedure's cached plan (LIVE, 03 §3.2). So none goes at a size the
+ * In a procedure call, a named or output numeric or decimal parameter
+ * needs its precision, and should have the procedure's precision and
+ * scale (a positional input may leave them out: the server converts it,
+ * LIVE on 16.0 and 15.7): ASE 16.0 SP03 misreads a **named** one
+ * declared otherwise, storing wrong values or killing the server task,
+ * and keeps the misreading in the procedure's cached plan (LIVE, 03 §3.2). So none goes at a size the
  * caller didn't give.
  */
 function checkCallPrecision(type: ResolvedType): void {
