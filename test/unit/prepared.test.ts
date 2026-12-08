@@ -163,7 +163,9 @@ describe('prepare()', () => {
   });
 
   it(':name placeholders become ?s, and an execution sends the values in their order', async () => {
-    const server = dynamicServer();
+    const server = dynamicServer({
+      prepare: (parts) => [ack(parts.id), paramFormat(['varchar', 'int']), doneBytes('le')],
+    });
     const conn = await open(server);
     const ps = await conn.prepare('insert t (v, id) values (:v, :id)');
     expect(ps.parameters.map((p) => p.name)).toEqual(['v', 'id']);
@@ -175,7 +177,7 @@ describe('prepare()', () => {
     await conn.close();
   });
 
-  it("rejects with the server's error and leaves nothing to deallocate", async () => {
+  it('runs a statement ASE refuses to precompile (7332) as a query, as jConnect does', async () => {
     const server = dynamicServer({
       prepare: (parts) => [
         ack(parts.id),
@@ -188,11 +190,17 @@ describe('prepare()', () => {
       ],
     });
     const conn = await open(server);
-    const error = await rejection(conn.prepare('select ? as a'));
-    expect(error).toBeInstanceOf(ServerError);
-    expect(error).toMatchObject({ code: 'ESERVER', number: 7332 });
-    await conn.ping();
-    expect(sent(server)).toEqual([expect.stringMatching(/^PREPARE ase_node_s\d+$/), 'LIST 3']);
+    const ps = await conn.prepare('select ? as a');
+    expect(ps).toMatchObject({ precompiled: false, parameters: [], columns: [], closed: false });
+    // It runs as query() would: a language command with the value.
+    await ps.query([5]);
+    await ps.close();
+    expect(ps.closed).toBe(true);
+    await expect(ps.query([5])).rejects.toMatchObject({ code: 'ECLOSED' });
+    expect(sent(server)).toEqual([
+      expect.stringMatching(/^PREPARE ase_node_s\d+$/),
+      'select @p1 as a',
+    ]);
     expect(conn.state).toBe('ready');
     await conn.close();
   });

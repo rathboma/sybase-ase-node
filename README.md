@@ -382,14 +382,19 @@ const byId = await conn.prepare('select * from orders where id = :id');
 const { rows } = await byId.query({ id: 42 });
 ```
 
-Placeholders are `?` or `:name`, but ASE takes them only where it can tell
-their type: in a WHERE clause, an UPDATE's SET and an INSERT's VALUES.
-Anywhere else (`select ? as a`) the prepare is refused (error 7332) and
-rejects with that `ServerError`; use `query()`, whose parameters go
-anywhere. The tables a statement names, temp tables too, must exist when
-it is prepared. `ps.parameters` has the type the server inferred for each
-placeholder and `ps.columns` the result set it describes; `ps.execute()`
-streams as `conn.execute()` does. A statement belongs to its connection:
+Placeholders are `?` or `:name`, but ASE compiles them only where it can
+tell their type: in a WHERE clause, an UPDATE's SET and an INSERT's VALUES.
+Anywhere else (`select ? as a`, `exec p ?`) ASE won't precompile the
+statement (error 7332), so it runs as `query()` would, each time, as
+jConnect does; its `ps.precompiled` is `false`. The tables a statement
+names, temp tables too, must exist when it is prepared. `ps.parameters`
+has the type the server inferred for each placeholder and `ps.columns` the
+result set it describes; `ps.execute()` streams as `conn.execute()` does.
+The server won't turn a string into a number (error 257), so an untyped
+string for a numeric placeholder is sent as the placeholder's type,
+rounded to its scale. A typed value goes as typed: a `Decimal(12, 4)` with
+more decimals than a `numeric(10, 2)` placeholder takes is the server's
+error 241. A statement belongs to its connection:
 it is deallocated by `close()`, when the connection closes, and when a
 pooled connection is released.
 

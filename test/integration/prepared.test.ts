@@ -191,17 +191,48 @@ describeIntegration('prepared statements, live', () => {
 
   it("surfaces the server's refusals as ServerErrors, nothing left prepared, the connection usable", async () => {
     const { conn } = await connection();
-    const untyped = await serverError(conn.prepare('select ? as a'));
-    expect(untyped.number).toBe(7332);
     const missing = await serverError(conn.prepare('select * from m91_no_such_table where id = ?'));
     expect(missing.number).toBe(208);
-    // A string for a number isn't converted (257), as for a procedure.
+    // A string for a number the server won't convert (257): the driver does.
     const insert = await conn.prepare(`insert ${TABLE} (id) values (?)`);
-    expect((await serverError(insert.query(['5']))).number).toBe(257);
-    expect((await insert.query([5])).rowCounts).toEqual([1]);
+    expect((await insert.query(['5'])).rowCounts).toEqual([1]);
+    await expect(insert.query(['five'])).rejects.toMatchObject({ code: 'EPARAM' });
+    // A typed one goes as typed.
+    const typed = insert.query([{ type: sql.VarChar(5), value: '6' }]);
+    expect((await serverError(typed)).number).toBe(257);
     expect((await conn.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
     await insert.close();
     await expect(insert.query([6])).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('a statement ASE refuses to precompile (7332) runs as a query', async () => {
+    const { conn } = await connection();
+    const ps = await conn.prepare('select ? as x, ? + 1 as y');
+    expect(ps.precompiled).toBe(false);
+    expect((await ps.query([5, 2])).rows).toEqual([{ x: 5, y: 3 }]);
+    expect((await ps.query(['a', 3])).rows).toEqual([{ x: 'a', y: 4 }]);
+    const named = await conn.prepare('select :v as v');
+    expect((await named.query({ v: 'n' })).rows).toEqual([{ v: 'n' }]);
+    await ps.close();
+    await named.close();
+    await expect(ps.query([1, 1])).rejects.toMatchObject({ code: 'ECLOSED' });
+  });
+
+  it('converts a string to the numeric type the server inferred for its placeholder', async () => {
+    const { conn } = await connection();
+    await conn.query('create table #pn (id int, d numeric(10, 2) null)');
+    const ps = await conn.prepare('insert #pn (id, d) values (?, ?)');
+    expect(ps.parameters.map((p) => p.type)).toEqual(['int', 'numeric']);
+    await ps.query(['1', null]);
+    await ps.query([2, '2.5']);
+    await ps.query(['3', '1.005']);
+    const { rows } = await conn.query('select id, d from #pn order by id');
+    expect(rows).toEqual([
+      { id: 1, d: null },
+      { id: 2, d: '2.50' },
+      { id: 3, d: '1.01' },
+    ]);
+    await ps.close();
   });
 
   it('a temp table must exist when the statement is prepared; it then runs against it', async () => {

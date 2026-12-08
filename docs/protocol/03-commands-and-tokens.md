@@ -671,9 +671,11 @@ ASE 16 (`DBRPC sp_executesql` → 2812, LIVE L3; not in `sybsystemprocs`).
 2. `prepare(sql)` (explicit, opt-in) → DYNAMIC2 PREPARE with `create proc <id> as` prefix, use
    the returned PARAMFMT2 for typing, EXEC with unnamed parameters, DEALLOC on close. Document
    the `?`-placement restriction; fall back to (1) on error 7332, like jConnect.
-   *As built (M9.1, D48):* the driver encodes the values by inference (as jConnect does) rather
-   than coercing them to the returned PARAMFMT2, which it exposes as `ps.parameters`; and a
-   refused prepare **surfaces** its error rather than falling back.
+   *As built (M9.1, D48):* the driver encodes the values by inference (as jConnect does), except
+   that an untyped string for a placeholder the PARAMFMT2 says is numeric is sent as that type
+   (ASE won't convert a string to a number, 257); it exposes the PARAMFMT2 as `ps.parameters`.
+   A prepare refused with 7332 falls back to (1), as jConnect's does (LIVE capture: DYNAMIC
+   prepare, `EED 7332`, then `LANGUAGE` with PARAMFMT/PARAMS); `ps.precompiled` says which.
 3. `callProcedure(name, params)` → DBRPC (DBRPC2 only for names > 255 bytes) with named or
    positional parameters, returning rows, return status and output parameters (M5.4, D39).
 4. Array inserts → LANGUAGE with status `0x05` (batch params) when capability 99 is granted.

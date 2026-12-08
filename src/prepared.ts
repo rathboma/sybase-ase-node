@@ -7,12 +7,41 @@ import { AseError } from './errors.ts';
 import type { Execution, PingOptions, QueryResult, RequestOptions, Row } from './result.ts';
 import { type SessionAccess, tryOwner } from './session/access.ts';
 import { ExecutionStream } from './session/execution.ts';
-import type { Prepared, Session } from './session/session.ts';
+import type { Prepared, Session, SqlRequest } from './session/session.ts';
 import { paramInput } from './sql/binding.ts';
 import type { Params } from './sql/placeholders.ts';
 import { bindPrepared, type PreparedText } from './sql/prepared.ts';
 import type { ColumnMetadata } from './types/column-metadata.ts';
 import { type AseTypeName, typeName } from './types/column-metadata.ts';
+
+/**
+ * Placeholder types a string value is converted to by the driver, as the
+ * server won't (error 257): the numeric ones.
+ */
+const NUMERIC_TYPES: ReadonlySet<AseTypeName> = new Set<AseTypeName>([
+  'tinyint',
+  'smallint',
+  'int',
+  'bigint',
+  'unsigned smallint',
+  'unsigned int',
+  'unsigned bigint',
+  'real',
+  'float',
+  'numeric',
+  'decimal',
+  'money',
+  'smallmoney',
+]);
+
+/**
+ * How a statement ASE wouldn't precompile (error 7332) runs instead: as
+ * `conn.query()` runs it, the request for `params` and `options`.
+ */
+export type LanguageFallback = (
+  params: Params | undefined,
+  options: RequestOptions | undefined,
+) => SqlRequest;
 
 /** A parameter of a prepared statement, as the server inferred it from where its `?` is. */
 export interface ParameterMetadata {
@@ -48,8 +77,18 @@ export interface ParameterMetadata {
 export class PreparedStatement implements AsyncDisposable {
   /** The SQL as given to `prepare()`. */
   readonly sql: string;
-  /** Its parameters, one per placeholder, typed as the server inferred them. */
+  /**
+   * Its parameters, one per placeholder, typed as the server inferred
+   * them; empty when it isn't {@link precompiled}.
+   */
   readonly parameters: readonly ParameterMetadata[];
+  /**
+   * The server compiled it. `false` for a statement ASE won't precompile
+   * (error 7332: a `?` outside a WHERE clause, a SET or VALUES, such as
+   * `select ? as x` or `exec p ?`): it runs as `conn.query()` runs it,
+   * each time, as SAP's jConnect does.
+   */
+  readonly precompiled: boolean;
   /**
    * The columns of the first result set it returns, as the server
    * described them at the prepare; empty for a statement that returns
@@ -60,24 +99,38 @@ export class PreparedStatement implements AsyncDisposable {
   private readonly access: SessionAccess;
   private readonly text: PreparedText;
   private readonly id: string;
+  private readonly language: LanguageFallback | undefined;
   /** The session it was prepared on: its id means nothing on another. */
   private readonly session: Session;
   private closing: Promise<void> | undefined;
   /** `close()` has been called: executions are refused, even while a failed deallocation awaits a retry. */
   private closeRequested = false;
 
-  /** Use `conn.prepare()`. */
+  /**
+   * Use `conn.prepare()`. `prepared` is what the server prepared, or a
+   * fallback where it wouldn't.
+   */
   constructor(
     access: SessionAccess,
     session: Session,
     sql: string,
     text: PreparedText,
-    prepared: Prepared,
+    prepared: Prepared | LanguageFallback,
   ) {
     this.access = access;
     this.session = session;
     this.sql = sql;
     this.text = text;
+    if (typeof prepared === 'function') {
+      this.precompiled = false;
+      this.language = prepared;
+      this.id = '';
+      this.columns = [];
+      this.parameters = [];
+      return;
+    }
+    this.precompiled = true;
+    this.language = undefined;
     this.id = prepared.id;
     this.columns = prepared.columns;
     this.parameters = prepared.params.map((format, index) => {
@@ -101,7 +154,8 @@ export class PreparedStatement implements AsyncDisposable {
    * deallocated it on release).
    */
   get closed(): boolean {
-    return this.closeRequested || !this.session.hasPrepared(this.id);
+    if (this.closeRequested) return true;
+    return this.precompiled ? !this.session.hasPrepared(this.id) : this.session.state === 'closed';
   }
 
   /**
@@ -114,7 +168,10 @@ export class PreparedStatement implements AsyncDisposable {
    * statement without any. Values are inferred or typed as for
    * `conn.query()` (`{ type: sql.Decimal(10, 2), value }`), and the
    * server converts each to the type it inferred for its placeholder
-   * ({@link parameters}), but not a string to a number (error 257).
+   * ({@link parameters}). It won't convert a string to a number (error
+   * 257), so the driver does: an untyped string for a numeric placeholder
+   * is sent as that type (`EPARAM` if it isn't a number), rounded to its
+   * scale as `query()` rounds a typed value. A typed value goes as typed.
    * `options` are as for `conn.query()`.
    *
    * Rejects as `conn.query()` does, with `EPARAM` when the values don't
@@ -160,13 +217,31 @@ export class PreparedStatement implements AsyncDisposable {
     if (session !== this.session) {
       throw new AseError('ECLOSED', 'the prepared statement belongs to another session');
     }
+    if (this.language !== undefined) return session.execute<R>(this.language(params, options));
     const resultOptions = this.access.resultOptions(options);
     const values = bindPrepared(this.text, params);
     return session.executePrepared<R>({
       id: this.id,
-      params: values.map(({ label, value }) => paramInput('', label, value)),
+      params: values.map(({ label, value }, i) =>
+        paramInput('', label, this.asPlaceholder(i, value)),
+      ),
       ...resultOptions,
     });
+  }
+
+  /** An untyped string for a numeric placeholder, typed as the placeholder (see {@link query}). */
+  private asPlaceholder(index: number, value: unknown): unknown {
+    const param = this.parameters[index];
+    if (typeof value !== 'string' || param === undefined || !NUMERIC_TYPES.has(param.type)) {
+      return value;
+    }
+    const { type, precision, scale } = param;
+    return {
+      type,
+      value,
+      ...(precision !== undefined && { precision }),
+      ...(scale !== undefined && { scale }),
+    };
   }
 
   /**
@@ -193,6 +268,7 @@ export class PreparedStatement implements AsyncDisposable {
   private async deallocate(options: PingOptions | undefined): Promise<void> {
     const session = tryOwner(this.access);
     if (
+      !this.precompiled ||
       session === undefined ||
       session !== this.session ||
       session.state === 'closed' ||
