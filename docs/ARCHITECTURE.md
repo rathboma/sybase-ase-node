@@ -306,8 +306,18 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   with code `ELOGIN`.
   Then run the post-login setup batch (`set textsize 2147483647`, plus
   configurable `set` options) and `init`.
-- **Modules** (#96): `session.ts` keeps the request queue, the turns and
-  the transport glue. Beside it: `charsets.ts` (`SessionCharsets`: which
+- **Modules** (#96): `session.ts` keeps the request queue and the
+  session's state, and ties the parts together. Beside it:
+  `response-channel.ts` (`ResponseChannel`: one message out and its
+  response read to the final DONE, the transaction flag that DONE carries,
+  a cancel's attention and probes, and while the session opens the
+  opening policy for a failed login script's unasked message, 01 §6.4;
+  it talks to the session through a small host interface and to anything
+  transport-shaped, so it is tested without a socket), `turn.ts`
+  (`RequestTurn`: a streamed request's execution and the session's side of
+  it: pause and resume, the cancel before or after its send, the timeout
+  that doesn't count paused time (D51), the D50 abandon check, a batch's
+  messages one by one), `charsets.ts` (`SessionCharsets`: which
   charset text is in, as the login's ENVCHANGE and `set char_convert`
   move it, 02 §5.1; the `@@client_csname` check goes in as a callback),
   `statements.ts` (`StatementRegistry`: the prepared statements' ids and
@@ -324,13 +334,13 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   `types.ts` (the config and the request types).
 - **One request path** (#97): every request, the driver's own included
   (the setup batch, `init`, `sp_password`), goes through `stream()` →
-  `perform()` → `send()`, so one `ResponseReader` decides what is an
+  `perform()` → `RequestTurn.send()` → `ResponseChannel.send()`, so one `ResponseReader` decides what is an
   error. The driver's own requests (`Session.own()`) decode by the
   default mapping, take no request timeout and drop their rows; their
   messages go to `loginMessages` while the session opens, then to the
   `'message'` event, and an error carries no `partial`. `runSql()`, for
   tests, is the same keeping the raw tokens. The charset check
-  (`syncCharset`) is a bare `send()` that picks out its marker message
+  (`syncCharset`) is a bare channel `send()` that picks out its marker message
   as it comes. Only the login and the logout, which have no request
   turn, read a whole response with `exchange()`.
 - **Response assembly** per request: a `ResponseReader`

@@ -13,10 +13,8 @@ import {
   DEFAULT_PACKET_SIZE,
   HEADER_LENGTH,
   MAX_PACKET_LENGTH,
-  PacketStatus,
   PacketType,
 } from '../protocol/packet.ts';
-import type { Packet } from '../protocol/packet-reader.ts';
 import {
   encodeDynamicDealloc,
   encodeDynamicExec,
@@ -26,13 +24,7 @@ import {
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
-import {
-  type DoneToken,
-  hasError,
-  hasMore,
-  inTransaction,
-  isAttentionAck,
-} from '../protocol/tokens/done.ts';
+import { hasError } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
@@ -42,20 +34,20 @@ import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.t
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { Transport } from '../transport/transport.ts';
 import { encodeParamRows } from '../types/param-batch.ts';
-import { DEFAULT_TYPE_MAPPING, type TypeMapping } from '../types/type-options.ts';
-import { noop, plural } from '../util.ts';
+import { DEFAULT_TYPE_MAPPING } from '../types/type-options.ts';
+import { noop } from '../util.ts';
 import { BatchTracker, packBatch } from './batch.ts';
-import { Cancel, messageTail, probeSql } from './cancel.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
-import { Deadline } from './deadline.ts';
 import { RequestEncoder } from './encode.ts';
-import { DEFAULT_HIGH_WATER_MARK, type ExecutionControl, ExecutionStream } from './execution.ts';
+import { DEFAULT_HIGH_WATER_MARK, type ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, loginScriptFailure, passwordReply } from './login.ts';
 import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
 import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
+import { ResponseChannel } from './response-channel.ts';
 import { StatementRegistry, type StatementState } from './statements.ts';
 import type { TransactionState } from './transaction.ts';
+import { RequestTurn, type Turn, type TurnHost } from './turn.ts';
 import type {
   BatchRequest,
   Prepared,
@@ -138,51 +130,6 @@ const LOGOUT_GRACE_MS = 1000;
  */
 export type LoginResult = 'done' | 'retryInClear';
 
-/** The request in flight: where its tokens go, and how it ends. */
-interface PendingResponse {
-  readonly onToken: (token: Token) => void;
-  /** The last token so far, which must end the response (03 §5.6). */
-  last: Token | undefined;
-  /** The last bytes of the message being read, as many as a DONE token has: where a cancel's acknowledgement is. */
-  tail: Buffer;
-  readonly resolve: () => void;
-  readonly reject: (error: AseError) => void;
-  /** The streamed request it is, if any: only it may pause reading, and be cancelled. */
-  readonly turn: Turn | undefined;
-  /** A transaction was open when the request was sent. */
-  readonly inTransaction: boolean;
-  /** The cancel under way, once an attention has been sent for it. */
-  attention: Cancel | undefined;
-  /**
-   * While the session opens, the messages of the message being read: one
-   * that ends without a final DONE may be a failed login script's (01
-   * §6.4). `undefined` once the session is open.
-   */
-  messages: ServerMessage[] | undefined;
-  /**
-   * No request asked for it: a message the server sent while the session
-   * opened and no request was in flight. Only a failed login script's may
-   * come so (01 §6.4); it fails the session at its end either way.
-   */
-  readonly unasked: boolean;
-}
-
-/** A streamed request's place in the queue. */
-interface Turn {
-  /** Its message has been sent (or was about to be, when encoding it failed). */
-  started: boolean;
-  /** Cancelled, with what it then fails with: not to be sent if it hasn't been. */
-  cancelled: AseError | undefined;
-  /** Settles once the connection is done with it. */
-  readonly over: PromiseWithResolvers<void>;
-  /** Cancels its execution with `reason`; resolves once the connection is done with it. */
-  readonly cancel: (reason: AseError) => Promise<void>;
-  /** Reading its response is paused until its reader takes more. */
-  paused: boolean;
-  /** No reader has taken its execution yet (D50). */
-  readonly unread: () => boolean;
-}
-
 /** EED: the password has expired, but the login is allowed, to change it (01 §7.4). */
 const PASSWORD_EXPIRED = 4022;
 
@@ -203,8 +150,11 @@ export class Session {
   readonly config: SessionConfig;
   private readonly transport: Transport;
   private readonly parser: TokenStreamParser<Token>;
+  /** Sends each message and reads its response. */
+  private readonly channel: ResponseChannel;
+  /** What a streamed request's turn needs of the session. */
+  private readonly turnHost: TurnHost;
   private currentState: SessionState = 'loggingIn';
-  private pending: PendingResponse | undefined;
   /** The streamed request whose turn it is, from its send until the connection is done with it. */
   private current: Turn | undefined;
   /** Requests run one after another (Rule 2): each waits for this. */
@@ -219,8 +169,6 @@ export class Session {
   private closeReason: AseError | undefined;
   /** The messages of the login, the setup batch and `init`, in the order they came. */
   private readonly startup: ServerMessage[] = [];
-  /** The session is still logging in or setting up: messages go to {@link startup}, not {@link onMessage}. */
-  private starting = true;
   /** The messages of a failed login script's message (EED 1638, 01 §6.4), once one has come. */
   private scriptFailed: ServerMessage[] | undefined;
   /** The login said the password has expired (EED 4022): the server runs nothing but a password change. */
@@ -229,15 +177,12 @@ export class Session {
   private info: ServerInfo = { name: '', version: '', tdsVersion: '' };
   private sessionSpid = 0;
   private currentDatabase = '';
-  private transactionOpen = false;
   /** Which charset text is in, as the login and `set char_convert` move it (02 §5.1). */
   private readonly charsets: SessionCharsets;
   private currentPacketSize = DEFAULT_PACKET_SIZE;
   /** From an ENVCHANGE, to apply once its message has been read (01 §3). */
   private newPacketSize: number | undefined;
   private granted: Capabilities = { request: new Set(), response: new Set() };
-  /** The probes sent after cancels so far: the next one's number is one more. */
-  private syncProbes = 0;
   /** Builds the messages of requests, as the session's charset and capabilities are now. */
   private readonly encoder: RequestEncoder;
   /** The statements prepared on this session and not deallocated. */
@@ -278,11 +223,54 @@ export class Session {
     this.transport = new Transport(
       stream,
       {
-        packet: (packet) => this.onPacket(packet),
+        packet: (packet) => this.channel.onPacket(packet),
         closed: (error) => this.onTransportClosed(error),
       },
       debug,
     );
+    this.channel = new ResponseChannel(
+      this.transport,
+      this.parser,
+      {
+        isClosed: () => this.currentState === 'closed',
+        closedError: () => this.closedError(),
+        destroy: (error) => this.destroy(error),
+        envChange: (token) => this.applyEnvChange(token),
+        cancelStarted: () => {
+          if (this.currentState === 'busy') this.setState('cancelling');
+        },
+        // During login the size changes only once the whole login response is in.
+        responseEnded: () => {
+          if (this.currentState !== 'loggingIn') this.adoptPacketSize();
+        },
+        cancelEnded: () => {
+          if (this.currentState === 'cancelling') this.setState('busy');
+        },
+        language: (sql) => this.encoder.language(sql),
+      },
+      { byteOrder: config.byteOrder, cancelTimeoutMs: config.cancelTimeoutMs, debug },
+      {
+        startup: () => this.startup,
+        scriptFailed: (messages) => {
+          this.scriptFailed = messages;
+        },
+      },
+    );
+    this.turnHost = {
+      inFlight: (turn) => this.channel.inFlight(turn),
+      pauseReading: () => this.transport.pause(),
+      resumeReading: () => this.transport.resume(),
+      interrupt: (turn, reason) => this.channel.cancel(turn, reason),
+      unreadReason: () => this.unreadReason,
+      abandonClaimed: () => this.abandonClaimed,
+      send: (payload, onToken, types, turn) =>
+        this.channel.send(PacketType.NORMAL, payload, onToken, types, turn),
+    };
+  }
+
+  /** The session is still logging in or setting up: messages go to {@link startup}, not {@link onMessage}. */
+  private get starting(): boolean {
+    return this.channel.isOpening;
   }
 
   get state(): SessionState {
@@ -305,7 +293,7 @@ export class Session {
 
   /** A transaction was open at the end of the last response (`DONE_INXACT`, 03 §5.5). */
   get inTransaction(): boolean {
-    return this.transactionOpen;
+    return this.channel.inTransaction;
   }
 
   /**
@@ -464,7 +452,7 @@ export class Session {
     // A message that came behind the last answer, read as it came, may
     // have closed the session: a failed login script's (01 §6.4), say.
     if (this.currentState === 'closed') throw this.closedError();
-    this.starting = false;
+    this.channel.opened();
     if (this.currentState === 'loggingIn') this.setState('ready');
   }
 
@@ -844,7 +832,7 @@ export class Session {
   cancel(): Promise<void> {
     const turn = this.current;
     if (turn === undefined) return Promise.resolve();
-    return turn.cancel(new AseError('ECANCEL', 'the request was cancelled'));
+    return turn.abort(new AseError('ECANCEL', 'the request was cancelled'));
   }
 
   /**
@@ -858,7 +846,7 @@ export class Session {
    * It can be cancelled (M6.2): by the execution, by `options.signal`, and
    * after `options.timeoutMs` from its send, not counting the time reading
    * is paused for the execution (D51). Cancelled before its turn, it
-   * is never sent; in flight, an attention stops it ({@link interrupt}),
+   * is never sent; in flight, an attention stops it ({@link ResponseChannel.cancel}),
    * and it fails with the cancel's reason once the connection is back in
    * step.
    *
@@ -872,7 +860,7 @@ export class Session {
     encode: () => Uint8Array | readonly Uint8Array[],
     sql: string | undefined,
     options: ResultOptions,
-    { finish, observe: watch, settled, batch }: StreamHooks<R, T> = {},
+    { finish, observe, settled, batch }: StreamHooks<R, T> = {},
   ): ExecutionStream<R, T> {
     const {
       rowMode = this.config.rowMode,
@@ -890,85 +878,28 @@ export class Session {
             check();
             return encode();
           };
-    const turn: Turn = {
-      started: false,
-      cancelled: undefined,
-      over: Promise.withResolvers(),
-      cancel: (reason) => execution.abort(reason),
-      paused: false,
-      unread: () => !execution.claimed,
-    };
-    const inFlight = (): boolean => this.pending !== undefined && this.pending.turn === turn;
-    const deadline =
-      timeoutMs > 0
-        ? new Deadline(timeoutMs, () => {
-            const took = `the request took over ${timeoutMs} ms and was cancelled`;
-            void execution.abort(new AseError('ETIMEOUT', took));
-          })
-        : undefined;
-    const control: ExecutionControl = {
-      pause: () => {
-        if (!inFlight()) return;
-        turn.paused = true;
-        this.transport.pause();
-        // The server only waits on TCP now: its time is what counts (D51).
-        deadline?.pause();
-        // Left unread when the connection is closing or going back to its
-        // pool: nobody will read it now (D50), so cancel it rather than
-        // wait. Not from inside the push that paused it.
-        const reason = this.unreadReason;
-        if (reason !== undefined && (this.abandonClaimed || !execution.claimed)) {
-          queueMicrotask(() => void execution.abort(reason));
-        }
-      },
-      resume: () => {
-        turn.paused = false;
-        deadline?.resume();
-        if (inFlight()) this.transport.resume();
-      },
-      cancel: (reason) => {
-        turn.cancelled = reason;
-        if (!turn.started) return undefined;
-        this.interrupt(turn, reason);
-        return turn.over.promise;
-      },
-    };
-    const execution = new ExecutionStream<R, T>(
+    const turn = new RequestTurn<R, T>(
+      this.turnHost,
       { rowMode, highWaterMark, errors, ...(finish !== undefined && { finish }) },
-      control,
+      timeoutMs,
     );
+    const { execution } = turn;
+    // The hooks first, then the execution.
+    const observers = [batch?.observe, observe].filter((hook) => hook !== undefined);
+    const onToken =
+      observers.length === 0
+        ? (token: Token): void => execution.push(token)
+        : (token: Token): void => {
+            for (const hear of observers) hear(token);
+            execution.push(token);
+          };
     this.serialize(async () => {
-      if (turn.cancelled !== undefined) return;
-      turn.started = true;
+      if (!turn.begin()) return;
       this.current = turn;
       try {
         await this.perform(encodeChecked, sql, async (encoded) => {
           const payloads = encoded instanceof Uint8Array ? [encoded] : encoded;
-          const observe = batch?.observe ?? watch;
-          const onToken =
-            observe === undefined
-              ? (token: Token): void => execution.push(token)
-              : (token: Token): void => {
-                  observe(token);
-                  execution.push(token);
-                };
-          try {
-            // A batch's next message goes out with reading as the last one
-            // left it: onPacket resumes the transport at a response's end,
-            // so a batch read through pauses would need to pause it again
-            // here. executeMany collects, so it never pauses (D51).
-            for (const [index, payload] of payloads.entries()) {
-              // Cancelled since its turn began (by the debug hook on hearing
-              // of it, or during the message before): not sent after all.
-              if (turn.cancelled !== undefined) throw turn.cancelled;
-              if (batch !== undefined && !batch.proceed(index)) break;
-              const response = this.send(PacketType.NORMAL, payload, onToken, types, turn);
-              deadline?.start();
-              await response;
-            }
-          } finally {
-            deadline?.clear();
-          }
+          await turn.send(payloads, onToken, types, batch?.proceed);
           return noop;
         });
       } finally {
@@ -978,13 +909,11 @@ export class Session {
       .then(
         () => {
           settled?.(turn.cancelled);
-          turn.over.resolve();
-          execution.end();
+          turn.end();
         },
         (error: unknown) => {
           settled?.(error ?? new Error('the request failed'));
-          turn.over.resolve();
-          execution.fail(error);
+          turn.fail(error);
         },
       )
       // Settling runs the application's side (a waiting next(), collect()):
@@ -993,33 +922,6 @@ export class Session {
     // Last: a signal that has already aborted cancels at once.
     if (signal !== undefined) execution.watch(signal);
     return execution;
-  }
-
-  /**
-   * Cancels `turn`'s request on the wire, if its response is still being
-   * read and no cancel is under way (03 §8.2): sends the attention, after
-   * which {@link onPacket} drops the response up to the server's
-   * acknowledgement and puts the connection back in step; the request then
-   * fails with `reason`. A response that has already been read is left
-   * alone: an attention with nothing to cancel is acknowledged all the
-   * same, which would only have to be read. If the cancel isn't over
-   * within `cancelTimeoutMs`, the connection is closed with
-   * `ECANCEL_TIMEOUT`.
-   */
-  private interrupt(turn: Turn, reason: AseError): void {
-    const pending = this.pending;
-    if (pending === undefined || pending.turn !== turn || pending.attention !== undefined) return;
-    if (this.transport.closed) return;
-    pending.attention = new Cancel(reason, {
-      byteOrder: this.config.byteOrder,
-      timeoutMs: this.config.cancelTimeoutMs,
-      onTimeout: (error) => this.destroy(error),
-      probe: () => this.probe(),
-    });
-    if (this.currentState === 'busy') this.setState('cancelling');
-    this.transport.attention();
-    // The acknowledgement comes after whatever the execution left unread.
-    this.transport.resume();
   }
 
   /**
@@ -1067,7 +969,7 @@ export class Session {
     try {
       await this.charsets.sync(async (sql, onMessage) => {
         const payload = this.encoder.language(sql);
-        await this.send(PacketType.NORMAL, payload, (token) => {
+        await this.channel.send(PacketType.NORMAL, payload, (token) => {
           const message = serverMessage(token);
           if (message !== undefined) onMessage(message);
         });
@@ -1110,9 +1012,9 @@ export class Session {
     this.unreadReason ??= reason;
     this.abandonClaimed ||= claimed;
     const turn = this.current;
-    const inFlight = turn !== undefined && this.pending?.turn === turn;
-    if (inFlight && turn.paused && (this.abandonClaimed || turn.unread())) {
-      void turn.cancel(this.unreadReason);
+    const inFlight = turn !== undefined && this.channel.inFlight(turn);
+    if (inFlight && turn.paused && (this.abandonClaimed || turn.unread)) {
+      void turn.abort(this.unreadReason);
     }
   }
 
@@ -1167,204 +1069,14 @@ export class Session {
    */
   private async exchange(type: number, payload: Uint8Array): Promise<Token[]> {
     const tokens: Token[] = [];
-    await this.send(type, payload, (token) => tokens.push(token));
+    await this.channel.send(type, payload, (token) => tokens.push(token));
     return tokens;
-  }
-
-  /**
-   * Sends one message and hands each token of the response to `onToken`
-   * as it arrives, its values decoded as `types` says (D33): every message
-   * sets its own, the driver's own requests the defaults, so none decodes
-   * by what a request before it asked for. Resolves once the response has
-   * been read, up to EOM.
-   */
-  private send(
-    type: number,
-    payload: Uint8Array,
-    onToken: (token: Token) => void,
-    types: TypeMapping = DEFAULT_TYPE_MAPPING,
-    turn?: Turn,
-  ): Promise<void> {
-    if (this.currentState === 'closed') return Promise.reject(this.closedError());
-    const stray = this.transport.buffered;
-    const unasked = this.pending?.unasked === true ? this.pending : undefined;
-    if (this.starting && (stray > 0 || unasked !== undefined)) {
-      // The rest of a message the server sent unasked while the session
-      // opens, maybe a failed login script's (01 §6.4): it is read first,
-      // and fails the session at its end either way. This request waits
-      // for it, unsent, and fails with it.
-      return new Promise((_, reject) => {
-        this.pending = { ...(unasked ?? this.unaskedResponse()), reject };
-      });
-    }
-    if (stray > 0) {
-      // Bytes that came while no request was in flight, short of a packet
-      // (a whole one fails as it arrives): read as the start of this
-      // request's answer, they would leave it waiting for good.
-      const what = `the server sent ${plural(stray, 'byte')} with no request in flight`;
-      this.destroy(new AseError('EPROTOCOL', what));
-      return Promise.reject(this.closedError());
-    }
-    return new Promise((resolve, reject) => {
-      this.pending = {
-        onToken,
-        last: undefined,
-        tail: NO_BYTES,
-        resolve,
-        reject,
-        turn,
-        inTransaction: this.transactionOpen,
-        attention: undefined,
-        messages: this.starting ? [] : undefined,
-        unasked: false,
-      };
-      // The previous response has been read to EOM: nothing is left to
-      // decode by its mapping (Rule 2).
-      this.parser.context.types = types;
-      this.transport.send(type, payload);
-    });
-  }
-
-  /** What reads a message no request asked for while the session opens (01 §6.4). */
-  private unaskedResponse(): PendingResponse {
-    return {
-      onToken: noop,
-      last: undefined,
-      tail: NO_BYTES,
-      resolve: noop,
-      reject: noop,
-      turn: undefined,
-      inTransaction: this.transactionOpen,
-      attention: undefined,
-      messages: [],
-      unasked: true,
-    };
   }
 
   private serialize<T>(task: () => Promise<T>): Promise<T> {
     const result = this.tail.then(task, task);
     this.tail = result.then(noop, noop);
     return result;
-  }
-
-  private onPacket(packet: Packet): void {
-    // While the session opens, a failed login script's message may come
-    // with no request in flight (01 §6.4): read it, to fail with it.
-    if (this.pending === undefined && this.starting) this.pending = this.unaskedResponse();
-    const pending = this.pending;
-    if (pending === undefined) {
-      const type = packet.type.toString(16).padStart(2, '0');
-      throw new AseError(
-        'EPROTOCOL',
-        `the server sent a packet (type 0x${type}) with no request in flight`,
-      );
-    }
-    const { parser } = this;
-    pending.tail = messageTail(pending.tail, packet.payload);
-    if (pending.attention !== undefined && (packet.status & PacketStatus.ATTNACK) !== 0) {
-      pending.attention.packetAcked();
-    }
-    if (pending.attention === undefined || pending.attention.parsing) {
-      try {
-        parser.push(packet.payload);
-        this.readTokens(pending);
-        if (packet.eom) parser.endMessage();
-      } catch (error) {
-        // A response being dropped may not parse to its end (03 §8.1).
-        if (pending.attention?.unparsable(error) !== true) throw error;
-      }
-    }
-    if (!packet.eom) return;
-
-    const attention = pending.attention;
-    const step = attention?.messageEnd(pending.tail);
-    if (step?.last !== undefined) pending.last = step.last;
-    if (step?.resetParser === true) parser.reset();
-    pending.tail = NO_BYTES;
-    const last = pending.last;
-    if (step !== undefined) {
-      if (!step.over) return;
-    } else if (pending.unasked || !(last !== undefined && isFinalDone(last))) {
-      // A failed login script's message: a lone EED 1638, no DONE (01 §6.4).
-      const messages = pending.messages ?? [];
-      const final = last !== undefined && isFinalDone(last);
-      const failure = final ? undefined : loginScriptFailure(messages, this.startup);
-      if (failure !== undefined) {
-        this.scriptFailed = messages;
-        throw failure;
-      }
-      if (pending.unasked) {
-        throw new AseError('EPROTOCOL', 'the server sent a message with no request in flight');
-      }
-      // A response ends with a DONE or DONEPROC without MORE (03 §5.6).
-      const what = last === undefined ? 'no token' : last.type;
-      throw new AseError('EPROTOCOL', `the response ended with ${what}, not a final DONE`);
-    }
-    // Nothing may follow a response until the next request is sent (Rule
-    // 2): bytes already here would be read as the start of its answer.
-    // While the session opens, a failed login script's message may: it is
-    // read next, as a message no request asked for (01 §6.4).
-    const extra = this.transport.buffered;
-    if (extra > 0 && !this.starting) {
-      throw new AseError(
-        'EPROTOCOL',
-        `the server sent ${plural(extra, 'byte')} after the response, with no request in flight`,
-      );
-    }
-    this.pending = undefined;
-    // After a cancel too: the acknowledgement and the probes' answers carry it (03 §8.3).
-    if (last !== undefined && isDone(last)) this.transactionOpen = inTransaction(last);
-    // During login the size changes only once the whole login response is in.
-    if (this.currentState !== 'loggingIn') this.adoptPacketSize();
-    // A streamed request may have paused reading in its last packet: what
-    // comes next is the next request's.
-    this.transport.resume();
-    if (attention === undefined) {
-      pending.resolve();
-      return;
-    }
-    attention.stop();
-    if (this.currentState === 'cancelling') this.setState('busy');
-    pending.reject(attention.failure(pending.inTransaction, this.transactionOpen));
-  }
-
-  /** Takes the tokens that are complete so far: to the request, or dropped once it is being cancelled. */
-  private readTokens(pending: PendingResponse): void {
-    const { parser } = this;
-    const { debug } = this.config;
-    for (let token = parser.next(); token !== undefined; token = parser.next()) {
-      if (debug !== undefined) emitDebug(debug, { kind: 'token', token });
-      // Also in a response being dropped: what the request did stays done.
-      if (token.type === 'ENVCHANGE') this.applyEnvChange(token);
-      pending.last = token;
-      if (pending.messages !== undefined) {
-        const message = serverMessage(token);
-        if (message !== undefined) pending.messages.push(message);
-      }
-      // Read anew for each token: the debug hook may have cancelled the request.
-      const attention = pending.attention;
-      if (attention === undefined) {
-        if (isDone(token) && isAttentionAck(token)) {
-          // Reading it as the response would put every later request one answer out of step.
-          throw new AseError(
-            'EPROTOCOL',
-            'the server acknowledged a cancel (a DONE with ATTN) that no request had sent',
-          );
-        }
-        pending.onToken(token);
-      } else {
-        attention.token(token);
-      }
-    }
-  }
-
-  /** Sends the next probe of a cancel (03 §8.4), numbered as no probe of this session before it. */
-  private probe(): number {
-    this.syncProbes += 1;
-    const sql = probeSql(this.syncProbes);
-    const payload = this.encoder.language(sql);
-    this.transport.send(PacketType.NORMAL, payload);
-    return this.syncProbes;
   }
 
   /** Database, charset and packet size changes (03 §7.1); other kinds are ignored. */
@@ -1424,21 +1136,12 @@ export class Session {
     // They die with the connection (03 §4.3).
     this.statements.clear();
     // First: nothing is in flight any more, whoever hears of the close.
-    const pending = this.pending;
-    this.pending = undefined;
-    pending?.attention?.stop();
+    const reject = this.channel.abandon();
     this.setState('closed');
-    pending?.reject(error ?? new AseError('ECLOSED', 'the connection was closed'));
+    reject?.(error ?? new AseError('ECLOSED', 'the connection was closed'));
     this.closed.resolve();
     this.onClose?.(error);
   }
-}
-
-const NO_BYTES: Buffer = Buffer.alloc(0);
-
-/** What ends a response: a DONE or DONEPROC without MORE (03 §5.6). */
-function isFinalDone(token: Token): token is DoneToken {
-  return (token.type === 'DONE' || token.type === 'DONEPROC') && !hasMore(token);
 }
 
 function onOff(value: boolean): string {
