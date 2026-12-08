@@ -436,10 +436,14 @@ then, if Options has TDS_RPC_PARAMS: PARAMFMT|PARAMFMT2, PARAMS
   procedure is recompiled; `recompile` on the call doesn't help. **Positional** parameters
   convert right whatever their size, inputs and outputs, and so do named ones at the declared
   size; 15.7 ESD#1 converts right in every case. Simpler procedures (no `@@identity` read)
-  converted right named too. So the driver sends no numeric or decimal at a size the caller
-  didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint past 64
-  bits (NUMN at its own precision), D39. A caller that names a size other than the
-  procedure's is still exposed on 16.0.
+  converted right named too. So the driver sends no *named* numeric or decimal at a size the
+  caller didn't give: in a call it refuses one without a precision (`EPARAM`), and a bigint
+  past 64 bits (NUMN at its own precision), D39. A positional input goes at the value's own
+  size, as jConnect's CallableStatement sends it (LIVE 2026-12-08: `[Decimal '1.5']` into a
+  fresh `@t numeric(10,2)` procedure of that shape, as its first call, stored 1.50 on 16.0 and
+  15.7, and `exec p 3.25` afterwards read 3.25). An output still needs its size, as its format
+  bounds what comes back. A caller that names a size other than the procedure's is still
+  exposed on 16.0.
 * An output parameter's format bounds what comes back (LIVE, M5.2, M5.4): `varchar(5)` and
   `univarchar(5)` outputs of a procedure that set 60 and 30 characters came back as 5, a
   VARCHAR(255) for a 600-byte `varchar(1000)` as 255 bytes, silently; a `CHAR(255)` for a

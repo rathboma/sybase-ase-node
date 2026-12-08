@@ -297,7 +297,7 @@ describe('callProcedure()', () => {
     expect(unsized).toMatchObject({
       code: 'EPARAM',
       message: expect.stringMatching(
-        /^parameter @t: a decimal parameter of a procedure call needs/,
+        /^parameter @t: a named or output decimal parameter of a procedure call needs/,
       ),
     });
     expect(await rejection(conn.callProcedure('p', [sql.Output(sql.Numeric)]))).toMatchObject({
@@ -305,6 +305,9 @@ describe('callProcedure()', () => {
       message: expect.stringMatching(/^parameter \[0\]: /),
     });
     expect(server.received.length).toBe(before);
+    // A positional input goes at its own size, as jConnect sends it (03 §3.2).
+    await conn.callProcedure('p', [{ type: sql.Decimal, value: '1.5' }, 2n ** 70n]);
+    expect(server.received.length).toBe(before + 1);
     expect(conn.state).toBe('ready');
     await conn.close();
   });

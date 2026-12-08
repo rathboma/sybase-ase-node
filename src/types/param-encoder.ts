@@ -207,7 +207,7 @@ export function encodeParams(params: readonly ParamInput[], ctx: ParamContext): 
  * Anything else is `EPARAM`.
  */
 export function encodeParam(name: string, value: unknown, ctx: ParamContext): EncodedParam {
-  const { encoded, output } = encodeValue(value, ctx);
+  const { encoded, output } = encodeValue(value, ctx, name !== '');
   return frameParam(name, encoded, output, ctx);
 }
 
@@ -215,12 +215,14 @@ export function encodeParam(name: string, value: unknown, ctx: ParamContext): En
 export function encodeValue(
   value: unknown,
   ctx: ParamContext,
+  named = true,
 ): { readonly encoded: Encoded; readonly output: boolean } {
+  // ASE 16.0 misreads only a named numeric input of another size (03 §3.2).
+  const sized = ctx.rpc === true && named;
   let encoded: Encoded;
   let output = false;
   if (isTypedParam(value)) {
     let type = resolveType(value);
-    if (ctx.rpc) checkCallPrecision(type);
     if (value.output !== undefined && typeof value.output !== 'boolean') {
       throw new AseError(
         'EPARAM',
@@ -228,6 +230,8 @@ export function encodeValue(
       );
     }
     output = value.output === true;
+    // An output's format bounds what comes back: always the declared size.
+    if (sized || (ctx.rpc && output)) checkCallPrecision(type);
     let initial = value.value ?? null;
     if (output) {
       if (type.type === 'text' || type.type === 'unitext' || type.type === 'image') {
@@ -243,7 +247,7 @@ export function encodeValue(
     }
     encoded = encodeTyped(initial, type, ctx);
   } else {
-    encoded = infer(value, ctx);
+    encoded = infer(value, ctx, sized);
   }
   return { encoded, output };
 }
@@ -298,7 +302,7 @@ function checkCallPrecision(type: ResolvedType): void {
   if (takesPrecision(type.type) && type.precision === undefined) {
     throw new AseError(
       'EPARAM',
-      `a ${type.type} parameter of a procedure call needs the precision and scale the procedure declares (sql.Decimal(10, 2)): ASE 16.0 misreads one of another size`,
+      `a named or output ${type.type} parameter of a procedure call needs the precision and scale the procedure declares (sql.Decimal(10, 2)): ASE 16.0 misreads a named one of another size, and an output comes back at its format's. A positional input may leave them out`,
     );
   }
 }
@@ -414,7 +418,8 @@ function cutByConversion(text: string, ctx: ParamContext): boolean {
   return text.includes('\0') && converts(ctx);
 }
 
-function infer(value: unknown, ctx: ParamContext): Encoded {
+/** A value's type, inferred; `sized`: a numeric must have a size of the caller's (see `checkCallPrecision`). */
+function infer(value: unknown, ctx: ParamContext, sized: boolean): Encoded {
   if (value === null || value === undefined) return encodeTyped(null, { type: 'varbinary' }, ctx);
   switch (typeof value) {
     case 'boolean':
@@ -432,7 +437,7 @@ function infer(value: unknown, ctx: ParamContext): Encoded {
         return encodeTyped(value, { type: 'unsigned bigint' }, ctx);
       }
       // As NUMN at its own precision, which a procedure call can't take.
-      if (ctx.rpc) checkCallPrecision({ type: 'numeric' });
+      if (sized) checkCallPrecision({ type: 'numeric' });
       return encodeTyped(value, { type: 'numeric' }, ctx);
     case 'string':
       return inferString(value, ctx);
