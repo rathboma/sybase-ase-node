@@ -185,6 +185,14 @@ describe('DeferredExecution', () => {
     expect(await rows.next()).toEqual({ done: true, value: undefined });
   });
 
+  it('leaving the loop before a connection ends a waiting next() with done, as on a connection', async () => {
+    const deferred = new DeferredExecution<Row>(undefined);
+    const rows = deferred.rows();
+    const pending = rows.next();
+    expect(await rows.return?.()).toEqual({ done: true, value: undefined });
+    expect(await pending).toEqual({ done: true, value: undefined });
+  });
+
   it('cancel() once running cancels the connection’s execution, then waits for it to be back', async () => {
     const deferred = new DeferredExecution<Row>(undefined);
     const { execution, calls } = inner();

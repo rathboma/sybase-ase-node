@@ -546,8 +546,7 @@ export class Pool extends EventEmitter<PoolEvents> implements AsyncDisposable {
         if (this.ended) this.abandon(connection);
         // Back as soon as the connection is done with the request, read or
         // not: what the reader hasn't taken yet waits in the execution.
-        // (What `connection.execute()` returns is an ExecutionStream.)
-        const running = connection.execute<R>(sql as string, params, options) as ExecutionStream<R>;
+        const running = connection.executeForPool<R>(sql, params, options);
         execution.start(
           running,
           running.settled.then(() => connection.release()),
@@ -964,6 +963,19 @@ export class PooledConnection extends Connection {
   constructor(session: Session, giveBack: (freeze: () => void) => Promise<void>) {
     super(session, false);
     this.giveBack = giveBack;
+  }
+
+  /**
+   * `pool.execute()`'s request: {@link Connection.execute}, as the stream it is.
+   *
+   * @internal
+   */
+  executeForPool<R>(
+    sql: string | Statement,
+    params: Params | undefined,
+    options: RequestOptions | undefined,
+  ): ExecutionStream<R> {
+    return this.stream<R>(sql, params, options);
   }
 
   override get state(): ConnectionState {

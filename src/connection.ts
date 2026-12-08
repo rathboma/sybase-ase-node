@@ -368,6 +368,15 @@ export class Connection extends EventEmitter<ConnectionEvents> {
   ): Execution<R>;
   execute<R = Row>(sql: Statement, params?: undefined, options?: RequestOptions): Execution<R>;
   execute<R>(sql: string | Statement, params?: Params, options?: RequestOptions): Execution<R> {
+    return this.stream<R>(sql, params, options);
+  }
+
+  /** {@link execute}, as the stream it is: `settled` says when the connection is done with it. */
+  protected stream<R>(
+    sql: string | Statement,
+    params: Params | undefined,
+    options: RequestOptions | undefined,
+  ): ExecutionStream<R> {
     return ExecutionStream.attempt(() => {
       const session = this.access.forRequest();
       const [, request] = this.sqlRequest(sql, params, options);

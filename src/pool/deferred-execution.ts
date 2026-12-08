@@ -14,6 +14,9 @@ import { type Consumer, ExecutionStream, readingTwice } from '../session/executi
 
 const DONE: IteratorReturnResult<undefined> = Object.freeze({ done: true, value: undefined });
 
+/** The messages before the request has run: none. */
+const NO_MESSAGES: readonly ServerMessage[] = Object.freeze([]);
+
 export class DeferredExecution<R> implements Execution<R> {
   /** Aborts when the request stops waiting for a connection: cancelled before it had one. */
   readonly waiting: AbortSignal;
@@ -28,6 +31,8 @@ export class DeferredExecution<R> implements Execution<R> {
   private iterating: AsyncIterator<unknown> | undefined;
   /** collect()'s promise, before there is an inner execution. */
   private collecting: PromiseWithResolvers<QueryResult<R>> | undefined;
+  /** The loop was left before the request had a connection: its waiting next() calls end. */
+  private returned = false;
   /** Stops watching the signal: set until the request has a connection. */
   private unwatch: (() => void) | undefined;
 
@@ -69,8 +74,9 @@ export class DeferredExecution<R> implements Execution<R> {
     this.start(ExecutionStream.failed<R>(error), Promise.resolve());
   }
 
+  /** The running execution's messages; none (a fresh read is needed) until it runs. */
   get messages(): readonly ServerMessage[] {
-    return this.inner?.messages ?? [];
+    return this.inner?.messages ?? NO_MESSAGES;
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<ResultEvent<R>> {
@@ -141,6 +147,7 @@ export class DeferredExecution<R> implements Execution<R> {
   private iterator<V>(): AsyncIterableIterator<V> {
     const next = async (): Promise<IteratorResult<V>> => {
       if (this.iterating === undefined) await this.started.promise;
+      if (this.returned) return DONE;
       const iterating = this.iterating as AsyncIterator<V>;
       const step = iterating.next();
       // The last step: once the connection is back.
@@ -156,8 +163,12 @@ export class DeferredExecution<R> implements Execution<R> {
       );
     };
     const stop = async (): Promise<IteratorResult<V>> => {
-      // `break` before there was a connection: never sent.
-      if (this.iterating === undefined) await this.cancel();
+      // `break` before there was a connection: never sent, and the
+      // next() calls waiting end as the loop does.
+      if (this.iterating === undefined) {
+        this.returned = true;
+        await this.cancel();
+      }
       const iterating = this.iterating as AsyncIterator<V> | undefined;
       const step = (await iterating?.return?.()) ?? DONE;
       // The cancel, then the connection back, first.
