@@ -49,9 +49,6 @@ runs.
 npm install sybase-ase-node
 ```
 
-Until the first release is on npm, build it from a clone (`npm ci && npm
-run build`) and install the folder.
-
 **Node** 22.12 or later. The package is ESM and CommonJS
 (`require('sybase-ase-node')` works), with TypeScript types for both.
 
@@ -878,12 +875,13 @@ tools/dev-setup.sh --jconnect                  # extracts jConnect once (a 3.3 G
 RUN_DIFFERENTIAL=1 npm run test:differential
 ```
 
-Releases: bump the version and push the tag (`npm version 1.2.3 && git
-push --follow-tags`, from `main`).
+Releases: run the tests, then `bin/make-release.sh` on an up-to-date
+`main`. It suggests the next version, bumps `package.json`, and pushes the
+commit and its `vX.Y.Z` tag.
 [`release.yml`](https://github.com/rathboma/sybase-ase-node/blob/main/.github/workflows/release.yml)
-checks the tag matches `package.json`, builds and checks the
-package, and publishes (tests run before you cut the release, not here) to npm
-(`next` for a prerelease such as `1.3.0-beta.1`, else `latest`).
+then checks the tag matches `package.json`, builds and checks the package,
+and publishes to npm (`next` for a prerelease such as `1.3.0-beta.1`, else
+`latest`).
 
 Contributors (human or AI) should start with
 [`CLAUDE.md`](https://github.com/rathboma/sybase-ase-node/blob/main/CLAUDE.md).
