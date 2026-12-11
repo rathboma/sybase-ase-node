@@ -1,6 +1,6 @@
 {
   "name": "sybase-ase-node",
-  "version": "0.0.4",
+  "version": "0.1.0",
   "description": "Pure TypeScript driver for SAP/Sybase ASE, speaking TDS 5.0 directly",
   "keywords": [
     "sybase",
