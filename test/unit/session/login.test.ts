@@ -257,6 +257,33 @@ describe('logIn', () => {
     ).rejects.toMatchObject({ code: 'ELOGIN', message: expect.stringContaining('in clear') });
   });
 
+  it('under prefer, retries in clear for an old scheme, the password unencoded', async () => {
+    const offer = response('jconnect/encrypted-password', 0).map((token) =>
+      token.type === 'MSG' ? { ...token, id: MsgId.SEC_ENCRYPT2 } : token,
+    );
+    const { send, sent } = exchange(offer);
+    let encoded = false;
+    const prefer: LoginOptions = {
+      ...options,
+      passwordEncryption: 'prefer',
+      password: () => {
+        encoded = true;
+        return Buffer.from('secret');
+      },
+    };
+    await expect(logIn(send, Buffer.alloc(0), prefer, () => {})).resolves.toBe('retryInClear');
+    expect(sent).toEqual([PacketType.LOGIN]);
+    expect(encoded).toBe(false);
+  });
+
+  it('a second negotiation is EPROTOCOL', async () => {
+    const offer = response('jconnect/encrypted-password', 0);
+    const { send } = exchange(offer, offer);
+    await expect(logIn(send, Buffer.alloc(0), options, () => {})).rejects.toMatchObject({
+      code: 'EPROTOCOL',
+    });
+  });
+
   it('throws the refusal', async () => {
     const { send } = exchange(
       tokens(loginAckBytes('le', LoginStatus.FAIL), doneBytes('le', DoneStatus.ERROR)),
