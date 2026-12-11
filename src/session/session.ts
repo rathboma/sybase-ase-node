@@ -14,20 +14,12 @@ import {
   MAX_PACKET_LENGTH,
   PacketType,
 } from '../protocol/packet.ts';
-import {
-  encodeDynamicDealloc,
-  encodeDynamicExec,
-  encodeDynamicPrepare,
-  encodeExecFormat,
-} from '../protocol/requests/dynamic.ts';
 import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
-import { hasError } from '../protocol/tokens/done.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
-import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.ts';
 import { quoteIdentifier } from '../sql/identifier.ts';
@@ -41,13 +33,19 @@ import { type CharsetResolver, charsetResolver, SessionCharsets } from './charse
 import { RequestEncoder } from './encode.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionStream } from './execution.ts';
 import { interpretLoginResponse, loginScriptFailure, passwordReply } from './login.ts';
-import { isDone, isErrorMessage, serverMessage, serverMessages } from './messages.ts';
+import { serverMessage, serverMessages } from './messages.ts';
 import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import { ResponseChannel } from './response-channel.ts';
-import { StatementRegistry, type StatementState } from './statements.ts';
+import { PreparedStatements } from './statements.ts';
 import { TransactionMemory } from './transaction-state.ts';
-import { RequestTurn, type Turn, type TurnHost } from './turn.ts';
+import {
+  type BatchHooks,
+  RequestTurn,
+  type StreamHooks,
+  type Turn,
+  type TurnHost,
+} from './turn.ts';
 import type {
   BatchRequest,
   Prepared,
@@ -77,35 +75,8 @@ export type {
   WaitOptions,
 } from './types.ts';
 
-/** "Prepared statement ... does not exist" (LIVE). */
-const NO_SUCH_STATEMENT = 590;
-
 /** What a logout's wait resolves with when its time is up. */
 const LATE = Symbol('late');
-
-/** What {@link Session.stream} does besides streaming a response. */
-interface StreamHooks<R, T extends QueryResult<R> = QueryResult<R>> {
-  /** Makes the result `collect()` resolves with (a procedure's output parameters). */
-  readonly finish?: ((result: QueryResult<R>, outputs: readonly OutputParam[]) => T) | undefined;
-  /** Hears each token of the response before the execution does. */
-  readonly observe?: ((token: Token) => void) | undefined;
-  /**
-   * Hears once that the connection is done with the request: with
-   * `undefined` when its response was read to the end, else what failed
-   * it (never sent, cancelled, the connection lost).
-   */
-  readonly settled?: ((error: unknown) => void) | undefined;
-  /** Sends a batch's messages ({@link executeMany}). */
-  readonly batch?: BatchHooks | undefined;
-}
-
-/** How {@link Session.stream} sends a batch's messages. */
-interface BatchHooks {
-  /** Sees each token of the responses, before the execution. */
-  observe(token: Token): void;
-  /** Before message `index` is sent: false sends no more. */
-  proceed(index: number): boolean;
-}
 
 /**
  * What {@link Session.runSql} produced, for tests: the response's tokens and messages.
@@ -189,8 +160,8 @@ export class Session {
   private granted: Capabilities = { request: new Set(), response: new Set() };
   /** Builds the messages of requests, as the session's charset and capabilities are now. */
   private readonly encoder: RequestEncoder;
-  /** The statements prepared on this session and not deallocated. */
-  private readonly statements = new StatementRegistry();
+  /** The statements prepared on this session and not deallocated, and their requests. */
+  private readonly statements: PreparedStatements;
   /** What the transaction helpers remember of this session (src/session/transaction.ts). */
   readonly transactions: TransactionMemory = new TransactionMemory();
 
@@ -260,6 +231,12 @@ export class Session {
         },
       },
     );
+    this.statements = new PreparedStatements({
+      config,
+      stream: (encode, sql, options, hooks) => this.stream(encode, sql, options, hooks),
+      encoder: this.encoder,
+      isClosed: () => this.currentState === 'closed',
+    });
     this.turnHost = {
       inFlight: (turn) => this.channel.inFlight(turn),
       pauseReading: () => this.transport.pause(),
@@ -574,136 +551,19 @@ export class Session {
     return execution.collect();
   }
 
-  /**
-   * Prepares `request.sql` (`?` placeholders, in the session charset when
-   * its turn comes) as a statement of this session, after any request
-   * before it (03 §4): one DYNAMIC PREPARE (DYNAMIC2 when the server
-   * granted WIDETABLE) whose text is `create proc <id> as <sql>`, the id
-   * new to the session. Resolves with the id, the parameter formats the
-   * server inferred, and the columns of the first result set it
-   * described. A prepare the server refuses (7332 for a `?` outside a
-   * WHERE, SET or VALUES, 208 for a missing table) rejects with its
-   * `ServerError` and leaves no statement behind (LIVE). One cut short
-   * once sent (a cancel, a timeout) may have left one: it is deallocated
-   * in the background, whatever that answers.
-   */
-  async prepare(request: PrepareRequest): Promise<Prepared> {
-    const id = this.statements.newId();
-    let params: readonly ParamFormat[] = [];
-    let formatSeen = false;
-    let sent = false;
-    const encode = (): Buffer => {
-      const payload = encodeDynamicPrepare(
-        id,
-        this.charsets.current.encode(request.sql),
-        this.config.byteOrder,
-        this.encoder.wide(),
-      );
-      this.statements.add(id);
-      sent = true;
-      return payload;
-    };
-    const observe = (token: Token): void => {
-      // The parameters' format comes before any row format (LIVE).
-      if ((token.type === 'PARAMFMT' || token.type === 'PARAMFMT2') && !formatSeen) {
-        formatSeen = true;
-        params = token.params;
-      } else if (token.type === 'ROWFMT' || token.type === 'ROWFMT2') {
-        formatSeen = true;
-      }
-    };
-    const execution = this.stream<Row>(
-      encode,
-      request.sql,
-      { ...request, errors: 'throw' },
-      { observe },
-    );
-    try {
-      const result = await execution.collect();
-      return { id, params, columns: result.resultSets[0]?.columns ?? [] };
-    } catch (error) {
-      if (sent) {
-        if (error instanceof ServerError) {
-          // A refused prepare leaves nothing (LIVE: a later EXEC is 590).
-          this.statements.delete(id);
-        } else if (this.currentState !== 'closed') {
-          void this.deallocate(id).catch(noop);
-        }
-      }
-      throw error;
-    }
+  /** Prepares a statement of this session, after any request before it ({@link PreparedStatements.prepare}). */
+  prepare(request: PrepareRequest): Promise<Prepared> {
+    return this.statements.prepare(request);
   }
 
-  /**
-   * Executes prepared statement `request.id` with `request.params`, in
-   * order, after any request before it, and streams its results as
-   * {@link execute} does: DYNAMIC EXEC, then PARAMFMT and PARAMS. The
-   * values are encoded as a procedure call's (a BLOB with its LOB
-   * usertype, LIVE), unnamed (03 §4.3). Where the server granted
-   * capability 104 and the statement's last execution, read to its end
-   * without an error, sent the very same format, the format is left out
-   * (`SUPPRESS_PARAMFMT`), as jConnect does; the server keeps the last
-   * format per statement (LIVE). A statement that has been deallocated
-   * fails the execution with `ECLOSED`, unsent.
-   */
+  /** Executes a prepared statement, after any request before it ({@link PreparedStatements.execute}). */
   executePrepared<R>(request: PreparedExecRequest): ExecutionStream<R> {
-    const { id, params, types = this.config.types } = request;
-    let state: StatementState | undefined;
-    let format: Buffer | undefined;
-    let failed = false;
-    const encode = (): Buffer => {
-      state = this.statements.get(id);
-      if (state === undefined) {
-        throw new AseError('ECLOSED', `the prepared statement ${id} has been deallocated`);
-      }
-      const granted = this.granted.request;
-      const encoded = this.encoder.params(params, types, 'dynamic');
-      const options = { ...this.encoder.options(), wide: this.encoder.wide() };
-      format = encoded.length === 0 ? undefined : encodeExecFormat(encoded, options);
-      const suppress = this.statements.sending(
-        state,
-        format,
-        granted.has(RequestCapability.REQ_DYNAMIC_SUPPRESS_PARAMFMT),
-      );
-      return encodeDynamicExec(id, encoded, { ...options, suppressFormat: suppress, format });
-    };
-    const observe = (token: Token): void => {
-      if (isDone(token)) {
-        if (hasError(token)) failed = true;
-        return;
-      }
-      const message = serverMessage(token);
-      if (message !== undefined && isErrorMessage(message)) failed = true;
-    };
-    const settled = (error: unknown): void => {
-      if (error === undefined && !failed && state !== undefined) {
-        this.statements.succeeded(id, state, format);
-      }
-    };
-    return this.stream<R>(encode, undefined, request, { observe, settled });
+    return this.statements.execute(request);
   }
 
-  /**
-   * Deallocates prepared statement `id` (DYNAMIC DEALLOC) after any
-   * request before it. The session forgets it at its turn; a statement
-   * the server doesn't have (590) counts as deallocated. Rejects as
-   * {@link ping} does, and with the server's error; then the session
-   * keeps it, for {@link deallocateAll}.
-   */
+  /** Deallocates a prepared statement, after any request before it ({@link PreparedStatements.deallocate}). */
   deallocate(id: string, options: WaitOptions = {}): Promise<void> {
-    let state: StatementState | undefined;
-    const encode = (): Buffer => {
-      state = this.statements.take(id);
-      return encodeDynamicDealloc(id, this.config.byteOrder, this.encoder.wide());
-    };
-    return this.stream<never>(encode, undefined, { ...options, errors: 'throw' })
-      .collect()
-      .then(noop, (error: unknown) => {
-        if (error instanceof ServerError && error.number === NO_SUCH_STATEMENT) return;
-        if (state !== undefined && this.currentState !== 'closed')
-          this.statements.restore(id, state);
-        throw error;
-      });
+    return this.statements.deallocate(id, options);
   }
 
   /**
@@ -713,7 +573,7 @@ export class Session {
    */
   async deallocateAll(): Promise<void> {
     await this.drain();
-    for (const id of this.statements.ids()) await this.deallocate(id);
+    await this.statements.deallocateAll();
   }
 
   /** Statement `id` is prepared on this session and hasn't been deallocated, as far as it knows. */
