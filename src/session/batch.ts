@@ -84,11 +84,12 @@ export interface BatchHost {
 }
 
 /**
- * `executeMany()` (Session): runs `request.sql`, one DML statement, once per row of parameters, as
- * a batched language command (03 §2.4): requests of one packet each (or
- * of one row, when a row needs more), one after the other in the same
- * turn, the next sent only while every row so far ran. Resolves with each row's count and errors ({@link BatchTracker});
- * with `errors: 'throw'`, rejects with a `ServerError` for the first
+ * Runs `request.sql`, one DML statement, once per row of parameters, as
+ * a batched language command (03 §2.4), for `Session.executeMany()`:
+ * requests of one packet each (or of one row, when a row needs more),
+ * one after the other in the same turn, the next sent only while every
+ * row so far ran. Resolves with each row's count and errors
+ * ({@link BatchTracker}); with `errors: 'throw'`, rejects with a `ServerError` for the first
  * error, its `row` saying which, and the batch's result as `partial`.
  * Every row is encoded, to one format per parameter, before anything is
  * sent: a value that can't be is `EPARAM` (src/types/param-batch.ts),

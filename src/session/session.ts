@@ -36,7 +36,7 @@ import { serverMessage, serverMessages } from './messages.ts';
 import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
 import { ResponseChannel } from './response-channel.ts';
-import { PreparedStatements } from './statements.ts';
+import { PreparedStatements, type StatementHost } from './statements.ts';
 import { TransactionMemory } from './transaction-state.ts';
 import { RequestTurn, type StreamHooks, type Turn, type TurnHost } from './turn.ts';
 import type {
@@ -153,8 +153,8 @@ export class Session {
   private granted: Capabilities = { request: new Set(), response: new Set() };
   /** Builds the messages of requests, as the session's charset and capabilities are now. */
   private readonly encoder: RequestEncoder;
-  /** What `executeMany()` needs of the session. */
-  private readonly batchHost: BatchHost;
+  /** What the request modules (statements.ts, batch.ts) need of the session. */
+  private readonly requestHost: StatementHost & BatchHost;
   /** The statements prepared on this session and not deallocated, and their requests. */
   private readonly statements: PreparedStatements;
   /** What the transaction helpers remember of this session (src/session/transaction.ts). */
@@ -226,19 +226,15 @@ export class Session {
         },
       },
     );
-    this.statements = new PreparedStatements({
+    this.requestHost = {
       config: this.config,
       stream: (encode, sql, options, hooks) => this.stream(encode, sql, options, hooks),
       encoder: this.encoder,
       isClosed: () => this.currentState === 'closed',
-    });
-    this.batchHost = {
-      config: this.config,
-      stream: (encode, sql, options, hooks) => this.stream(encode, sql, options, hooks),
-      encoder: this.encoder,
       packetRoom: () => this.currentPacketSize - HEADER_LENGTH,
       serverVersion: () => this.info.version,
     };
+    this.statements = new PreparedStatements(this.requestHost);
     this.turnHost = {
       inFlight: (turn) => this.channel.inFlight(turn),
       pauseReading: () => this.transport.pause(),
@@ -585,7 +581,7 @@ export class Session {
 
   /** Runs one DML statement once per row of parameters, after any request before it ({@link executeBatch}). */
   executeMany(request: BatchRequest): Promise<BatchResult> {
-    return executeBatch(this.batchHost, request);
+    return executeBatch(this.requestHost, request);
   }
 
   /**
