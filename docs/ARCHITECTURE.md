@@ -317,11 +317,14 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   (`RequestTurn`: a streamed request's execution and the session's side of
   it: pause and resume, the cancel before or after its send, the timeout
   that doesn't count paused time (D51), the D50 abandon check, a batch's
-  messages one by one), `charsets.ts` (`SessionCharsets`: which
+  messages one by one; and `RequestStreamer`, how the request modules
+  queue a request through `Session.stream()`), `charsets.ts` (`SessionCharsets`: which
   charset text is in, as the login's ENVCHANGE and `set char_convert`
   move it, 02 §5.1; the `@@client_csname` check goes in as a callback),
-  `statements.ts` (`StatementRegistry`: the prepared statements' ids and
-  last formats, 03 §4), `batch.ts` (`packBatch`, how `executeMany()`'s
+  `statements.ts` (`PreparedStatements`: the prepared statements'
+  requests, DYNAMIC PREPARE, EXEC and DEALLOC, queued through the
+  session's `stream()`, and the `StatementRegistry` of their ids and last
+  formats, 03 §4), `batch.ts` (`packBatch`, how `executeMany()`'s
   rows go into requests, and `BatchTracker`, 03 §2.4), `cancel.ts`
   (`Cancel`: one cancel's state machine, fed the tokens and the ends of
   messages: the acknowledgement, the probes, its timer, 03 §8), `open.ts`

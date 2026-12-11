@@ -12,6 +12,45 @@ import type { QueryResult } from '../result.ts';
 import type { TypeMapping } from '../types/type-options.ts';
 import { Deadline } from './deadline.ts';
 import { type ExecutionControl, type ExecutionOptions, ExecutionStream } from './execution.ts';
+import type { OutputParam } from './response.ts';
+import type { ResultOptions } from './types.ts';
+
+/**
+ * Queues a request on the session, to stream its response into the
+ * execution returned (Session.stream): what the request modules
+ * (statements.ts, batch.ts) send their requests with. `encode` builds the
+ * message, or a batch's messages, when the request's turn comes.
+ */
+export type RequestStreamer = <R, T extends QueryResult<R> = QueryResult<R>>(
+  encode: () => Uint8Array | readonly Uint8Array[],
+  sql: string | undefined,
+  options: ResultOptions,
+  hooks?: StreamHooks<R, T>,
+) => ExecutionStream<R, T>;
+
+/** What a request streamed by the session ({@link RequestStreamer}) does besides streaming its response. */
+export interface StreamHooks<R, T extends QueryResult<R> = QueryResult<R>> {
+  /** Makes the result `collect()` resolves with (a procedure's output parameters). */
+  readonly finish?: ((result: QueryResult<R>, outputs: readonly OutputParam[]) => T) | undefined;
+  /** Hears each token of the response before the execution does. */
+  readonly observe?: ((token: Token) => void) | undefined;
+  /**
+   * Hears once that the connection is done with the request: with
+   * `undefined` when its response was read to the end, else what failed
+   * it (never sent, cancelled, the connection lost).
+   */
+  readonly settled?: ((error: unknown) => void) | undefined;
+  /** Sends a batch's messages (`executeMany()`). */
+  readonly batch?: BatchHooks | undefined;
+}
+
+/** How the session sends a batch's messages. */
+export interface BatchHooks {
+  /** Sees each token of the responses, before the execution. */
+  observe(token: Token): void;
+  /** Before message `index` is sent: false sends no more. */
+  proceed(index: number): boolean;
+}
 
 /** What a turn needs of its session. */
 export interface TurnHost {

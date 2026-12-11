@@ -55,6 +55,16 @@ export class RequestEncoder {
     return this.granted().has(Capability.WIDETABLE);
   }
 
+  /** The server granted request capability `bit` (01 §5.2). */
+  grants(bit: number): boolean {
+    return this.granted().has(bit);
+  }
+
+  /** `text` in the session charset; `ECHARSET` when it can't hold it. */
+  text(text: string): Buffer {
+    return this.charsets.current.encode(text);
+  }
+
   /** How the parameter formats of a request are written: in the session charset, wide if granted. */
   options(): LanguageParamsOptions {
     return {
