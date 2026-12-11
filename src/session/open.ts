@@ -10,6 +10,7 @@ import {
   ResponseCapability,
 } from '../protocol/capabilities.ts';
 import { encodeLoginMessage, passwordBytes } from '../protocol/login/login-record.ts';
+import { quoteIdentifier } from '../sql/identifier.ts';
 import { openStream } from '../transport/socket.ts';
 import { noop } from '../util.ts';
 import { onAbort } from './abort.ts';
@@ -101,7 +102,7 @@ export async function openSession(config: SessionConfig): Promise<Session> {
     }
     const changed = await opened.renewExpiredPassword(config.newPassword);
     try {
-      await opened.setup();
+      await opened.setup(setupRequests(config));
     } catch (error) {
       const failure = opened.loginScriptFailure ?? error;
       throw changed ? afterPasswordChange(failure) : failure;
@@ -130,4 +131,28 @@ function afterPasswordChange(error: unknown): unknown {
     error,
     (message) => `${message} (the expired password was changed to newPassword before this)`,
   );
+}
+
+/**
+ * The setup requests (03 §11.5-11.6, D22): one batch of `set textsize`,
+ * the session options, the isolation level and `use` for the configured
+ * database; then the caller's `init` SQL, as a request of its own.
+ */
+export function setupRequests(config: SessionConfig): string[] {
+  const { textSize, quotedIdentifier, chained, ansiNull, isolationLevel, database, init } = config;
+  const statements = [
+    `set textsize ${textSize}`,
+    `set quoted_identifier ${onOff(quotedIdentifier)}`,
+    `set chained ${onOff(chained)}`,
+    `set ansinull ${onOff(ansiNull)}`,
+    `set transaction isolation level ${isolationLevel}`,
+  ];
+  if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
+  const requests = [statements.join('\n')];
+  if (init !== undefined) requests.push(init);
+  return requests;
+}
+
+function onOff(value: boolean): string {
+  return value ? 'on' : 'off';
 }

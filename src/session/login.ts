@@ -1,9 +1,11 @@
-// The server's answer to a login message → what it means
-// (docs/protocol/01 §6-7), and the answer to its key offer (the password
-// reply). No I/O: the session sends and receives; this reads the tokens
-// of one response message, and builds one message.
+// The login exchange (docs/protocol/01 §6-7): the login message, the
+// server's answer and what it means, the answer to its key offer (the
+// password reply), and an expired password's change. The session sends
+// and receives, through the callback it gives; this decides what to send
+// and what the answers mean.
 
 import { randomBytes } from 'node:crypto';
+import type { Charset } from '../charset/index.ts';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
 import type { ByteOrder } from '../protocol/bytes/byte-reader.ts';
 import { type Capabilities, capabilitiesFromToken } from '../protocol/capabilities.ts';
@@ -13,11 +15,98 @@ import {
   readKeyOffer,
   SYMMETRIC_KEY_LENGTH,
 } from '../protocol/login/password-encryption.ts';
+import { PacketType } from '../protocol/packet.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import { type LoginAckToken, LoginStatus, loginStatus } from '../protocol/tokens/loginack.ts';
 import { MsgId } from '../protocol/tokens/msg.ts';
 import type { Value } from '../types/values.ts';
 import { isDone, isErrorMessage, serverMessages } from './messages.ts';
+import type { PasswordEncryption } from './types.ts';
+
+/** EED: the password has expired, but the login is allowed, to change it (01 §7.4). */
+export const PASSWORD_EXPIRED = 4022;
+
+/** Sends one message of the login and resolves with the tokens of its answer, up to EOM. */
+export type LoginExchange = (type: number, payload: Uint8Array) => Promise<readonly Token[]>;
+
+/** How {@link logIn} answers a negotiation. */
+export interface LoginOptions {
+  /** The login message asked to encrypt the password. */
+  readonly encrypted: boolean;
+  readonly passwordEncryption: PasswordEncryption;
+  readonly byteOrder: ByteOrder;
+  /** The password in the client charset, encoded only once the server offers its key. */
+  password(): Uint8Array;
+}
+
+/**
+ * Sends the login message and reads the answer (01 §6). When the server
+ * negotiates, answers its key offer with the encrypted password and reads
+ * the answer to that (01 §7.2); the negotiation's messages go to `heard`
+ * first. Resolves with the success, or `retryInClear` when the server
+ * offers only an old encryption scheme and `passwordEncryption` is
+ * `prefer`; otherwise throws the refusal.
+ */
+export async function logIn(
+  exchange: LoginExchange,
+  message: Uint8Array,
+  options: LoginOptions,
+  heard: (messages: readonly ServerMessage[]) => void,
+): Promise<LoginSuccess | 'retryInClear'> {
+  let outcome = interpretLoginResponse(await exchange(PacketType.LOGIN, message));
+  if (outcome.kind === 'negotiate') {
+    heard(outcome.messages);
+    const { msgId } = outcome;
+    if (!options.encrypted) {
+      throw new AseError(
+        'ELOGIN',
+        `the server wants to negotiate the login (MSG ${msgId ?? 'missing'}) though the password was sent in clear`,
+      );
+    }
+    const old = msgId === MsgId.SEC_ENCRYPT || msgId === MsgId.SEC_ENCRYPT2;
+    if (old && options.passwordEncryption === 'prefer') return 'retryInClear';
+    const reply = passwordReply(outcome, options.password(), options.byteOrder);
+    outcome = interpretLoginResponse(await exchange(PacketType.NORMAL, reply));
+    if (outcome.kind === 'negotiate') {
+      throw new AseError('EPROTOCOL', 'the server negotiated the login a second time');
+    }
+  }
+  if (outcome.kind === 'failure') throw outcome.error;
+  return outcome;
+}
+
+/**
+ * The SQL that changes an expired password (01 §7.4): `sp_password`, the
+ * passwords quoted. A non-ASCII new password is refused (`ECHARSET`) when
+ * the session charset isn't the server's (`server`) and the server's isn't
+ * utf8: ASE would store it converted, then compare the next login's bytes
+ * unconverted, so the same options couldn't log in with it (01 §7.1,
+ * LIVE). So is a password the session charset can't hold.
+ */
+export function passwordChangeSql(
+  password: string,
+  newPassword: string,
+  charset: Charset,
+  server: string | undefined,
+): string {
+  const { name } = charset;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the ASCII range
+  const ascii = /^[\x00-\x7f]*$/.test(newPassword);
+  if (!ascii && server !== undefined && server !== name && server !== 'utf8') {
+    throw new AseError(
+      'ECHARSET',
+      `a non-ASCII newPassword set over a ${name} session on a server whose charset is ${server} couldn't be logged in with: connect with charset '${server}' to set it`,
+    );
+  }
+  try {
+    charset.encode(`${password}${newPassword}`);
+  } catch {
+    // Not the codec's message, which may quote a password.
+    throw new AseError('ECHARSET', `the passwords can't be sent in the session charset ${name}`);
+  }
+  const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+  return `exec sp_password ${quote(password)}, ${quote(newPassword)}`;
+}
 
 export type LoginOutcome = LoginSuccess | LoginNegotiation | LoginFailure;
 

@@ -330,8 +330,10 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   (`Cancel`: one cancel's state machine, fed the tokens and the ends of
   messages: the acknowledgement, the probes, its timer, 03 §8), `open.ts`
   (`openSession()`: the stream, the login and its retry in clear, an
-  expired password's change, the setup, under the connect timeout),
-  `login.ts` (reading the login's answer, the password reply),
+  expired password's change, the setup and its SQL, `setupRequests()`,
+  under the connect timeout), `login.ts` (`logIn()`: the login exchange
+  through a send callback, reading the login's answer, the password
+  reply; and the SQL of an expired password's change),
   `encode.ts` (`RequestEncoder`: the messages of SQL requests and
   procedure calls, the plain LANGUAGE ones of the charset sync and the
   cancel probes, and the parameter encoder's view of the session) and
