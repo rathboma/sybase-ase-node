@@ -49,9 +49,6 @@ runs.
 npm install sybase-ase-node
 ```
 
-Until the first release is on npm, build it from a clone (`npm ci && npm
-run build`) and install the folder.
-
 **Node** 22.12 or later. The package is ESM and CommonJS
 (`require('sybase-ase-node')` works), with TypeScript types for both.
 
