@@ -26,7 +26,7 @@ free to use in anything else.
 - Cancel any query, and timeouts that leave the connection usable
 - Stored procedures with output parameters and return status
 - Prepared statements
-- Insert, update or delete many rows in one round trip (`executeMany()`)
+- Insert, update or delete many rows at once, with far fewer round trips (`executeMany()`)
 - Transactions, with savepoints and isolation levels
 - A connection pool
 - Encrypted passwords by default, and TLS
@@ -43,26 +43,26 @@ repository is read-only and marked "not currently maintained", and the last
 npm release (1.0.4) was in January 2021.
 
 The table compares with `sapase` 1.0.4, from its README and the code in its
-npm package. "Unknown" means we couldn't confirm it either way.
+npm package.
 
 | | sybase-ase-node | `sapase` (SAP) |
 |---|---|---|
 | Install | `npm install` | `npm install`, plus SAP's ASE ODBC driver (from the SDK for SAP ASE) and an `odbc.ini` |
 | Native code | None | C++ addon, built with node-gyp if no prebuilt binary fits |
-| Electron | Works as is | Native addon, so it needs rebuilding for each Electron version |
+| Electron | Works as is | Needs its native binary for the platform, plus SAP's ODBC driver on the user's machine |
 | Platforms | Anywhere Node 22.12+ runs (CI: Linux, macOS, Windows) | Linux and Windows |
 | Maintained | Yes | No, archived by SAP |
 | License | Apache-2.0 | Apache-2.0 (the ODBC driver it needs is SAP's proprietary software) |
 | Promise API | Yes | Yes, and callbacks |
 | TypeScript types | Yes | No |
 | Parameters | `?` and `:name`, with optional types | `?` only |
-| Multiple result sets per batch | Yes | Unknown |
-| Server messages (`print`, warnings) | Yes | Unknown |
+| Multiple result sets per batch | Yes | No, only the first comes back |
+| Server messages (`print`, warnings) | Yes | No, only errors |
 | Streaming large results | Yes, with backpressure | No, every row is fetched before the call returns |
 | Cancel a running query | Yes | No |
 | Query timeouts | Yes | Not in its API |
 | Stored procedures, output parameters | Yes | Yes |
-| Procedure return status | Yes | Unknown |
+| Procedure return status | Yes | No |
 | Prepared statements | Yes | Yes |
 | Batched inserts (`executeMany()`) | Yes | No |
 | Transactions | Yes, with savepoints and isolation levels | Begin, commit, rollback, isolation level |
@@ -166,6 +166,7 @@ From CommonJS: `const { connect } = require('sybase-ase-node')`.
 | `requestTimeoutMs` | none | default timeout for every request |
 | `cancelTimeoutMs` | `5000` | how long a cancel may take before the connection is dropped |
 | `keepAlive` | `true` | TCP keepalive, after 30 s idle |
+| `packetSize` | the server's default | packet size to ask for (512-65535); bigger can speed up `executeMany()` |
 | `rowMode` | `'object'` | rows as objects, or `'array'` |
 | `types` | exact | how bigint, decimal and date values come back (see [Data types](#data-types)) |
 | `textSize` | 2 GB | `set textsize`, the largest text or image value the server sends |
@@ -186,7 +187,7 @@ An option name the driver doesn't know is an error, so a typo like
 
 ```ts
 const conn = await connect('sybase://app:secret@db.example.com:5000/sales?charset=utf8');
-const pool = createPool(process.env.ASE_URL, { max: 10 });
+const pool = createPool(process.env.ASE_URL!, { max: 10 });
 ```
 
 - Percent-encode the user, password and database (`encodeURIComponent`).
@@ -202,7 +203,7 @@ const pool = createPool(process.env.ASE_URL, { max: 10 });
 
 ### Password encryption
 
-The password is always sent RSA-encrypted by default
+The password is sent RSA-encrypted by default
 (`passwordEncryption: 'require'`). ASE 15.0.2 and later support this.
 
 For an older server, set `passwordEncryption: 'prefer'`. The driver then
@@ -474,6 +475,8 @@ const { rows } = await byId.query({ id: 42 });
   `WHERE` clause, an `UPDATE`'s `SET` and an `INSERT`'s `VALUES`. Anywhere
   else (`select ? as a`, `exec p ?`) the statement still works, but it runs
   like `query()` each time, and `ps.precompiled` is `false`.
+- An untyped string for a numeric placeholder is sent as that type, so
+  decimals don't need `{ type, value }` here.
 - Tables the statement uses (temp tables too) must exist when you prepare
   it.
 - A prepared statement belongs to its connection. It's deallocated by
@@ -507,8 +510,11 @@ result.rowCounts; // [1, 1, 1]
 - Every row must use the same type for a parameter. Integers of different
   sizes and strings of different lengths are fine. Other mixes (a number in
   one row and a string in another) need an explicit `{ type, value }`.
-- Text, image and unitext parameters aren't supported here. Use a prepared
-  statement.
+- Large values aren't supported here: text, unitext and image parameters,
+  and strings or buffers over 16 KB. Insert those rows with `query()`.
+- On ASE 16.0 SP03 a NULL numeric in the first row of a request is sent as
+  an int, to work around a server bug. If that parameter is part of an
+  expression (`isnull(?, 1.25)`), give it a type or use `query()`.
 
 ASE 15.7 has a bug that SAP's own jConnect driver hits too: an error that
 aborts the batch, in the first row of a request, makes the server end the
@@ -555,7 +561,8 @@ themselves, and you end it with `commit()` or `rollback()`.
 
 ## Connection pool
 
-`createPool()` takes the same options as `connect()` plus its own. It opens
+`createPool()` takes the same options as `connect()` (except `signal` and
+`newPassword`) plus its own. It opens
 connections as they're needed, up to `max`:
 
 ```ts
@@ -579,9 +586,14 @@ await pool.withConnection(async (conn) => {
   }
 });
 
-// Hold a connection until the end of the scope
-await using conn = await pool.acquire();
-for await (const row of conn.execute('select * from big_table').rows()) write(row);
+// Hold a connection, and give it back with release()
+const conn = await pool.acquire();
+try {
+  for await (const row of conn.execute('select * from big_table').rows()) write(row);
+} finally {
+  await conn.release(); // not close(), which closes it for good
+}
+// or: await using conn = await pool.acquire(), given back at the end of the scope
 
 pool.stats;      // { total, idle, busy, pending }
 await pool.end(); // waits for work in flight, then closes everything
@@ -598,7 +610,7 @@ same way as `pool.query()`.
 | `idleTimeoutMs` | `30000` | how long an idle connection beyond `min` stays open |
 | `maxLifetimeMs` | none | close connections older than this |
 | `validate` | `'never'` | `'onAcquire'` pings an idle connection before handing it out |
-| `onRelease` | `'rollback'` | how a connection is reset when it comes back; pass a function to reset more |
+| `onRelease` | `'rollback'` | how a connection is reset when it comes back: `'none'`, or a function to reset more |
 
 **What gets reset.** When a connection goes back to the pool, an open
 transaction is rolled back and a `use` is undone. The handle you had stops
@@ -649,7 +661,8 @@ await conn.query('select getdate()', [], { types: { bigint: 'string', decimal: '
 default you get the server's wall-clock time as a string. With
 `dateTime: 'date'`, `timeZone: 'utc'` (the default) puts that time in the
 `Date`'s UTC fields, and `timeZone: 'local'` in its local fields. `Date`
-parameters are sent the same way.
+parameters are sent the same way, as a `bigdatetime`. A server older than
+ASE 15.5 gets a `datetime`, rounded to 1/300 s.
 
 **JSON.** `JSON.stringify` can't handle a `bigint`. Use `bigint: 'string'`
 if your rows become JSON.
@@ -906,7 +919,8 @@ has runnable scripts. CI runs them against a real server.
 | [`pool.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/pool.mjs) | pooled queries, a held connection, a pooled transaction |
 | [`catalog.mjs`](https://github.com/rathboma/sybase-ase-node/blob/main/examples/catalog.mjs) | what a database GUI reads: databases, tables, columns, indexes, keys, procedures and their source |
 
-To run one against your own server, from a clone (`npm ci && npm run build`
+`catalog.mjs` without a table name, and `stored-procedure.mjs`, create and
+drop demo objects in `ASE_DATABASE`. To run one against your own server, from a clone (`npm ci && npm run build`
 first):
 
 ```sh
@@ -916,7 +930,7 @@ ASE_HOST=db.example.com ASE_USER=me ASE_PASSWORD=... ASE_DATABASE=mydb node exam
 ## What's not supported yet
 
 - Bulk copy (`bcp` / `insert bulk`)
-- Server-side cursors (stream with `execute()` instead)
+- The TDS cursor API (SQL `declare cursor` and `fetch` work; for big results, stream with `execute()`)
 - LOB locators, and streaming a single large value
 - Kerberos and other single sign-on logins (LDAP and PAM logins work, since
   the server handles them)
