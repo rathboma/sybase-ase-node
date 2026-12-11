@@ -134,6 +134,9 @@ if [[ "$version" != "$current" ]] &&
   [[ "$(max_version "$current" "$version")" != "$version" ]]; then
   die "$version is lower than package.json's $current"
 fi
+if [[ -n "$latest_tag" ]] && [[ "$(max_version "${latest_tag#v}" "$version")" != "$version" ]]; then
+  die "$version is lower than the newest release tag, $latest_tag"
+fi
 
 dist_tag=latest
 [[ "$version" == *-* ]] && dist_tag=next
