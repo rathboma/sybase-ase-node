@@ -41,12 +41,12 @@ fi
 current=$(node -p "require('./package.json').version")
 # versionsort.suffix=-: a prerelease (1.0.0-beta.2) sorts before its release.
 tags() { git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname; }
-latest_tag=$(tags | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$' | head -n 1 || true)
+latest_tag=$(tags | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$' | sed -n 1p || true)
 
 echo ""
 echo "package.json version: $current"
 echo "Latest release tags:"
-tags | head -n 5 | while read -r t; do
+tags | sed -n 1,5p | while read -r t; do
   echo "  $t  $(git log -1 --format=%cs "$t")"
 done
 [[ -n "$latest_tag" ]] || echo "  (none yet)"
@@ -93,7 +93,7 @@ if [[ -n "$latest_tag" ]]; then
   count=$(git rev-list --count "$latest_tag..HEAD")
   echo ""
   echo "$count commit(s) since $latest_tag:"
-  git log --format='  %h %s' "$latest_tag..HEAD" | head -n 15
+  git log -n 15 --format='  %h %s' "$latest_tag..HEAD"
   ((count <= 15)) || echo "  ... and $((count - 15)) more"
   ((count > 0)) || echo "  (nothing new to release)"
 fi
