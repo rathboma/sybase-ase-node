@@ -232,7 +232,7 @@ export class Session {
       },
     );
     this.statements = new PreparedStatements({
-      config,
+      config: this.config,
       stream: (encode, sql, options, hooks) => this.stream(encode, sql, options, hooks),
       encoder: this.encoder,
       isClosed: () => this.currentState === 'closed',

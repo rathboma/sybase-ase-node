@@ -271,7 +271,8 @@ export class PreparedStatements {
 
   /**
    * Deallocates every statement the session knows of now, one request
-   * each. Rejects with the first failure.
+   * each. Rejects with the first failure. A prepare still queued isn't
+   * known yet: the caller waits for the queue first (`Session.deallocateAll()`).
    */
   async deallocateAll(): Promise<void> {
     for (const id of this.registry.ids()) await this.deallocate(id);
