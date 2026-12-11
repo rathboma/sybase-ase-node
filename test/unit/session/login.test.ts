@@ -2,14 +2,21 @@
 // responses, and hand-made ones for the outcomes the captures lack.
 
 import { describe, expect, it } from 'vitest';
+import { builtInCharset } from '../../../src/charset/index.ts';
 import { AseError, ServerError } from '../../../src/errors.ts';
 import { RequestCapability } from '../../../src/protocol/capabilities.ts';
+import { PacketType } from '../../../src/protocol/packet.ts';
 import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus, hasError } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { LOGIN_SECSESS_ACK, LoginStatus } from '../../../src/protocol/tokens/loginack.ts';
 import { MsgId } from '../../../src/protocol/tokens/msg.ts';
-import { interpretLoginResponse } from '../../../src/session/login.ts';
+import {
+  interpretLoginResponse,
+  type LoginOptions,
+  logIn,
+  passwordChangeSql,
+} from '../../../src/session/login.ts';
 import { isDone, requestError, serverMessages } from '../../../src/session/messages.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import { doneBytes, eedBytes, loginAckBytes, parseMessage } from '../../helpers/tokens.ts';
@@ -210,5 +217,108 @@ describe('requestError, over a whole response', () => {
         tokens(eedBytes('le', { number: 5701, severity: 10, message: 'x' }), doneBytes('le')),
       ),
     ).toBeUndefined();
+  });
+});
+
+describe('logIn', () => {
+  const options: LoginOptions = {
+    encrypted: true,
+    passwordEncryption: 'require',
+    byteOrder: 'le',
+    password: () => Buffer.from('secret'),
+  };
+
+  /** An exchange answering with `answers` in turn, recording what was sent. */
+  function exchange(...answers: Token[][]) {
+    const sent: number[] = [];
+    const send = (type: number): Promise<Token[]> => {
+      sent.push(type);
+      return Promise.resolve(answers.shift() ?? []);
+    };
+    return { send, sent };
+  }
+
+  it('answers a key offer with the encrypted password, the negotiation heard first', async () => {
+    const file = 'jconnect/encrypted-password';
+    const { send, sent } = exchange(response(file, 0), response(file, 1));
+    const heard: number[] = [];
+    const outcome = await logIn(send, Buffer.alloc(0), options, (messages) =>
+      heard.push(messages.length),
+    );
+    expect(outcome).toMatchObject({ kind: 'success' });
+    expect(sent).toEqual([PacketType.LOGIN, PacketType.NORMAL]);
+    expect(heard).toHaveLength(1);
+  });
+
+  it('refuses a negotiation for a password sent in clear', async () => {
+    const { send } = exchange(response('jconnect/encrypted-password', 0));
+    await expect(
+      logIn(send, Buffer.alloc(0), { ...options, encrypted: false }, () => {}),
+    ).rejects.toMatchObject({ code: 'ELOGIN', message: expect.stringContaining('in clear') });
+  });
+
+  it('under prefer, retries in clear for an old scheme, the password unencoded', async () => {
+    const offer = response('jconnect/encrypted-password', 0).map((token) =>
+      token.type === 'MSG' ? { ...token, id: MsgId.SEC_ENCRYPT2 } : token,
+    );
+    const { send, sent } = exchange(offer);
+    let encoded = false;
+    const prefer: LoginOptions = {
+      ...options,
+      passwordEncryption: 'prefer',
+      password: () => {
+        encoded = true;
+        return Buffer.from('secret');
+      },
+    };
+    await expect(logIn(send, Buffer.alloc(0), prefer, () => {})).resolves.toBe('retryInClear');
+    expect(sent).toEqual([PacketType.LOGIN]);
+    expect(encoded).toBe(false);
+  });
+
+  it('a second negotiation is EPROTOCOL', async () => {
+    const offer = response('jconnect/encrypted-password', 0);
+    const { send } = exchange(offer, offer);
+    await expect(logIn(send, Buffer.alloc(0), options, () => {})).rejects.toMatchObject({
+      code: 'EPROTOCOL',
+    });
+  });
+
+  it('throws the refusal', async () => {
+    const { send } = exchange(
+      tokens(loginAckBytes('le', LoginStatus.FAIL), doneBytes('le', DoneStatus.ERROR)),
+    );
+    await expect(logIn(send, Buffer.alloc(0), options, () => {})).rejects.toMatchObject({
+      code: 'ELOGIN',
+    });
+  });
+});
+
+describe('passwordChangeSql', () => {
+  const utf8 = builtInCharset('utf8');
+  const iso1 = builtInCharset('iso_1');
+  if (utf8 === undefined || iso1 === undefined) throw new Error('no built-in charsets');
+
+  it('quotes both passwords for sp_password', () => {
+    expect(passwordChangeSql("o'ld", 'new', utf8, 'iso_1')).toBe("exec sp_password 'o''ld', 'new'");
+  });
+
+  it('refuses a non-ASCII new password the next login could not match', () => {
+    expect(() => passwordChangeSql('old', 'névé', utf8, 'iso_1')).toThrow(
+      expect.objectContaining({ code: 'ECHARSET' }),
+    );
+    expect(passwordChangeSql('old', 'névé', iso1, 'iso_1')).toContain('névé');
+    expect(passwordChangeSql('old', 'névé', iso1, 'utf8')).toContain('névé');
+  });
+
+  it("refuses passwords the session charset can't hold, without quoting them", () => {
+    let failure: unknown;
+    try {
+      passwordChangeSql('old', 'snow☃', iso1, undefined);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({ code: 'ECHARSET' });
+    expect((failure as Error).message).not.toContain('snow');
   });
 });

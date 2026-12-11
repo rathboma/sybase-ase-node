@@ -18,11 +18,9 @@ import { encodeLogout } from '../protocol/requests/logout.ts';
 import { encodeOptionList } from '../protocol/requests/optioncmd.ts';
 import { TOKEN_DECODERS, type Token } from '../protocol/tokens/decoders.ts';
 import { type EnvChangeToken, EnvChangeType } from '../protocol/tokens/envchange.ts';
-import { MsgId } from '../protocol/tokens/msg.ts';
 import { SessionOption } from '../protocol/tokens/optioncmd.ts';
 import { createParseContext, TokenStreamParser } from '../protocol/tokens/token-stream-parser.ts';
 import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.ts';
-import { quoteIdentifier } from '../sql/identifier.ts';
 import { within } from '../timeout.ts';
 import { Transport } from '../transport/transport.ts';
 import { DEFAULT_TYPE_MAPPING } from '../types/type-options.ts';
@@ -31,7 +29,7 @@ import { type BatchHost, executeBatch } from './batch.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { RequestEncoder } from './encode.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionStream } from './execution.ts';
-import { interpretLoginResponse, loginScriptFailure, passwordReply } from './login.ts';
+import { logIn, loginScriptFailure, PASSWORD_EXPIRED, passwordChangeSql } from './login.ts';
 import { serverMessage, serverMessages } from './messages.ts';
 import { outputParams } from './procedure.ts';
 import type { OutputParam } from './response.ts';
@@ -97,9 +95,6 @@ const LOGOUT_GRACE_MS = 1000;
  * is `prefer`, so a new connection should send the password in clear.
  */
 export type LoginResult = 'done' | 'retryInClear';
-
-/** EED: the password has expired, but the login is allowed, to change it (01 §7.4). */
-const PASSWORD_EXPIRED = 4022;
 
 export class Session {
   /**
@@ -323,37 +318,25 @@ export class Session {
   }
 
   /**
-   * Sends the login message and reads the answer (01 §6). When the server
-   * negotiates, answers its key offer with the encrypted password and reads
-   * the answer to that (01 §7.2). On success adopts the server's packet
-   * size and records what LOGINACK, CAPABILITY and DONE say; otherwise
-   * throws the refusal. `encrypted` says the message asked to encrypt the
-   * password.
+   * Logs in with `message` ({@link logIn}; `encrypted`: it asked to
+   * encrypt the password). On success adopts the server's packet size and
+   * records what LOGINACK, CAPABILITY and DONE say; otherwise throws the
+   * refusal.
    */
   async login(message: Buffer, encrypted: boolean): Promise<LoginResult> {
-    let outcome = interpretLoginResponse(await this.exchange(PacketType.LOGIN, message));
-    if (outcome.kind === 'negotiate') {
-      this.startup.push(...outcome.messages);
-      const { msgId } = outcome;
-      if (!encrypted) {
-        throw new AseError(
-          'ELOGIN',
-          `the server wants to negotiate the login (MSG ${msgId ?? 'missing'}) though the password was sent in clear`,
-        );
-      }
-      const old = msgId === MsgId.SEC_ENCRYPT || msgId === MsgId.SEC_ENCRYPT2;
-      if (old && this.config.passwordEncryption === 'prefer') return 'retryInClear';
-      const reply = passwordReply(
-        outcome,
-        passwordBytes(this.config.password, this.charsets.client),
-        this.config.byteOrder,
-      );
-      outcome = interpretLoginResponse(await this.exchange(PacketType.NORMAL, reply));
-      if (outcome.kind === 'negotiate') {
-        throw new AseError('EPROTOCOL', 'the server negotiated the login a second time');
-      }
-    }
-    if (outcome.kind === 'failure') throw outcome.error;
+    const { password, passwordEncryption, byteOrder } = this.config;
+    const outcome = await logIn(
+      (type, payload) => this.exchange(type, payload),
+      message,
+      {
+        encrypted,
+        passwordEncryption,
+        byteOrder,
+        password: () => passwordBytes(password, this.charsets.client),
+      },
+      (messages) => this.startup.push(...messages),
+    );
+    if (outcome === 'retryInClear') return outcome;
     this.startup.push(...outcome.messages);
     this.expired = outcome.messages.find((m) => m.number === PASSWORD_EXPIRED);
     const { ack, capabilities, spid } = outcome;
@@ -368,15 +351,11 @@ export class Session {
   /**
    * After a login whose password has expired (EED 4022, 01 §7.4): the
    * server accepted it, but refuses everything except a password change
-   * (7742). Changes it to `newPassword` with `sp_password` and resolves
-   * `true`, or without one throws `ELOGIN` standing for the 4022, the
-   * login's messages attached, so a caller can ask for a new password.
-   * Resolves `false` after any other login.
-   *
-   * A non-ASCII new password is refused (`ECHARSET`) when the session
-   * charset isn't the server's and the server's isn't utf8: ASE would
-   * store it converted, then compare the next login's bytes unconverted,
-   * so the same options couldn't log in with it (01 §7.1, LIVE).
+   * (7742). Changes it to `newPassword` with `sp_password`
+   * ({@link passwordChangeSql}) and resolves `true`, or without one throws
+   * `ELOGIN` standing for the 4022, the login's messages attached, so a
+   * caller can ask for a new password. Resolves `false` after any other
+   * login.
    */
   async renewExpiredPassword(newPassword: string | undefined): Promise<boolean> {
     const expired = this.expired;
@@ -384,50 +363,19 @@ export class Session {
     if (newPassword === undefined) {
       throw new ServerError(expired, { code: 'ELOGIN', messages: [...this.startup] });
     }
-    const { password } = this.config;
-    const charset = this.charsets.current.name;
-    const server = this.charsets.server;
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: the ASCII range
-    const ascii = /^[\x00-\x7f]*$/.test(newPassword);
-    if (!ascii && server !== undefined && server !== charset && server !== 'utf8') {
-      throw new AseError(
-        'ECHARSET',
-        `a non-ASCII newPassword set over a ${charset} session on a server whose charset is ${server} couldn't be logged in with: connect with charset '${server}' to set it`,
-      );
-    }
-    try {
-      this.charsets.current.encode(`${password}${newPassword}`);
-    } catch {
-      // Not the codec's message, which may quote a password.
-      throw new AseError(
-        'ECHARSET',
-        `the passwords can't be sent in the session charset ${charset}`,
-      );
-    }
-    const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
-    await this.own(`exec sp_password ${quote(password)}, ${quote(newPassword)}`);
+    const { current, server } = this.charsets;
+    await this.own(passwordChangeSql(this.config.password, newPassword, current, server));
     this.expired = undefined;
     return true;
   }
 
   /**
-   * The setup batch (03 §11.5-11.6, D22): `set textsize`, the session
-   * options and isolation level, and `use` for the configured database; then the caller's
-   * `init` SQL, as a request of its own. Leaves the session ready.
+   * Runs the setup requests (`setupRequests()` in open.ts: the
+   * setup batch, then `init`), one after the other, and leaves the session
+   * ready.
    */
-  async setup(): Promise<void> {
-    const { textSize, quotedIdentifier, chained, ansiNull, isolationLevel, database, init } =
-      this.config;
-    const statements = [
-      `set textsize ${textSize}`,
-      `set quoted_identifier ${onOff(quotedIdentifier)}`,
-      `set chained ${onOff(chained)}`,
-      `set ansinull ${onOff(ansiNull)}`,
-      `set transaction isolation level ${isolationLevel}`,
-    ];
-    if (database !== undefined) statements.push(`use ${quoteIdentifier(database)}`);
-    await this.own(statements.join('\n'));
-    if (init !== undefined) await this.own(init);
+  async setup(requests: readonly string[]): Promise<void> {
+    for (const sql of requests) await this.own(sql);
     // A message that came behind the last answer, read as it came, may
     // have closed the session: a failed login script's (01 §6.4), say.
     if (this.currentState === 'closed') throw this.closedError();
@@ -908,8 +856,4 @@ export class Session {
     this.closed.resolve();
     this.onClose?.(error);
   }
-}
-
-function onOff(value: boolean): string {
-  return value ? 'on' : 'off';
 }
