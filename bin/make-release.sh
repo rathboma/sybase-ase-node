@@ -24,32 +24,26 @@ branch=$(git rev-parse --abbrev-ref HEAD)
 [[ "$branch" == "main" ]] || die "you're on '$branch'; releases are cut from main (git checkout main)"
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "uncommitted changes; commit or stash them first"
 
-echo "Fetching origin..."
-git fetch --quiet --tags origin main
+# Asks origin directly (ls-remote) rather than trusting local refs, which a
+# narrowed fetch refspec or a stale local tag can leave wrong.
+echo "Checking origin..."
+remote_refs=$(git ls-remote origin refs/heads/main 'refs/tags/v*') || die "couldn't reach origin"
+remote_sha=$(echo "$remote_refs" | awk '$2 == "refs/heads/main" { print $1 }')
+[[ -n "$remote_sha" ]] || die "origin has no main branch"
 local_sha=$(git rev-parse HEAD)
-remote_sha=$(git rev-parse origin/main)
 if [[ "$local_sha" != "$remote_sha" ]]; then
-  if git merge-base --is-ancestor HEAD origin/main; then
+  git fetch --quiet origin main || true
+  if git merge-base --is-ancestor HEAD "$remote_sha" 2>/dev/null; then
     die "main is behind origin/main; run git pull first"
   else
     die "main has commits that aren't on origin/main; push or drop them first"
   fi
 fi
 
-# 2. Suggest the next version: one past the newest of package.json's version
-# and the release tags (prereleases count up their number).
+# 2. Suggest the next version: package.json's version if it was already bumped
+# past the newest release tag, else one past that tag (a prerelease counts up
+# its number).
 current=$(node -p "require('./package.json').version")
-# versionsort.suffix=-: a prerelease (1.0.0-beta.2) sorts before its release.
-tags() { git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname; }
-latest_tag=$(tags | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$' | sed -n 1p || true)
-
-echo ""
-echo "package.json version: $current"
-echo "Latest release tags:"
-tags | sed -n 1,5p | while read -r t; do
-  echo "  $t  $(git log -1 --format=%cs "$t")"
-done
-[[ -n "$latest_tag" ]] || echo "  (none yet)"
 
 # The higher of two x.y.z[-channel.n] versions (a prerelease is below its
 # release). Node rather than sort -V, which gets prereleases backwards.
@@ -69,6 +63,38 @@ max_version() {
     console.log(cmp(a, b) >= 0 ? a : b);
   ' "$1" "$2"
 }
+# Version tags (vX.Y.Z[-channel.n]) newest first, same order as max_version.
+sort_versions() {
+  node -e '
+    const key = (v) => {
+      const m = /^v(\d+)\.(\d+)\.(\d+)(?:-([a-z]+)\.(\d+))?$/.exec(v);
+      return [+m[1], +m[2], +m[3], m[4] ? 0 : 1, m[4] ?? "", m[5] ? +m[5] : 0];
+    };
+    const cmp = (a, b) => {
+      const x = key(a), y = key(b);
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i] ? 1 : -1;
+      return 0;
+    };
+    console.log(process.argv.slice(1).sort(cmp).join(" "));
+  ' "$@"
+}
+# Release tags on origin, newest first.
+tags=$(echo "$remote_refs" | awk '{ print $2 }' | grep -v '\^{}$' | sed 's#^refs/tags/##' |
+  grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$' || true)
+sorted_tags=$(sort_versions $tags)
+latest_tag=$(echo $sorted_tags | awk '{ print $1 }')
+
+echo ""
+echo "package.json version: $current"
+echo "Latest release tags on origin:"
+n=0
+for t in $sorted_tags; do
+  ((n++ < 5)) || break
+  date=$(git log -1 --format=%cs "refs/tags/$t" 2>/dev/null || echo "not fetched")
+  echo "  $t  $date"
+done
+[[ -n "$latest_tag" ]] || echo "  (none yet)"
+
 newest=$(max_version "$current" "${latest_tag#v}")
 
 next_version() {
@@ -86,10 +112,15 @@ next_version() {
     echo "0.1.0"
   fi
 }
-suggested=$(next_version "$newest")
+if [[ "$newest" == "$current" && "v$current" != "$latest_tag" ]] &&
+  [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]]; then
+  suggested=$current # bumped in package.json already, not tagged yet
+else
+  suggested=$(next_version "$newest")
+fi
 
 # What the release would ship: the commits since the newest tag.
-if [[ -n "$latest_tag" ]]; then
+if [[ -n "$latest_tag" ]] && git rev-parse --quiet --verify "refs/tags/$latest_tag" >/dev/null; then
   count=$(git rev-list --count "$latest_tag..HEAD")
   echo ""
   echo "$count commit(s) since $latest_tag:"
@@ -98,14 +129,19 @@ if [[ -n "$latest_tag" ]]; then
   ((count > 0)) || echo "  (nothing new to release)"
 fi
 
-# patch / minor / major: bump that part of the newest stable version.
+# patch / minor / major: bump that part of the newest version, as npm does.
+# After a prerelease, that can be the release it leads to: patch after
+# 1.2.0-beta.3 is 1.2.0, and so is minor; major is 1.0.0 only from 1.0.0-x.
 bump() {
-  [[ "$newest" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]
-  local major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+  [[ "$newest" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-.*)?$ ]]
+  local major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]} pre=${BASH_REMATCH[4]:-}
   case "$1" in
-    patch) echo "$major.$minor.$((patch + 1))" ;;
-    minor) echo "$major.$((minor + 1)).0" ;;
-    major) echo "$((major + 1)).0.0" ;;
+    patch)
+      if [[ -n "$pre" ]]; then echo "$major.$minor.$patch"; else echo "$major.$minor.$((patch + 1))"; fi ;;
+    minor)
+      if [[ -n "$pre" && "$patch" == 0 ]]; then echo "$major.$minor.0"; else echo "$major.$((minor + 1)).0"; fi ;;
+    major)
+      if [[ -n "$pre" && "$minor" == 0 && "$patch" == 0 ]]; then echo "$major.0.0"; else echo "$((major + 1)).0.0"; fi ;;
   esac
 }
 
@@ -126,9 +162,11 @@ esac
 version=${BASH_REMATCH[1]}
 tag="v$version"
 
-if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null ||
-  [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]]; then
-  die "tag $tag already exists"
+if echo "$remote_refs" | awk '{ print $2 }' | grep -qxF "refs/tags/$tag"; then
+  die "tag $tag already exists on origin"
+fi
+if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+  die "tag $tag exists locally but not on origin; delete it first (git tag -d $tag)"
 fi
 if [[ "$version" != "$current" ]] &&
   [[ "$(max_version "$current" "$version")" != "$version" ]]; then
@@ -145,6 +183,8 @@ echo ""
 echo "This will:"
 if [[ "$version" != "$current" ]]; then
   echo "  - set the version to $version in package.json and package-lock.json, and commit it on main"
+else
+  echo "  - keep package.json's $version (commit package-lock.json if its version is out of step)"
 fi
 echo "  - tag that commit $tag"
 echo "  - push main and $tag to origin, which publishes $version to npm (dist-tag $dist_tag)"
@@ -155,15 +195,27 @@ read -r -p "Continue? (y/n): " confirm
 }
 
 # 4. Bump, commit, tag, push. --atomic: both refs land, or neither does.
-if [[ "$version" != "$current" ]]; then
-  npm version "$version" --no-git-tag-version >/dev/null
-  git add package.json package-lock.json
-  git commit --quiet -m "Release $tag"
-fi
+# If anything fails from here on, put main and the tags back as they were.
+undo() {
+  echo "" >&2
+  echo "Release failed; undoing the local commit and tag." >&2
+  git tag -d "$tag" >/dev/null 2>&1 || true
+  git reset --quiet --hard "$local_sha"
+  exit 1
+}
+trap undo ERR INT TERM
+
+npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
+git add package.json package-lock.json
+git diff --cached --quiet || git commit --quiet -m "Release $tag"
 git tag -a "$tag" -m "Release $tag"
 git push --atomic origin main "$tag"
+trap - ERR INT TERM
 
-repo=$(git remote get-url origin | sed -E 's#(git@github\.com:|https://github\.com/)##; s#\.git$##')
 echo ""
-echo "Pushed $tag. The release workflow publishes it:"
-echo "  https://github.com/$repo/actions/workflows/release.yml"
+echo "Pushed $tag."
+url=$(git remote get-url origin)
+if [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
+  repo=${BASH_REMATCH[1]%.git}
+  echo "The release workflow publishes it: https://github.com/$repo/actions/workflows/release.yml"
+fi
