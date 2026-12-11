@@ -324,8 +324,9 @@ are UTF-16 on the wire regardless of charset, in the session byte order
   `statements.ts` (`PreparedStatements`: the prepared statements'
   requests, DYNAMIC PREPARE, EXEC and DEALLOC, queued through the
   session's `stream()`, and the `StatementRegistry` of their ids and last
-  formats, 03 §4), `batch.ts` (`packBatch`, how `executeMany()`'s
-  rows go into requests, and `BatchTracker`, 03 §2.4), `cancel.ts`
+  formats, 03 §4), `batch.ts` (`executeBatch`, `executeMany()`'s
+  request queued through the session's `stream()`; `packBatch`, how its
+  rows go into requests; and `BatchTracker`, 03 §2.4), `cancel.ts`
   (`Cancel`: one cancel's state machine, fed the tokens and the ends of
   messages: the acknowledgement, the probes, its timer, 03 §8), `open.ts`
   (`openSession()`: the stream, the login and its retry in clear, an

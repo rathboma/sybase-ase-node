@@ -6,7 +6,7 @@
 import type { Duplex } from 'node:stream';
 import { emitDebug, type SkippedDebugToken } from '../diagnostics.ts';
 import { AseError, ServerError, type ServerMessage } from '../errors.ts';
-import { type Capabilities, RequestCapability } from '../protocol/capabilities.ts';
+import type { Capabilities } from '../protocol/capabilities.ts';
 import { passwordBytes } from '../protocol/login/login-record.ts';
 import {
   DEFAULT_PACKET_SIZE,
@@ -25,10 +25,9 @@ import type { BatchResult, ProcedureResult, QueryResult, Row } from '../result.t
 import { quoteIdentifier } from '../sql/identifier.ts';
 import { within } from '../timeout.ts';
 import { Transport } from '../transport/transport.ts';
-import { encodeParamRows } from '../types/param-batch.ts';
 import { DEFAULT_TYPE_MAPPING } from '../types/type-options.ts';
 import { noop } from '../util.ts';
-import { BatchTracker, packBatch } from './batch.ts';
+import { type BatchHost, executeBatch } from './batch.ts';
 import { type CharsetResolver, charsetResolver, SessionCharsets } from './charsets.ts';
 import { RequestEncoder } from './encode.ts';
 import { DEFAULT_HIGH_WATER_MARK, type ExecutionStream } from './execution.ts';
@@ -39,13 +38,7 @@ import type { OutputParam } from './response.ts';
 import { ResponseChannel } from './response-channel.ts';
 import { PreparedStatements } from './statements.ts';
 import { TransactionMemory } from './transaction-state.ts';
-import {
-  type BatchHooks,
-  RequestTurn,
-  type StreamHooks,
-  type Turn,
-  type TurnHost,
-} from './turn.ts';
+import { RequestTurn, type StreamHooks, type Turn, type TurnHost } from './turn.ts';
 import type {
   BatchRequest,
   Prepared,
@@ -160,6 +153,8 @@ export class Session {
   private granted: Capabilities = { request: new Set(), response: new Set() };
   /** Builds the messages of requests, as the session's charset and capabilities are now. */
   private readonly encoder: RequestEncoder;
+  /** What `executeMany()` needs of the session. */
+  private readonly batchHost: BatchHost;
   /** The statements prepared on this session and not deallocated, and their requests. */
   private readonly statements: PreparedStatements;
   /** What the transaction helpers remember of this session (src/session/transaction.ts). */
@@ -237,6 +232,13 @@ export class Session {
       encoder: this.encoder,
       isClosed: () => this.currentState === 'closed',
     });
+    this.batchHost = {
+      config: this.config,
+      stream: (encode, sql, options, hooks) => this.stream(encode, sql, options, hooks),
+      encoder: this.encoder,
+      packetRoom: () => this.currentPacketSize - HEADER_LENGTH,
+      serverVersion: () => this.info.version,
+    };
     this.turnHost = {
       inFlight: (turn) => this.channel.inFlight(turn),
       pauseReading: () => this.transport.pause(),
@@ -581,100 +583,9 @@ export class Session {
     return this.statements.has(id);
   }
 
-  /**
-   * Runs `request.sql`, one DML statement, once per row of parameters, as
-   * a batched language command (03 §2.4): requests of one packet each (or
-   * of one row, when a row needs more), one after the other in the same
-   * turn, the next sent only while every row so far ran. Resolves with each row's count and errors ({@link BatchTracker});
-   * with `errors: 'throw'`, rejects with a `ServerError` for the first
-   * error, its `row` saying which, and the batch's result as `partial`.
-   * Every row is encoded, to one format per parameter, before anything is
-   * sent: a value that can't be is `EPARAM` (src/types/param-batch.ts),
-   * as is a server that didn't grant batched parameters (request
-   * capability 99).
-   */
+  /** Runs one DML statement once per row of parameters, after any request before it ({@link executeBatch}). */
   executeMany(request: BatchRequest): Promise<BatchResult> {
-    const { rows, errors = 'throw', types = this.config.types } = request;
-    const tracker = new BatchTracker();
-    let starts: number[] = [];
-    const encode = (): Buffer[] => {
-      if (!this.granted.request.has(RequestCapability.REQ_LANG_BATCH)) {
-        throw new AseError(
-          'EPARAM',
-          `the server can't run a statement once per row: it didn't grant request capability ${RequestCapability.REQ_LANG_BATCH} (REQ_LANG_BATCH). Run the rows one by one`,
-        );
-      }
-      const text = this.charsets.current.encode(request.sql);
-      const encoded = encodeParamRows(rows, this.encoder.paramContext(types));
-      const room = this.currentPacketSize - HEADER_LENGTH;
-      // ASE 16.0 SP03 dies on a NULL numeric leading a request; 15.7 doesn't (03 §2.4).
-      const major = Number.parseInt(this.info.version, 10);
-      const nullNumericLeads = major < 16;
-      const packed = packBatch(text, encoded, this.encoder.options(), room, nullNumericLeads);
-      starts = packed.starts;
-      return packed.payloads;
-    };
-    const hooks: BatchHooks = {
-      observe: (token) => tracker.push(token),
-      proceed: (index) => {
-        if (tracker.stopped) return false;
-        const first = starts[index] as number;
-        tracker.startRequest(first, (starts[index + 1] as number) - first);
-        return true;
-      },
-    };
-    const execution = this.stream<never>(
-      encode,
-      request.sql,
-      { ...request, errors: 'report' },
-      { batch: hooks },
-    );
-    const resultOf = (collected: QueryResult<never>): BatchResult => ({
-      ...collected,
-      rowCounts: tracker.rowCounts,
-      statementCounts: [...tracker.rowCounts],
-      rowsRun: tracker.rowCounts.length,
-      rowErrors: tracker.rowErrors,
-    });
-    return execution.collect().then(
-      (collected) => {
-        const result = resultOf(collected);
-        const failure = tracker.rowErrors[0];
-        if (errors === 'throw' && failure !== undefined) {
-          throw new ServerError(failure.error, {
-            messages: collected.messages,
-            partial: result,
-            row: failure.row,
-          });
-        }
-        return result;
-      },
-      (error: unknown) => {
-        // Cut short (a cancel, a timeout, the connection lost): the rows
-        // counted so far ran, which the caller needs to know to go on.
-        // A new error: `error` may be shared (the session's close reason,
-        // the caller's own from destroy()), and isn't ours to change.
-        if (
-          error instanceof AseError &&
-          !(error instanceof ServerError) &&
-          error.partial === undefined
-        ) {
-          // Its cause as query()'s would be (the signal's reason, the socket
-          // error), or the error itself when it has none (destroy(mine)).
-          throw new AseError(error.code, error.message, {
-            cause: error.cause ?? error,
-            partial: resultOf({
-              resultSets: [],
-              rows: [],
-              rowCounts: [],
-              statementCounts: [],
-              messages: [],
-            }),
-          });
-        }
-        throw error;
-      },
-    );
+    return executeBatch(this.batchHost, request);
   }
 
   /**

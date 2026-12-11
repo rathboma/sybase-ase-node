@@ -1,7 +1,8 @@
-// Reading the response to a batched language command (`executeMany()`,
-// docs/protocol/03 §2.4): which DONE ends which row, each row's count, and
-// which row each error belongs to. The batch may go as several requests,
-// one after the other; the tracker is told where each one starts.
+// A batched language command (`executeMany()`, docs/protocol/03 §2.4): its
+// rows packed into requests, sent through the session's request path, and
+// the reading of the responses: which DONE ends which row, each row's
+// count, and which row each error belongs to. The batch may go as several
+// requests, one after the other; the tracker is told where each one starts.
 //
 // What ASE 16.0 and 15.7 send (LIVE, 03 §2.4):
 //
@@ -31,7 +32,8 @@
 //   these DONEs is the one before the request, so it can't tell them
 //   apart.
 
-import type { ServerMessage } from '../errors.ts';
+import { AseError, ServerError, type ServerMessage } from '../errors.ts';
+import { RequestCapability } from '../protocol/capabilities.ts';
 import { encodeLanguageBatch, type LanguageParamsOptions } from '../protocol/requests/language.ts';
 import type { Token } from '../protocol/tokens/decoders.ts';
 import {
@@ -43,10 +45,13 @@ import {
   TranState,
 } from '../protocol/tokens/done.ts';
 import type { ParamFormat } from '../protocol/tokens/paramfmt.ts';
-import type { BatchRowError } from '../result.ts';
+import type { BatchResult, BatchRowError, QueryResult } from '../result.ts';
 import { DataType } from '../types/datatypes.ts';
-import type { EncodedRows } from '../types/param-batch.ts';
+import { type EncodedRows, encodeParamRows } from '../types/param-batch.ts';
+import type { RequestEncoder } from './encode.ts';
 import { EedExtraData, isErrorMessage, NO_MESSAGE, serverMessage } from './messages.ts';
+import type { BatchHooks, RequestStreamer } from './turn.ts';
+import type { BatchRequest, SessionConfig } from './types.ts';
 
 /** "Command has been aborted": the server ran the row's statement and it failed. */
 const COMMAND_ABORTED = 3621;
@@ -64,6 +69,116 @@ const ROLLED_BACK: ServerMessage = {
     "a trigger rolled the transaction back: this row's statement was undone, and no later row ran",
   line: 0,
 };
+
+/** What {@link executeBatch} needs of its session. */
+export interface BatchHost {
+  readonly config: Pick<SessionConfig, 'types'>;
+  /** Queues a request (Session.stream). */
+  readonly stream: RequestStreamer;
+  /** Builds messages as the session's charset and capabilities are when the request's turn comes. */
+  readonly encoder: RequestEncoder;
+  /** The payload bytes a packet holds, at the packet size the server set. */
+  packetRoom(): number;
+  /** The server's version, from its LOGINACK (`16.0.3.x`). */
+  serverVersion(): string;
+}
+
+/**
+ * `executeMany()` (Session): runs `request.sql`, one DML statement, once per row of parameters, as
+ * a batched language command (03 §2.4): requests of one packet each (or
+ * of one row, when a row needs more), one after the other in the same
+ * turn, the next sent only while every row so far ran. Resolves with each row's count and errors ({@link BatchTracker});
+ * with `errors: 'throw'`, rejects with a `ServerError` for the first
+ * error, its `row` saying which, and the batch's result as `partial`.
+ * Every row is encoded, to one format per parameter, before anything is
+ * sent: a value that can't be is `EPARAM` (src/types/param-batch.ts),
+ * as is a server that didn't grant batched parameters (request
+ * capability 99).
+ */
+export function executeBatch(host: BatchHost, request: BatchRequest): Promise<BatchResult> {
+  const { encoder } = host;
+  const { rows, errors = 'throw', types = host.config.types } = request;
+  const tracker = new BatchTracker();
+  let starts: number[] = [];
+  const encode = (): Buffer[] => {
+    if (!encoder.grants(RequestCapability.REQ_LANG_BATCH)) {
+      throw new AseError(
+        'EPARAM',
+        `the server can't run a statement once per row: it didn't grant request capability ${RequestCapability.REQ_LANG_BATCH} (REQ_LANG_BATCH). Run the rows one by one`,
+      );
+    }
+    const text = encoder.text(request.sql);
+    const encoded = encodeParamRows(rows, encoder.paramContext(types));
+    const room = host.packetRoom();
+    // ASE 16.0 SP03 dies on a NULL numeric leading a request; 15.7 doesn't (03 §2.4).
+    const major = Number.parseInt(host.serverVersion(), 10);
+    const nullNumericLeads = major < 16;
+    const packed = packBatch(text, encoded, encoder.options(), room, nullNumericLeads);
+    starts = packed.starts;
+    return packed.payloads;
+  };
+  const hooks: BatchHooks = {
+    observe: (token) => tracker.push(token),
+    proceed: (index) => {
+      if (tracker.stopped) return false;
+      const first = starts[index] as number;
+      tracker.startRequest(first, (starts[index + 1] as number) - first);
+      return true;
+    },
+  };
+  const execution = host.stream<never>(
+    encode,
+    request.sql,
+    { ...request, errors: 'report' },
+    { batch: hooks },
+  );
+  const resultOf = (collected: QueryResult<never>): BatchResult => ({
+    ...collected,
+    rowCounts: tracker.rowCounts,
+    statementCounts: [...tracker.rowCounts],
+    rowsRun: tracker.rowCounts.length,
+    rowErrors: tracker.rowErrors,
+  });
+  return execution.collect().then(
+    (collected) => {
+      const result = resultOf(collected);
+      const failure = tracker.rowErrors[0];
+      if (errors === 'throw' && failure !== undefined) {
+        throw new ServerError(failure.error, {
+          messages: collected.messages,
+          partial: result,
+          row: failure.row,
+        });
+      }
+      return result;
+    },
+    (error: unknown) => {
+      // Cut short (a cancel, a timeout, the connection lost): the rows
+      // counted so far ran, which the caller needs to know to go on.
+      // A new error: `error` may be shared (the session's close reason,
+      // the caller's own from destroy()), and isn't ours to change.
+      if (
+        error instanceof AseError &&
+        !(error instanceof ServerError) &&
+        error.partial === undefined
+      ) {
+        // Its cause as query()'s would be (the signal's reason, the socket
+        // error), or the error itself when it has none (destroy(mine)).
+        throw new AseError(error.code, error.message, {
+          cause: error.cause ?? error,
+          partial: resultOf({
+            resultSets: [],
+            rows: [],
+            rowCounts: [],
+            statementCounts: [],
+            messages: [],
+          }),
+        });
+      }
+      throw error;
+    },
+  );
+}
 
 /**
  * The batch's rows packed into requests (03 §2.4, D47): each fits in a

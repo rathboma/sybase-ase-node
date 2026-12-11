@@ -6,15 +6,26 @@
 // the captures can't show (several requests, an excess DONE, a cancel).
 
 import { describe, expect, it } from 'vitest';
+import { AseError } from '../../../src/errors.ts';
+import { RequestCapability } from '../../../src/protocol/capabilities.ts';
 import { PacketType } from '../../../src/protocol/packet.ts';
 import type { Token } from '../../../src/protocol/tokens/decoders.ts';
 import { DoneStatus } from '../../../src/protocol/tokens/done.ts';
 import { EedStatus } from '../../../src/protocol/tokens/eed.ts';
 import { TokenCode } from '../../../src/protocol/tokens/index.ts';
 import { type ParamFormat, ParamStatus } from '../../../src/protocol/tokens/paramfmt.ts';
-import { BatchTracker, packBatch } from '../../../src/session/batch.ts';
+import {
+  type BatchHost,
+  BatchTracker,
+  executeBatch,
+  packBatch,
+} from '../../../src/session/batch.ts';
+import type { RequestEncoder } from '../../../src/session/encode.ts';
+import type { ExecutionStream } from '../../../src/session/execution.ts';
+import type { RequestStreamer } from '../../../src/session/turn.ts';
 import { DataType } from '../../../src/types/datatypes.ts';
 import type { EncodedRows } from '../../../src/types/param-batch.ts';
+import { DEFAULT_TYPE_MAPPING } from '../../../src/types/type-options.ts';
 import { loadCapture } from '../../helpers/captures.ts';
 import { splitBatchRequest } from '../../helpers/params.ts';
 import { doneBytes, eedBytes, parseTokens } from '../../helpers/tokens.ts';
@@ -360,5 +371,50 @@ describe('packBatch (D47, 03 §2.4)', () => {
     ]);
     // Elsewhere (15.7) nothing changes.
     expect(packBatch(text, run, options, 1000).starts).toEqual([0, 4]);
+  });
+});
+
+describe('executeBatch', () => {
+  /** A host whose one request fails with `outcome`, its messages built first when `build`. */
+  const hostFailing = (granted: readonly number[], outcome: unknown, build = true): BatchHost => ({
+    config: { types: DEFAULT_TYPE_MAPPING },
+    stream: ((encode: () => unknown) => {
+      let failure = outcome;
+      try {
+        if (build) encode();
+      } catch (error) {
+        failure = error;
+      }
+      return { collect: () => Promise.reject(failure) } as unknown as ExecutionStream<never>;
+    }) as unknown as RequestStreamer,
+    encoder: { grants: (bit: number) => granted.includes(bit) } as unknown as RequestEncoder,
+    packetRoom: () => 2040,
+    serverVersion: () => '16.0.3.2',
+  });
+  const request = { sql: 'insert t values (?)', rows: [[{ name: '', value: 1 }]] };
+
+  it('refuses a server that did not grant batched parameters, before encoding', async () => {
+    const host = hostFailing([], new Error('not reached'));
+    await expect(executeBatch(host, request)).rejects.toMatchObject({
+      code: 'EPARAM',
+      message: expect.stringContaining('REQ_LANG_BATCH'),
+    });
+  });
+
+  it('gives a batch cut short a new error, the rows run so far as partial', async () => {
+    const reason = new AseError('ECANCEL', 'cancelled', { cause: 'signal' });
+    const host = hostFailing([RequestCapability.REQ_LANG_BATCH], reason, false);
+    const failure = await executeBatch(host, request).catch((error: unknown) => error);
+    expect(failure).not.toBe(reason);
+    expect(failure).toMatchObject({
+      code: 'ECANCEL',
+      cause: 'signal',
+      partial: { rowsRun: 0, rowCounts: [], rowErrors: [] },
+    });
+    expect(reason.partial).toBeUndefined();
+
+    const bare = new AseError('ECLOSED', 'destroyed');
+    const closed = hostFailing([RequestCapability.REQ_LANG_BATCH], bare, false);
+    await expect(executeBatch(closed, request)).rejects.toMatchObject({ cause: bare });
   });
 });
